@@ -10,40 +10,98 @@ use surrealdb::opt::Config;
 use surrealdb::Surreal;
 use tracing::{debug, info, trace, warn};
 
+const MIB: u64 = 1024 * 1024;
+const DEFAULT_REPLICA_BLOCK_CACHE_MB: u64 = 64;
+const DEFAULT_REPLICA_MEMTABLE_MB: u64 = 32;
+const DEFAULT_REPLICA_VLOG_MAX_FILE_MB: u64 = 64;
+
+/// Memory bounds for the embedded SurrealKV replica store.
+///
+/// The replica is a rebuildable cache of upstream, read primarily on SSP
+/// bootstrap and small single-row reads during drain folds. Leaving SurrealKV
+/// on host-derived defaults (or scaling linearly with container RAM up to
+/// 1 GiB cache + 256 MiB memtable) lets SurrealKV and its background
+/// compactions hold hundreds of MiB even on an idle scheduler. These lean
+/// defaults keep steady-state RSS low and are always applied — even when no
+/// cgroup memory limit is visible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReplicaStorageConfig {
+    /// `SPKY_REPLICA_BLOCK_CACHE_MB` (default 64 MiB).
+    block_cache_bytes: u64,
+    /// `SPKY_REPLICA_MEMTABLE_MB` (default 32 MiB).
+    max_memtable_bytes: u64,
+    /// Value-log segment ceiling (64 MiB) so large hosts never scale VLog
+    /// segments up to 256–512 MiB.
+    vlog_max_file_bytes: u64,
+}
+
+impl Default for ReplicaStorageConfig {
+    fn default() -> Self {
+        Self::from_mb(DEFAULT_REPLICA_BLOCK_CACHE_MB, DEFAULT_REPLICA_MEMTABLE_MB)
+    }
+}
+
+impl ReplicaStorageConfig {
+    fn from_mb(block_cache_mb: u64, memtable_mb: u64) -> Self {
+        let block_cache_mb = block_cache_mb.max(1);
+        let memtable_mb = memtable_mb.max(1);
+        Self {
+            block_cache_bytes: block_cache_mb.saturating_mul(MIB),
+            max_memtable_bytes: memtable_mb.saturating_mul(MIB),
+            vlog_max_file_bytes: DEFAULT_REPLICA_VLOG_MAX_FILE_MB * MIB,
+        }
+    }
+
+    fn from_env() -> Self {
+        Self::from_lookup(|k| std::env::var(k).ok())
+    }
+
+    fn from_lookup<F>(lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let parse_mb = |key: &str, default: u64| -> u64 {
+            lookup(key)
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|v| *v > 0)
+                .unwrap_or(default)
+        };
+        let block_cache_mb = parse_mb("SPKY_REPLICA_BLOCK_CACHE_MB", DEFAULT_REPLICA_BLOCK_CACHE_MB);
+        let memtable_mb = parse_mb("SPKY_REPLICA_MEMTABLE_MB", DEFAULT_REPLICA_MEMTABLE_MB);
+        Self::from_mb(block_cache_mb, memtable_mb)
+    }
+
+    fn block_cache_mb(&self) -> u64 {
+        self.block_cache_bytes / MIB
+    }
+
+    fn memtable_mb(&self) -> u64 {
+        self.max_memtable_bytes / MIB
+    }
+}
+
 /// Config for the embedded replica DB: the `Surrealism` experimental
 /// capability so dumps that reference surrealism modules import cleanly, as
 /// the main SurrealDB runs with it. Buckets (`DEFINE BUCKET`) are no longer
 /// experimental in SurrealDB 4.
 ///
-/// The engine is SurrealKV, which SurrealDB 4 sizes from the cgroup limit by
-/// keeping half of it minus 1 GiB as block cache: on a scheduler container of
-/// a GiB or two that is its 16 MiB floor, and every read past it goes to disk.
-/// An eighth of the memory for the cache and a sixteenth per memtable leaves
-/// the rest to the scheduler itself.
-///
-/// It always opts in to SurrealDB 4 converting a replica a SurrealDB 3
-/// scheduler wrote (embedded RocksDB) in place, see [`Replica::new`]: the
-/// refusal guards a database someone may still want to open with 3.x, and this
-/// one is a private cache of upstream. Asking only when a `CURRENT` file is
-/// there would strand a conversion killed after it moved that file but before
-/// SurrealDB stamped the store as 4.x: every later start would be refused.
-fn replica_config() -> Config {
-    let mut config = Config::new().capabilities(
-        Capabilities::default().with_experimental_features_allowed(&[ExperimentalFeature::Surrealism]),
-    );
-    if let Some(mem) = cgroup_memory_limit() {
-        let (cache, memtable) = replica_memory(mem);
-        config = config
-            .datastore_option("surrealkv_block_cache_capacity", cache)
-            .datastore_option("surrealkv_max_memtable_size", memtable);
-    }
-    config.datastore_option("experimental_upgrade_from_3x", true)
-}
-
-/// The SurrealKV block cache and memtable size for a container of `mem` bytes.
-fn replica_memory(mem: u64) -> (u64, u64) {
-    const MIB: u64 = 1024 * 1024;
-    ((mem / 8).clamp(64 * MIB, 1024 * MIB), (mem / 16).clamp(32 * MIB, 256 * MIB))
+/// Always applies explicit, lean SurrealKV memory bounds from `storage`
+/// (regardless of whether a cgroup memory limit is detectable), and opts in to
+/// SurrealDB 4 converting a replica a SurrealDB 3 scheduler wrote (embedded
+/// RocksDB) in place, see [`Replica::new`]: the refusal guards a database
+/// someone may still want to open with 3.x, and this one is a private cache of
+/// upstream. Asking only when a `CURRENT` file is there would strand a
+/// conversion killed after it moved that file but before SurrealDB stamped the
+/// store as 4.x: every later start would be refused.
+fn replica_config(storage: ReplicaStorageConfig) -> Config {
+    Config::new()
+        .capabilities(
+            Capabilities::default().with_experimental_features_allowed(&[ExperimentalFeature::Surrealism]),
+        )
+        .datastore_option("surrealkv_block_cache_capacity", storage.block_cache_bytes)
+        .datastore_option("surrealkv_max_memtable_size", storage.max_memtable_bytes)
+        .datastore_option("surrealkv_vlog_max_file_size", storage.vlog_max_file_bytes)
+        .datastore_option("experimental_upgrade_from_3x", true)
 }
 
 /// Whether `dir` holds the embedded RocksDB a SurrealDB 3 scheduler wrote
@@ -207,6 +265,25 @@ fn json_kind(v: &Value) -> &'static str {
         Value::String(_) => "string",
         Value::Array(_) => "array",
         Value::Object(_) => "object",
+    }
+}
+
+/// Fast, allocation-free estimate of a JSON value's serialized byte size.
+/// Used to cap `bulk_insert` batches by bytes as well as row count so wide
+/// rows never build multi-megabyte transactions or transient heap spikes.
+fn approx_json_bytes(v: &Value) -> usize {
+    match v {
+        Value::Null => 4,
+        Value::Bool(_) => 5,
+        Value::Number(_) => 16,
+        Value::String(s) => s.len() + 2,
+        Value::Array(items) => 2 + items.iter().map(|i| approx_json_bytes(i) + 1).sum::<usize>(),
+        Value::Object(map) => {
+            2 + map
+                .iter()
+                .map(|(k, val)| k.len() + 4 + approx_json_bytes(val))
+                .sum::<usize>()
+        }
     }
 }
 
@@ -480,7 +557,7 @@ pub struct Replica {
     /// `INFO FOR TABLE` on every clone and rediscover.
     ///
     /// Applied in two places, for two different reasons. On the clone
-    /// (`page_whole_table`) it stops the value entering the replica at all. On
+    /// (`page_table`) it stops the value entering the replica at all. On
     /// the hash reads (`snapshot_rows`, `hash_one_table`) it makes the digest
     /// ignore the column even when a row still carries it — which is what lets a
     /// replica cloned *before* this change agree with a freshly bootstrapped SSP
@@ -584,6 +661,13 @@ impl Replica {
     }
 
     pub async fn new(db_path: PathBuf) -> Result<Self> {
+        Self::open_with_storage_config(db_path, ReplicaStorageConfig::from_env()).await
+    }
+
+    async fn open_with_storage_config(
+        db_path: PathBuf,
+        storage: ReplicaStorageConfig,
+    ) -> Result<Self> {
         // Create parent directory if it doesn't exist
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)
@@ -639,7 +723,7 @@ impl Replica {
             }
         }
         let started = std::time::Instant::now();
-        let db = match Surreal::new::<SurrealKv>((format!("{path}?sync=never"), replica_config())).await {
+        let db = match Surreal::new::<SurrealKv>((format!("{path}?sync=never"), replica_config(storage))).await {
             Ok(db) => db,
             Err(e) => {
                 let err = anyhow::Error::from(e).context(format!("Failed to open SurrealKV at {:?}", db_path));
@@ -649,7 +733,7 @@ impl Replica {
                 warn!(error = %format!("{err:#}"), "The replica cannot be converted; dropping it to clone from upstream");
                 std::fs::remove_dir_all(&db_path)
                     .with_context(|| format!("Failed to remove the replica at {:?}", db_path))?;
-                Surreal::new::<SurrealKv>((format!("{path}?sync=never"), replica_config()))
+                Surreal::new::<SurrealKv>((format!("{path}?sync=never"), replica_config(storage)))
                     .await
                     .with_context(|| format!("Failed to open SurrealKV at {:?}", db_path))?
             }
@@ -664,14 +748,12 @@ impl Replica {
         db.use_ns("sp00ky").use_db("snapshot").await
             .context("Failed to select namespace/database on replica")?;
 
-        // The engine's memory is sized from the container's cap (see
-        // `replica_config`). Log what we are running under: it is the first
-        // number worth knowing when a clone wedges, and it is invisible from
-        // the outside.
         info!(
             memory_limit = %cgroup_memory_limit()
                 .map(|b| format!("{}MB", b / (1024 * 1024)))
                 .unwrap_or_else(|| "unknown".to_string()),
+            block_cache_mb = storage.block_cache_mb(),
+            memtable_mb = storage.memtable_mb(),
             "Opened replica SurrealDB (SurrealKV) at {:?} (sync=never)", db_path,
         );
 
@@ -822,6 +904,26 @@ impl Replica {
             return None;
         }
         Some(wire)
+    }
+
+    /// Total row count of `table` from its verified, incrementally-maintained
+    /// range hashes, or `None` when the table is dirty, has no ranges yet, or
+    /// its ranges disagree with `snapshot_hashes`.
+    ///
+    /// Used by `drift::check_once` to avoid a full SurrealKV table scan every
+    /// 5 minutes when the cached count already agrees with upstream — scanning
+    /// every table periodically pulls SST/VLog pages back into memory and holds
+    /// read locks for seconds.
+    pub fn cached_row_count(&self, table: &str) -> Option<u64> {
+        if self.dirty_hashes.contains(table) {
+            return None;
+        }
+        let hash = self.snapshot_hashes.get(table)?;
+        let ranges = self.ranges.get(table)?;
+        if snapshot_hash::xor_acc_to_hex(&ranges.total()) != *hash {
+            return None;
+        }
+        Some(ranges.rows())
     }
 
     /// Install a table's ranges from a from-content hash (`None`: its keys
@@ -1947,27 +2049,6 @@ impl Replica {
         out
     }
 
-    /// Page a whole table and collect it in memory. Used by the spool path,
-    /// which writes one file per table and needs the rows together.
-    ///
-    /// The clone path deliberately does NOT use this: see [`Self::page_table`].
-    async fn page_whole_table<C>(
-        remote_db: &surrealdb::Surreal<C>,
-        table_name: &str,
-        omit: &BTreeSet<String>,
-    ) -> Result<Vec<Value>>
-    where
-        C: surrealdb::Connection,
-    {
-        let mut out: Vec<Value> = Vec::new();
-        Self::page_table(remote_db, table_name, omit, |page| {
-            out.extend(page);
-            std::future::ready(Ok(()))
-        })
-        .await?;
-        Ok(out)
-    }
-
     /// Page a whole table out of the remote, handing each page to `sink` as
     /// it arrives, and return the row count.
     ///
@@ -2271,25 +2352,28 @@ impl Replica {
     /// non-linear and stalled bootstrap entirely past ~60 MiB total.
     /// `INSERT INTO <table> $records` collapses each batch to one round-trip.
     ///
+    /// Consumes `records` in place (zero-clone) and splits by BOTH row count
+    /// (`INSERT_BATCH_SIZE`) and estimated serialized byte size
+    /// (`INSERT_BATCH_MAX_BYTES`), so wide rows never produce a giant
+    /// multi-megabyte transaction or transient heap spike.
+    ///
     /// We still validate per-record that `id` exists; we let SurrealDB parse
     /// the string id (e.g. "comment:42") into the record-id field on insert.
     /// `.check()` once per batch is enough because a single bad record fails
     /// the whole batch (any insert failure aborts the whole clone).
     async fn bulk_insert(&self, table_name: &str, records: Vec<Value>) -> Result<()> {
         const INSERT_BATCH_SIZE: usize = 500;
-        let chunks: Vec<Vec<Value>> = records
-            .chunks(INSERT_BATCH_SIZE)
-            .map(<[Value]>::to_vec)
-            .collect();
-        for (chunk_idx, mut chunk) in chunks.into_iter().enumerate() {
-            // Validate ids upfront so we can give a specific error on the
-            // offending record. Also strip the leading `<table>:` from each
-            // id — without it, SurrealDB INSERT INTO treats the colon as
-            // part of an escaped composite id and stores the row as
-            // `<table>:`<table>:<raw>``, breaking every SELECT-by-id query
-            // against the replica.
-            let table_prefix = format!("{}:", table_name);
-            for (within, rec) in chunk.iter_mut().enumerate() {
+        const INSERT_BATCH_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+        let table_prefix = format!("{}:", table_name);
+        let mut iter = records.into_iter().peekable();
+        let mut chunk_idx: usize = 0;
+
+        while iter.peek().is_some() {
+            let mut chunk = Vec::with_capacity(INSERT_BATCH_SIZE);
+            let mut chunk_bytes: usize = 0;
+            while let Some(mut rec) = iter.next() {
+                let within = chunk.len();
                 let obj = match rec.as_object_mut() {
                     Some(o) => o,
                     None => anyhow::bail!(
@@ -2313,12 +2397,18 @@ impl Replica {
                     .to_string();
                 let raw = id.strip_prefix(&table_prefix).unwrap_or(&id).to_string();
                 obj.insert("id".to_string(), Value::String(raw));
+                chunk_bytes += approx_json_bytes(&rec);
+                chunk.push(rec);
+                if chunk.len() >= INSERT_BATCH_SIZE || chunk_bytes >= INSERT_BATCH_MAX_BYTES {
+                    break;
+                }
             }
             let chunk_len = chunk.len();
             trace!(
                 table = %table_name,
                 chunk = chunk_idx,
                 records = chunk_len,
+                approx_bytes = chunk_bytes,
                 "bootstrap INSERT batch"
             );
             self.db
@@ -2332,6 +2422,7 @@ impl Replica {
                 .with_context(|| format!(
                     "INSERT into {} batch {} returned an error", table_name, chunk_idx,
                 ))?;
+            chunk_idx += 1;
         }
         Ok(())
     }
@@ -2393,11 +2484,12 @@ impl Replica {
         Ok(view_count)
     }
 
-    /// Phase 1 of a two-phase re-clone: page every sync table (and the view
-    /// definitions) out of the remote into a JSONL spool on disk, WITHOUT
-    /// touching the replica or taking any lock. The old single-phase reclone
-    /// held the replica write lock across the whole network clone, starving
-    /// /proxy and every probe for minutes.
+    /// Phase 1 of a two-phase re-clone: stream every sync table (and the view
+    /// definitions) page-by-page out of the remote into a JSONL spool on disk,
+    /// WITHOUT touching the replica, taking any lock, or materializing a whole
+    /// table in memory at once. The old single-phase reclone held the replica
+    /// write lock across the whole network clone, starving /proxy and every
+    /// probe for minutes.
     ///
     /// The spool lives in a fresh temp dir under `spool_parent` (same disk as
     /// the replica) and is deleted when the returned manifest drops.
@@ -2421,25 +2513,40 @@ impl Replica {
         let mut spooled = Vec::with_capacity(tables.len());
         for (idx, table_name) in tables.iter().enumerate() {
             let omit = opaque_fields.get(table_name).unwrap_or(&empty);
-            let records = Self::page_whole_table(remote_db, table_name, omit).await?;
-            let count = records.len();
             let path = dir.path().join(format!("{}.jsonl", table_name));
-            // Blocking pool: the serialize+write of a large table is real
-            // file IO, and phase 1 runs on the live runtime.
-            let write_path = path.clone();
-            tokio::task::spawn_blocking(move || -> Result<()> {
-                let file = std::fs::File::create(&write_path)
-                    .with_context(|| format!("Failed to create spool file {:?}", write_path))?;
-                let mut w = std::io::BufWriter::new(file);
-                for record in &records {
-                    serde_json::to_writer(&mut w, record)?;
-                    w.write_all(b"\n")?;
+            let file = std::fs::File::create(&path)
+                .with_context(|| format!("Failed to create spool file {:?}", path))?;
+            let writer = std::sync::Arc::new(std::sync::Mutex::new(std::io::BufWriter::new(file)));
+            let count = Self::page_table(remote_db, table_name, omit, |page| {
+                let writer = std::sync::Arc::clone(&writer);
+                async move {
+                    // Blocking pool: serializing and writing each page is real
+                    // file IO, while keeping only one page in memory at a time.
+                    tokio::task::spawn_blocking(move || -> Result<()> {
+                        let mut w = writer
+                            .lock()
+                            .map_err(|_| anyhow::anyhow!("spool writer mutex poisoned"))?;
+                        for record in &page {
+                            serde_json::to_writer(&mut *w, record)?;
+                            w.write_all(b"\n")?;
+                        }
+                        Ok(())
+                    })
+                    .await
+                    .context("spool write task panicked")??;
+                    Ok(())
                 }
+            })
+            .await?;
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                let mut w = writer
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("spool writer mutex poisoned"))?;
                 w.flush()?;
                 Ok(())
             })
             .await
-            .context("spool write task panicked")??;
+            .context("spool flush task panicked")??;
             info!(
                 table = %table_name,
                 records = count,
@@ -2462,37 +2569,50 @@ impl Replica {
         })
     }
 
-    /// Phase 2 of a two-phase re-clone: load a spool produced by
-    /// [`Self::fetch_all_to_spool`] into the (freshly reset) replica. Local
-    /// disk → local RocksDB only; hold the write lock for this, not for the
-    /// network clone.
+    /// Phase 2 of a two-phase re-clone: stream a spool produced by
+    /// [`Self::fetch_all_to_spool`] into the (freshly reset) replica in bounded
+    /// batches (local disk → local SurrealKV only, never holding a whole table
+    /// in RAM). Hold the write lock for this, not for the network clone.
     pub async fn load_from_spool(&mut self, manifest: &SpoolManifest) -> Result<()> {
+        const SPOOL_READ_BATCH: usize = 500;
+
         // Adopt phase 1's exclusions before any hash is computed off this data,
         // so `hash_one_table` and the SSP's circuit agree on the key set.
         self.opaque_fields = manifest.opaque_fields.clone();
         self.opaque_known = true;
         for spooled in &manifest.tables {
-            let path = spooled.path.clone();
-            let records = tokio::task::spawn_blocking(move || -> Result<Vec<Value>> {
-                use std::io::BufRead as _;
-                let file = std::fs::File::open(&path)
-                    .with_context(|| format!("Failed to open spool file {:?}", path))?;
-                let reader = std::io::BufReader::new(file);
-                let mut out = Vec::new();
-                for line in reader.lines() {
-                    let line = line?;
-                    if line.trim().is_empty() {
-                        continue;
-                    }
-                    out.push(serde_json::from_str(&line)?);
-                }
-                Ok(out)
-            })
-            .await
-            .context("spool read task panicked")??;
-
             self.known_tables.insert(spooled.table.clone());
-            self.bulk_insert(&spooled.table, records).await?;
+            let file = std::fs::File::open(&spooled.path)
+                .with_context(|| format!("Failed to open spool file {:?}", spooled.path))?;
+            let mut reader = Some(std::io::BufReader::new(file));
+            loop {
+                let mut r = reader.take().expect("spool reader present");
+                let (r, batch) = tokio::task::spawn_blocking(move || -> Result<(std::io::BufReader<std::fs::File>, Vec<Value>)> {
+                    use std::io::BufRead as _;
+                    let mut batch = Vec::with_capacity(SPOOL_READ_BATCH);
+                    let mut line = String::new();
+                    while batch.len() < SPOOL_READ_BATCH {
+                        line.clear();
+                        let n = r.read_line(&mut line)?;
+                        if n == 0 {
+                            break;
+                        }
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        batch.push(serde_json::from_str(trimmed)?);
+                    }
+                    Ok((r, batch))
+                })
+                .await
+                .context("spool read task panicked")??;
+                reader = Some(r);
+                if batch.is_empty() {
+                    break;
+                }
+                self.bulk_insert(&spooled.table, batch).await?;
+            }
         }
         let view_count = self.insert_views(manifest.views.clone()).await?;
         info!(
@@ -2944,12 +3064,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn replica_memory_scales_with_the_container_within_bounds() {
-        const MIB: u64 = 1024 * 1024;
-        assert_eq!(replica_memory(2048 * MIB), (256 * MIB, 128 * MIB));
-        // A small container keeps the floors, a large one the caps.
-        assert_eq!(replica_memory(256 * MIB), (64 * MIB, 32 * MIB));
-        assert_eq!(replica_memory(64 * 1024 * MIB), (1024 * MIB, 256 * MIB));
+    fn replica_storage_config_defaults_and_env_overrides() {
+        let def = ReplicaStorageConfig::from_lookup(|_| None);
+        assert_eq!(def.block_cache_bytes, 64 * MIB);
+        assert_eq!(def.max_memtable_bytes, 32 * MIB);
+        assert_eq!(def.vlog_max_file_bytes, 64 * MIB);
+
+        let custom = ReplicaStorageConfig::from_lookup(|k| match k {
+            "SPKY_REPLICA_BLOCK_CACHE_MB" => Some("128".into()),
+            "SPKY_REPLICA_MEMTABLE_MB" => Some("16".into()),
+            _ => None,
+        });
+        assert_eq!(custom.block_cache_bytes, 128 * MIB);
+        assert_eq!(custom.max_memtable_bytes, 16 * MIB);
+        assert_eq!(custom.vlog_max_file_bytes, 64 * MIB);
+
+        // Zero or unparseable values fall back to lean defaults.
+        let invalid = ReplicaStorageConfig::from_lookup(|k| match k {
+            "SPKY_REPLICA_BLOCK_CACHE_MB" => Some("0".into()),
+            "SPKY_REPLICA_MEMTABLE_MB" => Some("bogus".into()),
+            _ => None,
+        });
+        assert_eq!(invalid, def);
     }
 
     #[test]
@@ -3793,6 +3929,160 @@ mod tests {
             &ids,
             ["mixed:-5".to_string(), "mixed:7".into()].into_iter().chain((0..300).map(|i| format!("mixed:m{i:03}"))),
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bounded_surrealkv_handles_bulk_writes_and_reopen() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db_path = tmp.path().join("replica");
+        let tight = ReplicaStorageConfig::from_mb(4, 2);
+
+        // 2,000 rows × ~6 KiB = ~12 MiB of data: exercises byte-capped
+        // `bulk_insert` (2 MiB / batch) and multiple SurrealKV memtable flushes
+        // under tight 4 MiB cache / 2 MiB memtable bounds.
+        let payload = "x".repeat(6 * 1024);
+        let rows: Vec<Value> = (0..2_000)
+            .map(|i| {
+                serde_json::json!({
+                    "id": format!("wide:r{i:05}"),
+                    "n": i,
+                    "blob": payload,
+                })
+            })
+            .collect();
+
+        let expected_hash = {
+            let mut replica = Replica::open_with_storage_config(db_path.clone(), tight).await?;
+            replica.known_tables.insert("wide".into());
+            replica.bulk_insert("wide", rows).await?;
+            let (hashes, failed) = replica.compute_hashes_for(None).await;
+            assert!(failed.is_empty(), "hash failed: {failed:?}");
+            let h = hashes["wide"].hash.clone();
+            replica.commit_snapshot_state(1, hashes, failed).await?;
+            assert_eq!(replica.count_table("wide").await?, 2_000);
+            assert_eq!(replica.cached_row_count("wide"), Some(2_000));
+            replica.close();
+            h
+        };
+
+        // SurrealKV closes asynchronously after `close()` drops the handle;
+        // retry on the directory lock just like handover does.
+        let reopened = {
+            let mut last_err = None;
+            let mut opened = None;
+            for _ in 0..100 {
+                match Replica::open_with_storage_config(db_path.clone(), tight).await {
+                    Ok(r) => {
+                        opened = Some(r);
+                        break;
+                    }
+                    Err(e) if crate::handover::is_lock_error(&e) => {
+                        last_err = Some(e);
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            match opened {
+                Some(r) => r,
+                None => return Err(last_err.unwrap()),
+            }
+        };
+        assert_eq!(reopened.count_table("wide").await?, 2_000);
+        assert_eq!(reopened.cached_row_count("wide"), Some(2_000));
+        assert_eq!(
+            reopened.snapshot_hashes().get("wide").map(String::as_str),
+            Some(expected_hash.as_str())
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn streaming_spool_round_trip_across_multiple_batches() -> Result<()> {
+        let (_src_tmp, src_db) = source_db().await?;
+        src_db
+            .query(
+                "DEFINE TABLE doc SCHEMALESS; \
+                 DEFINE FIELD secret ON doc TYPE option<string> COMMENT 'sp00ky:opaque'; \
+                 DEFINE TABLE _00_query SCHEMALESS; \
+                 CREATE _00_query:v1 SET surql = 'SELECT * FROM doc';",
+            )
+            .await?
+            .check()?;
+
+        // 1,250 rows crosses 3 batches of SPOOL_READ_BATCH (500) + multiple pages.
+        let stmts: Vec<String> = (0..1_250)
+            .map(|i| format!("CREATE doc:d{i:04} SET n = {i}, secret = 'hidden-{i}';"))
+            .collect();
+        create_rows(&src_db, stmts).await?;
+
+        let spool_parent = tempfile::tempdir()?;
+        let manifest = Replica::fetch_all_to_spool(&src_db, spool_parent.path()).await?;
+        let spooled_doc = manifest
+            .tables
+            .iter()
+            .find(|t| t.table == "doc")
+            .expect("doc spooled");
+        assert_eq!(spooled_doc.records, 1_250);
+        assert_eq!(manifest.views.len(), 1);
+        assert!(
+            manifest
+                .opaque_fields
+                .get("doc")
+                .is_some_and(|s| s.contains("secret"))
+        );
+
+        let dst_tmp = tempfile::tempdir()?;
+        let mut dst = Replica::new(dst_tmp.path().join("replica")).await?;
+        dst.load_from_spool(&manifest).await?;
+
+        assert_eq!(dst.count_table("doc").await?, 1_250);
+        let sample = dst.row("doc", "doc:d0777").await?.expect("row exists");
+        assert_eq!(sample["n"], 777);
+        assert!(
+            sample.get("secret").is_none(),
+            "opaque field must be omitted during spool"
+        );
+        let views = dst.query("SELECT * FROM _00_query").await?;
+        assert_eq!(views.as_array().map(Vec::len), Some(1));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cached_row_count_tracks_apply_and_invalidates_when_dirty() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut replica = Replica::new(tmp.path().join("replica")).await?;
+        assert_eq!(replica.cached_row_count("item"), None);
+
+        replica
+            .apply("item", RecordOp::Create, "item:a", Some(serde_json::json!({"v": 1})))
+            .await?;
+        replica
+            .apply("item", RecordOp::Create, "item:b", Some(serde_json::json!({"v": 2})))
+            .await?;
+        let (hashes, failed) = replica.compute_hashes_for(None).await;
+        replica.commit_snapshot_state(2, hashes, failed).await?;
+        assert_eq!(replica.cached_row_count("item"), Some(2));
+
+        // Incremental Create/Update/Delete keep cached_row_count exact without re-scanning.
+        replica
+            .apply("item", RecordOp::Create, "item:c", Some(serde_json::json!({"v": 3})))
+            .await?;
+        assert_eq!(replica.cached_row_count("item"), Some(3));
+        replica
+            .apply("item", RecordOp::Update, "item:b", Some(serde_json::json!({"v": 22})))
+            .await?;
+        assert_eq!(replica.cached_row_count("item"), Some(3));
+        replica.apply("item", RecordOp::Delete, "item:a", None).await?;
+        assert_eq!(replica.cached_row_count("item"), Some(2));
+
+        // Marking dirty invalidates the cached count until rehashed.
+        replica.mark_tables_dirty(["item".to_string()]);
+        assert_eq!(replica.cached_row_count("item"), None);
+        let (hashes, failed) = replica.compute_hashes_for(None).await;
+        replica.commit_snapshot_state(5, hashes, failed).await?;
+        assert_eq!(replica.cached_row_count("item"), Some(2));
         Ok(())
     }
 }

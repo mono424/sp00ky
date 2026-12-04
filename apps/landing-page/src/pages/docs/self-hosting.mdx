@@ -590,6 +590,8 @@ Sp00ky Cloud link, without it the watchdog only reports.
 | Variable | Description | Default |
 | :--- | :--- | :--- |
 | `SPKY_WORKER_THREADS` | Tokio worker threads | `4` |
+| `SPKY_REPLICA_BLOCK_CACHE_MB` | Embedded SurrealKV replica block cache size in MiB | `64` |
+| `SPKY_REPLICA_MEMTABLE_MB` | Embedded SurrealKV replica max memtable size in MiB | `32` |
 | `SPKY_HTTP_TIMEOUT_SECS` | Request deadline on the ingest plane, so a wedged handler produces a `408` rather than a hung connection. The admin plane is exempt because its log and event streams are meant to stay open. | `120` |
 | `SPKY_HEALTH_MAX_LAG` | Ingest lag above which `/health` reports `degraded`. Unset means lag never degrades health. | *(unset)* |
 | `SPKY_CLONE_TIMEOUT_SECS` | Ceiling on the initial replica clone. Overrunning it fails startup and exits, rather than leaving the scheduler wedged in `cloning` and answering 503 to every SSP for the life of the container. | `900` |

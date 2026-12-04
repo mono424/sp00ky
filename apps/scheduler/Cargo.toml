@@ -3,8 +3,17 @@ name = "scheduler"
 version = "1.0.0-beta.13"
 edition = "2021"
 
+[features]
+default = ["mimalloc"]
+# mimalloc as the global allocator: returns freed pages to the OS aggressively
+# instead of pinning RSS at the lifetime high-water mark after clone/spool/
+# compaction spikes (glibc ptmalloc2 keeps per-thread arenas across Tokio
+# workers and SurrealKV's background runtime).
+mimalloc = ["dep:mimalloc"]
+
 [dependencies]
 libc = "0.2"
+mimalloc = { version = "0.1.48", optional = true }
 schedule-core = { path = "../../packages/schedule-core" }
 push-core = { path = "../../packages/push-core", features = ["reqwest"] }
 # Machine pools: the engine, its agent wire types, the docker provider (Docker

@@ -1,3 +1,7 @@
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 pub mod admin;
 pub mod backend_registry;
 pub mod config;
@@ -153,7 +157,11 @@ pub async fn drain_and_apply(
 ) -> Result<usize> {
     let events: Vec<BufferedEvent> = {
         let mut buffer = event_buffer.write().await;
-        buffer.drain(..).collect()
+        let drained = buffer.drain(..).collect();
+        if buffer.capacity() > 1024 {
+            buffer.shrink_to(256);
+        }
+        drained
     };
 
     // Track which tables this batch touched so the snapshot-state writer
@@ -1905,5 +1913,34 @@ mod drain_tests {
         let touched = touched_tables(&events);
         assert_eq!(touched.len(), 1);
         assert!(touched.contains("user"));
+    }
+
+    #[tokio::test]
+    async fn drain_and_apply_shrinks_event_buffer_after_burst() {
+        let tmp = tempfile::tempdir().unwrap();
+        let replica = Arc::new(RwLock::new(
+            Replica::new(tmp.path().join("replica")).await.unwrap(),
+        ));
+        let wal = Arc::new(RwLock::new(
+            EventWal::open(tmp.path().join("events.wal"), 4 * 1024 * 1024).unwrap(),
+        ));
+        let event_buffer = Arc::new(RwLock::new(VecDeque::new()));
+        {
+            let mut buf = event_buffer.write().await;
+            for seq in 1..=2_500u64 {
+                buf.push_back(ev(seq, "item"));
+            }
+            assert!(buf.capacity() > 1024);
+        }
+
+        let applied = drain_and_apply(&event_buffer, &replica, &wal).await.unwrap();
+        assert_eq!(applied, 2_500);
+        let buf = event_buffer.read().await;
+        assert!(buf.is_empty());
+        assert!(
+            buf.capacity() <= 512,
+            "expected event_buffer capacity to shrink after burst, got {}",
+            buf.capacity()
+        );
     }
 }

@@ -390,12 +390,18 @@ pub async fn check_once(
     let mut tables = BTreeMap::new();
     let replica_started = Instant::now();
     for (table, upstream_count) in upstream_counts {
-        // A read guard per table, not one across the loop. Each count is a
-        // full scan, and a writer queued behind the whole loop waited for all
-        // of them: on whitepawn (2026-10-09) an SSP registration's pre-drain,
-        // holding `drain_lock`, waited 44 s for the replica, and every retry of
-        // that registration queued behind it.
-        let replica_count = replica.read().await.count_table(&table).await.unwrap_or(0) as u64;
+        // Fast path: when verified range hashes already track this table's
+        // exact row count and agree with upstream, skip the full SurrealKV
+        // table scan. On any mismatch (or when the table is dirty / has no
+        // ranges yet), fall back to `count_table` so drift detection never
+        // trusts a stale cache.
+        let replica_count = {
+            let guard = replica.read().await;
+            match (upstream_count, guard.cached_row_count(&table)) {
+                (Some(u), Some(cached)) if cached == u => cached,
+                _ => guard.count_table(&table).await.unwrap_or(0) as u64,
+            }
+        };
         tables.insert(
             table,
             TableCounts {
@@ -1982,5 +1988,46 @@ mod tests {
         assert_eq!(script.repairs.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert_eq!(script.reclones.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert!(hook.state.read().await.stuck.is_empty());
+    }
+
+    #[tokio::test]
+    async fn check_once_uses_cached_count_on_match_and_falls_back_on_mismatch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut rep = Replica::new(tmp.path().join("replica")).await.unwrap();
+        for id in ["item:a", "item:b", "item:c"] {
+            rep.apply("item", crate::replica::RecordOp::Create, id, Some(serde_json::json!({"ok": true})))
+                .await
+                .unwrap();
+        }
+        let (hashes, failed) = rep.compute_hashes_for(None).await;
+        rep.commit_snapshot_state(3, hashes, failed).await.unwrap();
+        assert_eq!(rep.cached_row_count("item"), Some(3));
+
+        let replica = Arc::new(RwLock::new(rep));
+        let busy = BTreeSet::new();
+
+        // Matching upstream count takes the O(1) cached path and reports clean.
+        let mut upstream = BTreeMap::new();
+        upstream.insert("item".to_string(), Some(3));
+        let clean = check_once(&upstream, &replica, &busy, &cfg(), Scope::All)
+            .await
+            .unwrap();
+        assert_eq!(clean.tables["item"], TableCounts { upstream: Some(3), replica: 3 });
+
+        // Mismatched upstream count falls back to count_table() and still reports exact replica count.
+        upstream.insert("item".to_string(), Some(5));
+        let mismatched = check_once(&upstream, &replica, &busy, &cfg(), Scope::All)
+            .await
+            .unwrap();
+        assert_eq!(mismatched.tables["item"], TableCounts { upstream: Some(5), replica: 3 });
+
+        // Dirty table (no cached_row_count) also falls back cleanly to count_table().
+        replica.write().await.mark_tables_dirty(["item".to_string()]);
+        assert_eq!(replica.read().await.cached_row_count("item"), None);
+        upstream.insert("item".to_string(), Some(3));
+        let after_dirty = check_once(&upstream, &replica, &busy, &cfg(), Scope::All)
+            .await
+            .unwrap();
+        assert_eq!(after_dirty.tables["item"], TableCounts { upstream: Some(3), replica: 3 });
     }
 }

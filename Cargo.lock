@@ -6951,6 +6951,7 @@ dependencies = [
  "http-body-util",
  "libc",
  "maintenance",
+ "mimalloc",
  "pool-core",
  "pool-protocol",
  "push-core",

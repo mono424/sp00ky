@@ -954,6 +954,8 @@ job_tables:
 - `SPKY_DRIFT_COUNT_CONCURRENCY` - Upstream `count()` queries one drift check keeps in flight. Each is a full scan of its table, so counting one at a time makes the check as slow as the sum of every table; `1` restores that, for an upstream with no CPU to spare (default: `4`)
 - `SPKY_BACKENDS` - JSON-encoded backend health-check list (`SPKY_SCHEDULER_BACKENDS` accepted as legacy fallback)
 - `SPKY_BOOTSTRAP_PAGE_SIZE` - Rows per page when the replica clone or a drift repair reads a table from upstream; the table is cut into id windows of three quarters of a page (default: about 32 MiB of rows by a one-row probe, at most `2000`)
+- `SPKY_REPLICA_BLOCK_CACHE_MB` - Embedded SurrealKV replica block cache size in MiB (default: `64`)
+- `SPKY_REPLICA_MEMTABLE_MB` - Embedded SurrealKV replica max memtable size in MiB (default: `32`)
 - `SPKY_CLEAR_VIEWS_ON_START` - Wipe `_00_query` at startup (default: `true`). `false` keeps registered views across a scheduler restart: the replica clones them, SSPs re-register them at bootstrap, clients never notice; the SSP TTL sweep retires expired ones. Single-SSP tenants only until scheduler-owned view assignment lands.
 - `SPKY_AUTH_SECRET` - Optional shared secret; when set, SSP clients are required to send `Authorization: Bearer <secret>` on `/proxy/*`
 

@@ -66,7 +66,8 @@ COPY --from=builder /usr/src/app/target/release/scheduler /usr/local/bin/
 # toolchain; the scheduler logs a warning and serves a placeholder if absent.
 COPY --from=dashboard /usr/src/app/apps/dashboard/dist /usr/share/spooky/dashboard
 ENV RUST_LOG=info \
-    SPKY_ADMIN_DIR=/usr/share/spooky/dashboard
+    SPKY_ADMIN_DIR=/usr/share/spooky/dashboard \
+    MALLOC_ARENA_MAX=2
 # 9667 = ingest/proxy/ssp/metrics, private network only.
 # 9668 = the admin dashboard and its API, safe to publish.
 # 9669 = the machine pool listener (pool machines dial in), safe to publish.

@@ -1,6 +1,6 @@
 {
   "name": "ssp",
-  "version": "1.0.0-beta.14",
+  "version": "1.0.0-canary.1",
   "private": true,
   "scripts": {
     "build": "docker buildx build --target ssp -t mono424/spooky-ssp:dev -f ../../Dockerfile ../..",

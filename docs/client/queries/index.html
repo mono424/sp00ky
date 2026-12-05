@@ -229,7 +229,11 @@ binding (<code>@spooky-sync/client-angular</code>) returns them as signals from 
 
 
 
-<table><thead><tr><th>Option</th><th>Effect</th></tr></thead><tbody><tr><td><code>enabled: () =&gt; boolean</code></td><td>Skip registration until the accessor returns <code>true</code>.</td></tr><tr><td><code>deregisterOnCleanup: true</code></td><td>Tear the synced view down on unmount instead of keeping it warm. See <a href="/docs/client/pagination">Pagination</a>.</td></tr></tbody></table>
+
+
+
+
+<table><thead><tr><th>Option</th><th>Effect</th></tr></thead><tbody><tr><td><code>enabled: () =&gt; boolean</code></td><td>Skip registration until the accessor returns <code>true</code>.</td></tr><tr><td><code>deregisterOnCleanup: true</code></td><td>Tear the synced view down after <code>deregisterGraceMs</code> (default 15 s) once unsubscribed or re-keyed, instead of keeping it warm for its full TTL. Re-subscribing within the grace window cancels eviction. See <a href="/docs/client/pagination">Pagination</a>.</td></tr><tr><td><code>deregisterGraceMs: number</code></td><td>Override the client’s <code>deregisterGraceMs</code> for this query (<code>0</code> evicts immediately).</td></tr></tbody></table>
 <p>If your app is wrapped in <code>&lt;Sp00kyProvider&gt;</code>, you can drop the first argument and call
 <code>useQuery(() =&gt; …)</code>. The client comes from context.</p>
 <p>Because the factory is a function, anything reactive you read inside it re-registers the query when

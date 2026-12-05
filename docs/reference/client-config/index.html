@@ -71,6 +71,9 @@
   /** Carry changed rows on the LIVE notification instead of fetching them (default: false) */
   liveInlineBodies?: boolean;
 
+  /** Default grace period (ms) before deregisterQuery evicts an unsubscribed view (default: 15000) */
+  deregisterGraceMs?: number;
+
   /**
    * Cadence (ms) for the `_00_list_ref` poll that catches cross-session
    * UPDATEs missed by the SurrealDB v3 LIVE-permission gap. Defaults
@@ -158,6 +161,9 @@
 <span class="line"></span>
 <span class="line"><span style="--shiki-light:#6A737D;--shiki-dark:#6A737D">  /** Carry changed rows on the LIVE notification instead of fetching them (default: false) */</span></span>
 <span class="line"><span style="--shiki-light:#E36209;--shiki-dark:#FFAB70">  liveInlineBodies</span><span style="--shiki-light:#D73A49;--shiki-dark:#F97583">?:</span><span style="--shiki-light:#005CC5;--shiki-dark:#79B8FF"> boolean</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8">;</span></span>
+<span class="line"></span>
+<span class="line"><span style="--shiki-light:#6A737D;--shiki-dark:#6A737D">  /** Default grace period (ms) before deregisterQuery evicts an unsubscribed view (default: 15000) */</span></span>
+<span class="line"><span style="--shiki-light:#E36209;--shiki-dark:#FFAB70">  deregisterGraceMs</span><span style="--shiki-light:#D73A49;--shiki-dark:#F97583">?:</span><span style="--shiki-light:#005CC5;--shiki-dark:#79B8FF"> number</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8">;</span></span>
 <span class="line"></span>
 <span class="line"><span style="--shiki-light:#6A737D;--shiki-dark:#6A737D">  /**</span></span>
 <span class="line"><span style="--shiki-light:#6A737D;--shiki-dark:#6A737D">   * Cadence (ms) for the `_00_list_ref` poll that catches cross-session</span></span>
@@ -571,6 +577,8 @@ device’s write and this screen. A row joining a view is committed from the
 notification either way; with this on, nothing else has to be read before it
 renders. The cost is wire bytes: each notification carries its own copy of
 the row, once per view that holds it. Defaults to <code>false</code>.</p>
+<h4 id="deregistergracems"><code>deregisterGraceMs</code></h4>
+<p>Default grace period (ms) before <code>deregisterQuery</code> (and <code>deregisterOnCleanup: true</code>) evicts a query after its last subscriber leaves. Re-subscribing within the window cancels eviction, so bouncing back to a recently visited view costs no WASM rebuild or remote re-registration. Defaults to <code>15000</code> (15 s); pass <code>0</code> for immediate eviction. Can also be overridden per call (<code>deregisterQuery(hash, { graceMs })</code>) or per hook (<code>deregisterGraceMs</code>).</p>
 <h4 id="refsyncintervalms"><code>refSyncIntervalMs</code></h4>
 <p>Base cadence (ms) for the <code>_00_list_ref</code> poll that catches cross-session
 UPDATEs that the SurrealDB v3 LIVE-permission gap drops. Defaults

@@ -128,6 +128,11 @@ export interface QueryOptions {
    * a torn-down window re-registers it.
    */
   deregisterOnCleanup?: boolean;
+  /**
+   * Override the client's `deregisterGraceMs` (default 15_000 ms) for this
+   * component when `deregisterOnCleanup` is true. Pass `0` for immediate eviction.
+   */
+  deregisterGraceMs?: number;
 }
 
 /**
@@ -395,7 +400,10 @@ export function useQuery(
     // this hook's callback is already gone and deregisterQuery's refcount
     // guard sees the true remaining-subscriber count.
     $effect(() => () => {
-      if (activeHash) sp00ky.deregisterQuery(activeHash);
+      if (!activeHash) return;
+      const graceMs = options?.deregisterGraceMs;
+      if (graceMs !== undefined) sp00ky.deregisterQuery(activeHash, { graceMs });
+      else sp00ky.deregisterQuery(activeHash);
     });
   }
 

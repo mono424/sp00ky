@@ -17,6 +17,7 @@ import type {
 import type { ChannelQuery } from '../types';
 import { QueryBuilder } from '@spooky-sync/query-builder';
 import type {
+  DeregisterQueryOptions,
   PreloadOptions,
   QueryAuthorityCallback,
   QueryStatusCallback,
@@ -52,14 +53,14 @@ import * as R from '../state/reducers';
 import { pendingMutationCount, fetchingQueryCount, phaseTimings, toQueryState } from '../state/selectors';
 import { defaultEnv, type SagaEnv } from '../query/env';
 import { registerLocal, type RegisterInput } from '../query/register.saga';
-import { evictQuery } from '../query/lifecycle.saga';
+import { evictIfUnused } from '../query/lifecycle.saga';
 import { peerCreate, peerDelete, readRow, write } from '../mutation/write.saga';
 import { discardFailed, listFailed, retryFailed } from '../mutation/tray.saga';
 import type { FailedMutationRow } from '../mutation/rows';
 import { buildJobRecord } from '../mutation/jobs';
 import { boot } from '../boot/boot.saga';
 import { preload } from '../boot/preload.saga';
-import { DEGRADE_AFTER_FAILURES, OUTBOX_BATCH_SIZE, PUSH_TIMEOUT_MS } from '../kernel/constants';
+import { DEGRADE_AFTER_FAILURES, DEREGISTER_GRACE_MS, OUTBOX_BATCH_SIZE, PUSH_TIMEOUT_MS } from '../kernel/constants';
 import { Runtime } from './runtime';
 import { createAdapters, createServices, createTabsCoordinator, readBootBucketHint, type ServiceHost, type Services } from './services';
 import { ANON_USER_ID } from '../modules/ref-tables';
@@ -131,6 +132,7 @@ export class Sp00kyClient<S extends SchemaStructure> {
       degradeAfter: config.syncHealth === false ? 0 : (config.syncHealth?.degradeAfterConsecutiveFailures ?? DEGRADE_AFTER_FAILURES),
       materializeDebounceMs: config.streamDebounceTime ?? 50,
       pollBaseMs: config.refSyncIntervalMs && config.refSyncIntervalMs > 0 ? config.refSyncIntervalMs : 500,
+      deregisterGraceMs: config.deregisterGraceMs !== undefined ? Math.max(0, config.deregisterGraceMs) : DEREGISTER_GRACE_MS,
       ...deps.env,
     });
     const host: ServiceHost = {
@@ -624,10 +626,16 @@ export class Sp00kyClient<S extends SchemaStructure> {
     });
   }
 
-  deregisterQuery(queryHash: string): void {
+  deregisterQuery(queryHash: string, options?: DeregisterQueryOptions): void {
     const entry = this.runtime.state.queries.get(queryHash);
     if (!entry || entry.subscribers > 0) return;
-    void this.runtime.run(evictQuery(queryHash), { lane: { kind: 'serial', key: `mat:${queryHash}` } });
+    const graceMs = Math.max(0, options?.graceMs ?? this.env.deregisterGraceMs);
+    if (graceMs === 0) {
+      this.runtime.cancelEvict(queryHash);
+      void this.runtime.run(evictIfUnused(queryHash), { lane: { kind: 'serial', key: `mat:${queryHash}` } });
+      return;
+    }
+    this.runtime.scheduleEvict(queryHash, graceMs);
   }
 
   subscribeQueryStatus(queryHash: string, callback: QueryStatusCallback, options?: { immediate?: boolean }): () => void {

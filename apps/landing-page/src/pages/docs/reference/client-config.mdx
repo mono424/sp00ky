@@ -287,6 +287,10 @@ notification either way; with this on, nothing else has to be read before it
 renders. The cost is wire bytes: each notification carries its own copy of
 the row, once per view that holds it. Defaults to `false`.
 
+#### `deregisterGraceMs`
+
+Default grace period (ms) before `deregisterQuery` (and `deregisterOnCleanup: true`) evicts a query after its last subscriber leaves. Re-subscribing within the window cancels eviction, so bouncing back to a recently visited view costs no WASM rebuild or remote re-registration. Defaults to `15000` (15 s); pass `0` for immediate eviction. Can also be overridden per call (`deregisterQuery(hash, { graceMs })`) or per hook (`deregisterGraceMs`).
+
 #### `refSyncIntervalMs`
 
 Base cadence (ms) for the `_00_list_ref` poll that catches cross-session
@@ -416,6 +420,9 @@ export const code2 = `interface SyncedDbConfig<Schema> {
 
   /** Carry changed rows on the LIVE notification instead of fetching them (default: false) */
   liveInlineBodies?: boolean;
+
+  /** Default grace period (ms) before deregisterQuery evicts an unsubscribed view (default: 15000) */
+  deregisterGraceMs?: number;
 
   /**
    * Cadence (ms) for the \`_00_list_ref\` poll that catches cross-session

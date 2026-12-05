@@ -4,6 +4,7 @@ import { ANON_USER_ID, DEFAULT_REF_MODE, listRefTableFor } from '../modules/ref-
 import type { ClientState } from '../state/client-state';
 import {
   DEGRADE_AFTER_FAILURES,
+  DEREGISTER_GRACE_MS,
   LIST_REF_POLL_BASE_MS,
   MATERIALIZE_DEBOUNCE_MS,
   OUTBOX_BATCH_SIZE,
@@ -25,6 +26,7 @@ export interface SagaEnv {
   readonly materializeDebounceMs: number;
   readonly pollBaseMs: number;
   readonly defaultTtlMs: number;
+  readonly deregisterGraceMs: number;
 }
 
 export function defaultEnv(schema: SchemaStructure, over: Partial<SagaEnv> = {}): SagaEnv {
@@ -39,6 +41,7 @@ export function defaultEnv(schema: SchemaStructure, over: Partial<SagaEnv> = {})
     materializeDebounceMs: MATERIALIZE_DEBOUNCE_MS,
     pollBaseMs: LIST_REF_POLL_BASE_MS,
     defaultTtlMs: 600_000,
+    deregisterGraceMs: DEREGISTER_GRACE_MS,
     ...over,
   };
 }

@@ -2,7 +2,7 @@ import { Duration } from 'surrealdb';
 import type { LocalStore } from '../services/database/cache-engine';
 import type { IngestRecord, StreamUpdate } from '../services/stream-processor/index';
 import type { ClientState } from '../state/client-state';
-import type { EdgeDelta, InlineRow } from '../types';
+import type { EdgeDelta, InlineRow, QueryPriority } from '../types';
 import { withTimeout } from '../utils/index';
 import type { Effect, IdScope, RegisterResult, ServiceCalls, Settled, StatementResult } from './effects';
 import type { OutEvent, RuntimeEvent } from './events';
@@ -11,7 +11,7 @@ import type { OutEvent, RuntimeEvent } from './events';
 export interface Adapters {
   local: Pick<LocalStore, 'query' | 'execute' | 'select' | 'peekSelect' | 'getById' | 'upsert' | 'delete'> & { readonly epoch: number };
   remote: {
-    queryResponses(sql: string, vars?: Record<string, unknown>): Promise<StatementResult[]>;
+    queryResponses(sql: string, vars?: Record<string, unknown>, priority?: QueryPriority): Promise<StatementResult[]>;
     /**
      * Subscribe to `LIVE SELECT * FROM <table>`; the callback receives the
      * changed query hashes, plus the changed rows themselves when the
@@ -78,7 +78,7 @@ export function createInterpreter(adapters: Adapters, host: InterpreterHost): In
       case 'local.epoch':
         return adapters.local.epoch;
       case 'remote.query': {
-        const pending = adapters.remote.queryResponses(effect.sql, effect.vars);
+        const pending = adapters.remote.queryResponses(effect.sql, effect.vars, effect.priority);
         return effect.timeoutMs
           ? withTimeout(pending, effect.timeoutMs, () => new Error(`Remote request timed out after ${effect.timeoutMs}ms`))
           : pending;

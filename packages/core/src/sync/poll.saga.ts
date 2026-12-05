@@ -21,7 +21,7 @@ export function* pollTick(env: SagaEnv): Saga<void> {
   let changed = false;
   if (hashes.length === 0) {
     try {
-      yield fx.remote.query('RETURN true', undefined, env.remoteTimeoutMs);
+      yield fx.remote.query('RETURN true', undefined, env.remoteTimeoutMs, 'low');
       yield fx.dispatch({ type: 'SyncOutcome', ok: true });
     } catch (error) {
       yield fx.dispatch({ type: 'SyncOutcome', ok: false, error });

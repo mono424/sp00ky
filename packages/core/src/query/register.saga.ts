@@ -1,6 +1,6 @@
 import type { QueryPlan } from '@spooky-sync/query-builder';
 import { RecordId } from 'surrealdb';
-import type { QueryHash, QueryTimeToLive } from '../types';
+import type { QueryHash, QueryPriority, QueryTimeToLive } from '../types';
 import type { Saga } from '../kernel/saga';
 import type { RegisterResult, StatementResult } from '../kernel/effects';
 import { fx } from '../kernel/effects';
@@ -28,6 +28,8 @@ export interface RegisterInput {
   params: Record<string, unknown>;
   ttl: QueryTimeToLive;
   plan?: QueryPlan;
+  /** True when initiated by `db.preload` (background warm-up, `low` priority). */
+  preload?: boolean;
 }
 
 /**
@@ -71,13 +73,20 @@ function* paintedRows(entry: QueryEntry): Saga<Record<string, unknown>[] | null>
 export function* registerLocal(env: SagaEnv, input: RegisterInput): Saga<QueryHash> {
   const sessionId = (yield fx.state.read((s) => s.sessionId)) as string | null;
   const hash = (yield fx.hash(queryHashInput(input, sessionId))) as string;
+  // Cancel any deferred deregisterQuery eviction before it can fire between
+  // `query.run()` and `subscribe()`.
+  yield fx.timer.clear(`evict:${hash}`);
   const status = (yield fx.state.read((s) => (s.queries.has(hash) ? 'active' : s.registering.has(hash) ? 'pending' : 'new'))) as
     | 'active'
     | 'pending'
     | 'new';
-  if (status === 'active') return hash;
+  if (status === 'active') {
+    if (!input.preload) yield fx.state.update(R.promoteToForeground(hash));
+    return hash;
+  }
   if (status === 'pending') {
     yield fx.state.wait((s) => !s.registering.has(hash));
+    if (!input.preload) yield fx.state.update(R.promoteToForeground(hash));
     return hash;
   }
   yield fx.state.update(R.beginRegistering(hash));
@@ -118,6 +127,7 @@ export function* registerLocal(env: SagaEnv, input: RegisterInput): Saga<QueryHa
       records: [],
       serverState: null,
       subscribers: 0,
+      preloaded: input.preload === true,
       lastSubscriberLeftAt: now,
       lastHeartbeatAt: null,
       lastPolledAt: null,
@@ -147,7 +157,7 @@ export function* ensureRegistered(env: SagaEnv, opts: { requireAuth?: boolean; a
   if (opts.requireAuth && userId !== null) {
     let authed = false;
     try {
-      const res = (yield fx.remote.query('RETURN $auth.id', undefined, env.remoteTimeoutMs)) as StatementResult[];
+      const res = (yield fx.remote.query('RETURN $auth.id', undefined, env.remoteTimeoutMs, 'high')) as StatementResult[];
       authed = res[0]?.status === 'OK' && res[0].result != null;
     } catch {
       authed = false;
@@ -215,7 +225,12 @@ export function* registerRemote(env: SagaEnv, hash: QueryHash, retry = false): S
   if (remote === 'registered' || remote === 'failed' || (remote === 'registering' && !retry)) return;
   // A query that already shows rows (cached or live) only re-verifies them
   // here: the cycle holds `fetching` but is not traffic the user waits on.
+  // Only pure `db.preload` registrations run at `low` priority; a foreground
+  // view's first registration runs before `subscribe()` attaches and must get
+  // `high` (cold) or `normal` (warm).
   const background = entry.lifecycle.phase !== 'cold';
+  const isPreloadOnly = entry.preloaded && entry.subscribers === 0;
+  const priority: QueryPriority = isPreloadOnly ? 'low' : background ? 'normal' : 'high';
   let superseded = false;
   yield fx.state.update(
     R.compose(R.applyLifecycle(hash, { type: 'remote-registering' }), R.applyLifecycle(hash, { type: 'fetch-begin', background }))
@@ -231,7 +246,8 @@ export function* registerRemote(env: SagaEnv, hash: QueryHash, retry = false): S
         ttl: entry.def.ttl,
         ...(state.ownerSecret ? { owner: state.ownerSecret } : {}),
       }),
-      env.remoteTimeoutMs
+      env.remoteTimeoutMs,
+      priority
     )) as StatementResult[];
     const answered = (yield fx.state.read((s) => s.queries.get(hash))) as QueryEntry | undefined;
     if (!answered) return;
@@ -323,7 +339,7 @@ export function* releaseSuperseded(env: SagaEnv, ids: ReadonlyArray<QueryEntry['
   const sessionIds = (yield fx.service('remote.sessionIds')) as readonly string[];
   const batch = sql.releaseBatch(ids, sessionIds);
   try {
-    yield fx.remote.query(batch.sql, batch.vars, env.remoteTimeoutMs);
+    yield fx.remote.query(batch.sql, batch.vars, env.remoteTimeoutMs, 'low');
   } catch (error) {
     yield fx.emit({ type: 'log', level: 'debug', message: 'superseded view release failed; the TTL sweep reclaims it', data: { ids: ids.map(String), error } });
   }

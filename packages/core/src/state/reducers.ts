@@ -76,6 +76,15 @@ export const removeQuery =
     };
   };
 
+/** Atomically remove `hash` only if it still has no subscribers and is not registering. */
+export const removeQueryIfUnused =
+  (hash: QueryHash): Reducer =>
+  (s) => {
+    const e = s.queries.get(hash);
+    if (!e || e.subscribers > 0 || s.registering.has(hash)) return s;
+    return removeQuery(hash)(s);
+  };
+
 export const applyLifecycle =
   (hash: QueryHash, ev: LifecycleEvent): Reducer =>
   (s) =>
@@ -288,7 +297,12 @@ export const stampPolled =
 export const subscribe =
   (hash: QueryHash): Reducer =>
   (s) =>
-    withEntry(s, hash, (e) => ({ ...e, subscribers: e.subscribers + 1, lastSubscriberLeftAt: null }));
+    withEntry(s, hash, (e) => ({ ...e, subscribers: e.subscribers + 1, preloaded: false, lastSubscriberLeftAt: null }));
+
+export const promoteToForeground =
+  (hash: QueryHash): Reducer =>
+  (s) =>
+    withEntry(s, hash, (e) => (e.preloaded ? { ...e, preloaded: false } : e));
 
 export const unsubscribe =
   (hash: QueryHash, now: number): Reducer =>

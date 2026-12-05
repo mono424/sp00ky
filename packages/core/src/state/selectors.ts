@@ -117,13 +117,14 @@ export const pendingMutationCount = (s: ClientState): number =>
   s.outbox.filter((i) => i.status === 'pending').length;
 
 /**
- * Queries with traffic the user is waiting on. A re-registration of a query
- * that already shows rows (every mounted query after a reload) is left out:
- * it only confirms what the cache painted, and any newer body it finds is
- * fetched by `fetchRows`, which counts.
+ * Subscribed queries with traffic the user is waiting on. Unsubscribed queries
+ * (background `preload` / hover warm-ups) and background re-verification or
+ * refresh cycles of queries that already show rows are left out; if the user
+ * navigates into a view whose preload is still in flight, subscribing flips
+ * `subscribers > 0` and immediately counts it.
  */
 export const fetchingQueryCount = (s: ClientState): number =>
-  [...s.queries.values()].filter((e) => isForegroundFetching(e.lifecycle)).length;
+  [...s.queries.values()].filter((e) => e.subscribers > 0 && isForegroundFetching(e.lifecycle)).length;
 
 /** Membership entries whose body is missing or older locally. */
 export function needed(s: ClientState, hash: QueryHash): RecordVersionArray {

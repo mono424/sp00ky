@@ -34,6 +34,11 @@ type QueryOptions = {
    * cancelled. Trade-off: scrolling back to a torn-down window re-registers it.
    */
   deregisterOnCleanup?: boolean;
+  /**
+   * Override the client's `deregisterGraceMs` (default 15_000 ms) for this
+   * hook when `deregisterOnCleanup` is true. Pass `0` for immediate eviction.
+   */
+  deregisterGraceMs?: number;
 };
 
 // Overload: context-based (no explicit db)
@@ -356,7 +361,11 @@ export function useQuery<
     // teardownActive() above already removed this hook's callback, so
     // deregisterQuery's refcount guard sees the true remaining-subscriber count.
     if (options?.deregisterOnCleanup && activeHash) {
-      sp00ky.deregisterQuery(activeHash);
+      if (options.deregisterGraceMs !== undefined) {
+        sp00ky.deregisterQuery(activeHash, { graceMs: options.deregisterGraceMs });
+      } else {
+        sp00ky.deregisterQuery(activeHash);
+      }
     }
   });
 

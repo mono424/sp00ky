@@ -140,6 +140,36 @@ describe('registerLocal', () => {
     expect(p.log.some((e) => e.kind === 'state.wait')).toBe(true);
   });
 
+  it('clears any pending eviction timer and promotes preloaded entries on foreground registerLocal', async () => {
+    const hash = await sha256Hex(queryHashInput(input, null));
+    const preloaded = buildState([buildEntry({ def: { hash }, preloaded: true, subscribers: 0 })]);
+    const out = await runPure(registerLocal(env, input), { state: preloaded });
+    expect(out.result).toBe(hash);
+    expect(out.state.queries.get(hash)!.preloaded).toBe(false);
+    expect(out.log.some((e) => e.kind === 'timer.clear' && e.key === `evict:${hash}`)).toBe(true);
+  });
+
+  it('registerRemote prioritizes cold foreground views as high even before subscribe, cached as normal, and preload-only as low', async () => {
+    const seen: Record<string, string | undefined> = {};
+    const runOne = async (hash: string, entryOver: Parameters<typeof buildEntry>[0]) => {
+      const state = buildState([buildEntry({ def: { hash }, ...entryOver })]);
+      await runPure(registerRemote(env, hash), {
+        state,
+        handlers: {
+          'remote.query': (e: any) => {
+            seen[hash] = e.priority;
+            return [okStmt(null), okStmt([]), okStmt({ rowCount: 0, state: 'ready' }), okStmt([])];
+          },
+          'local.execute': () => undefined,
+        },
+      });
+    };
+    await runOne('cold-fg', { subscribers: 0, preloaded: false, lifecycle: seedLifecycle(false) });
+    await runOne('warm-fg', { subscribers: 0, preloaded: false, lifecycle: seedLifecycle(true) });
+    await runOne('preload', { subscribers: 0, preloaded: true, lifecycle: seedLifecycle(false) });
+    expect(seen).toEqual({ 'cold-fg': 'high', 'warm-fg': 'normal', preload: 'low' });
+  });
+
   it('a failing SSP registration clears the in-flight marker and rethrows', async () => {
     await expect(
       runPure(registerLocal(env, input), {

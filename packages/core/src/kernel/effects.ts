@@ -2,7 +2,7 @@ import type { QueryPlan } from '@spooky-sync/query-builder';
 import type { SealedQuery } from '../utils/surql';
 import type { ClientState } from '../state/client-state';
 import type { IngestRecord } from '../services/stream-processor/index';
-import type { RecordVersionArray, RegistrationTimings } from '../types';
+import type { QueryPriority, RecordVersionArray, RegistrationTimings } from '../types';
 import type { OutEvent, RuntimeEvent } from './events';
 
 export type Vars = Record<string, unknown>;
@@ -42,7 +42,7 @@ export type Effect =
   | { kind: 'local.upsert'; table: string; id: unknown; data: Record<string, unknown>; mode: 'replace' | 'merge' }
   | { kind: 'local.delete'; table: string; id: unknown }
   | { kind: 'local.epoch' }
-  | { kind: 'remote.query'; sql: string; vars?: Vars; timeoutMs?: number }
+  | { kind: 'remote.query'; sql: string; vars?: Vars; timeoutMs?: number; priority?: QueryPriority }
   | { kind: 'remote.live'; table: string }
   | { kind: 'remote.kill'; uuid: string }
   | { kind: 'ssp.register'; plan: RegisterPlan }
@@ -151,7 +151,13 @@ export const fx = {
     epoch: (): Effect => ({ kind: 'local.epoch' }),
   },
   remote: {
-    query: (sql: string, vars?: Vars, timeoutMs?: number): Effect => ({ kind: 'remote.query', sql, vars, timeoutMs }),
+    query: (sql: string, vars?: Vars, timeoutMs?: number, priority?: QueryPriority): Effect => ({
+      kind: 'remote.query',
+      sql,
+      vars,
+      timeoutMs,
+      ...(priority ? { priority } : {}),
+    }),
     /** Subscribe to `LIVE SELECT * FROM <table>`; resolves to the live uuid. */
     live: (table: string): Effect => ({ kind: 'remote.live', table }),
     kill: (uuid: string): Effect => ({ kind: 'remote.kill', uuid }),

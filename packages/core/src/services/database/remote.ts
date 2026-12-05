@@ -7,6 +7,7 @@ import {
   Surreal,
 } from 'surrealdb';
 import type { ConnectionState, ReconnectConfig, Sp00kyConfig } from '../../types';
+import { REMOTE_LOW_PRIORITY_SLOTS } from '../../kernel/constants';
 import type { Logger } from '../logger/index';
 import { AbstractDatabaseService } from './database';
 import { createDatabaseEventSystem, DatabaseEventTypes } from './events/index';
@@ -123,6 +124,7 @@ export class RemoteDatabaseService extends AbstractDatabaseService {
     this.reconnectConfig = resolveReconnectConfig(config.reconnect);
     this.queryTimeoutMs = Math.max(0, config.queryTimeoutMs ?? 60_000);
     this.maxConcurrentQueries = REMOTE_MAX_CONCURRENT_QUERIES;
+    this.maxLowPriorityQueries = REMOTE_LOW_PRIORITY_SLOTS;
     this.client.subscribe('connected', () => void this.recordSessionId());
   }
 

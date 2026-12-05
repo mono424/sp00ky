@@ -5,7 +5,7 @@ import { ensureRegistered, registerRemote, releaseSuperseded } from '../query/re
 import { readDirtyMembership, readMembership, recoverLostView } from '../query/membership.saga';
 import { fetchRows } from '../query/fetch.saga';
 import { materialize, streamUpdate } from '../query/materialize.saga';
-import { ackPrune, gcTick, lifecycleTick } from '../query/lifecycle.saga';
+import { ackPrune, evictIfUnused, gcTick, lifecycleTick } from '../query/lifecycle.saga';
 import { drain } from '../mutation/push.saga';
 import { adoptPendingWrites, flushPendingWrites, flushWrite, peerWriteExpired } from '../mutation/write.saga';
 import { pollTick } from '../sync/poll.saga';
@@ -51,6 +51,8 @@ export function route(env: SagaEnv, event: RuntimeEvent): RouteTarget {
       return { saga: materialize(event.hash), lane: serial(`mat:${event.hash}`) };
     case 'MaterializeDirty':
       return { saga: materializeDirty() };
+    case 'EvictQuery':
+      return { saga: evictIfUnused(event.hash), lane: serial(`mat:${event.hash}`) };
     case 'StreamUpdate':
       return { saga: streamUpdate(event.update), lane: serial(`stream:${event.update.queryHash}`) };
     case 'LifecycleTick':

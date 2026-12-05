@@ -31,7 +31,7 @@ export class PreloadFailedError extends Error {
  * once the registration lands.
  */
 export function* preload(env: SagaEnv, input: RegisterInput): Saga<{ hash: QueryHash; waited: boolean }> {
-  const hash = yield* registerLocal(env, input);
+  const hash = yield* registerLocal(env, { ...input, preload: true });
   const [phase, reachable] = (yield fx.state.read((s) => [s.queries.get(hash)?.lifecycle.phase, receivesMembership(env, s)])) as [
     string | undefined,
     boolean,

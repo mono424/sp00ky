@@ -68,7 +68,7 @@ Returns `{ data, ready, error, isLoading, isFetching, isAuthoritative, hasData, 
 - `hasData()` — `data()` holds rows / the `.one()` row.
 - `isEmpty()` — authoritative AND no data: the server said "no rows". Empty states go on this, never on `!hasData()`.
 - `isSettled()`: authoritative AND not fetching; gate windowed-list end detection and create-if-missing on this (re-confirming a cached answer counts as fetching). Latch it for a sticky verdict.
-- Options: `enabled?: () => boolean`, `deregisterOnCleanup?: boolean`.
+- Options: `enabled?: () => boolean`, `deregisterOnCleanup?: boolean`, `deregisterGraceMs?: number` (overrides client's default 15s grace window; `0` evicts immediately). Fires on both dispose and reactive query re-keying.
 - `useQuery` is a deprecated alias of `createQuery`.
 
 Rows are Solid 2 store proxies; class instances (RecordId) are proxied with bound methods. `db.delete('table', row.id)` works; for surrealdb APIs that check `instanceof`, unwrap with `snapshot(row)` first.

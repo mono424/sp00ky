@@ -34,6 +34,7 @@ export function buildEntry(over: DeepPartial<QueryEntry> & { def?: Partial<Query
     records: (over.records as QueryEntry['records']) ?? [],
     serverState: over.serverState ?? null,
     subscribers: over.subscribers ?? 0,
+    preloaded: over.preloaded ?? false,
     lastSubscriberLeftAt: over.lastSubscriberLeftAt ?? null,
     lastHeartbeatAt: over.lastHeartbeatAt ?? null,
     lastPolledAt: over.lastPolledAt ?? null,

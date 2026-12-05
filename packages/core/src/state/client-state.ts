@@ -54,6 +54,13 @@ export interface QueryEntry {
   readonly records: ReadonlyArray<Row>;
   readonly serverState: ServerViewState;
   readonly subscribers: number;
+  /**
+   * True when this entry was created by `db.preload` and no foreground
+   * consumer (`query.run()` / `subscribe()`) has claimed it yet. Preload-only
+   * registrations run in the background `low` priority lane; foreground views
+   * run at `high` (cold) or `normal` (warm) even before `subscribe()` attaches.
+   */
+  readonly preloaded: boolean;
   readonly lastSubscriberLeftAt: number | null;
   readonly lastHeartbeatAt: number | null;
   readonly lastPolledAt: number | null;

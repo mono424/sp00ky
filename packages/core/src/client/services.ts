@@ -382,7 +382,7 @@ export function createAdapters<S extends SchemaStructure>(config: Sp00kyConfig<S
   return {
     local: s.local,
     remote: {
-      queryResponses: (sql, vars) => s.remote.queryResponses(sql, vars),
+      queryResponses: (sql, vars, priority) => s.remote.queryResponses(sql, vars, priority ? { priority } : undefined),
       live: async (table, onChange) => {
         // `FETCH out` resolves the edge's target into the notification, so the
         // body arrives with the doorbell instead of costing a second round

@@ -1,4 +1,5 @@
 import type { RecordId } from 'surrealdb';
+import type { QueryPriority } from '../types';
 import type { Saga } from '../kernel/saga';
 import type { Settled, StatementResult } from '../kernel/effects';
 import { fx } from '../kernel/effects';
@@ -31,11 +32,28 @@ export function* fetchRows(env: SagaEnv): Saga<void> {
     // The engine's epoch, not a mirrored counter: it also moves on transport
     // failover, and a stale value makes the store drop every body write.
     const epoch = (yield fx.local.epoch()) as number;
-    yield fx.state.update(R.compose(...plan.hashes.map((h) => R.applyLifecycle(h, { type: 'fetch-begin' }))));
+    // Queries that have already painted a known membership only refresh in the
+    // background: they still hold `fetching` (so `isSettled` waits), without
+    // driving the global downloading indicator.
+    const tracked = plan.hashes.map((hash) => ({
+      hash,
+      background: state.queries.get(hash)?.lifecycle.answered === true,
+    }));
+    const hasForegroundSubscribed = tracked.some(({ hash, background }) => {
+      const e = state.queries.get(hash);
+      return !background && (e?.subscribers ?? 0) > 0;
+    });
+    // Row body fetches run on the serial `fetch` lane: never drop below
+    // `normal`, or a preload batch in the 2-slot `low` lane would block a
+    // foreground click's body download queued behind it.
+    const priority: QueryPriority = hasForegroundSubscribed ? 'high' : 'normal';
+    yield fx.state.update(
+      R.compose(...tracked.map(({ hash, background }) => R.applyLifecycle(hash, { type: 'fetch-begin', background })))
+    );
     let failed = 0;
     try {
       const results = (yield fx.all(
-        plan.chunks.map((ids) => fx.remote.query(sql.bodySelect(), { ids: ids.map(parseRecordIdString) }, env.remoteTimeoutMs))
+        plan.chunks.map((ids) => fx.remote.query(sql.bodySelect(), { ids: ids.map(parseRecordIdString) }, env.remoteTimeoutMs, priority))
       )) as Settled[];
       for (let i = 0; i < results.length; i++) {
         const r = results[i];
@@ -48,7 +66,9 @@ export function* fetchRows(env: SagaEnv): Saga<void> {
         if (!landed) failed++;
       }
     } finally {
-      yield fx.state.update(R.compose(...plan.hashes.map((h) => R.applyLifecycle(h, { type: 'fetch-end' }))));
+      yield fx.state.update(
+        R.compose(...tracked.map(({ hash, background }) => R.applyLifecycle(hash, { type: 'fetch-end', background })))
+      );
     }
     yield fx.dispatch({ type: 'SyncOutcome', ok: failed === 0, error: failed > 0 ? 'body fetch failed' : undefined });
     if (failed > 0) {

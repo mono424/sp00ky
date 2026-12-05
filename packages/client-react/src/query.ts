@@ -338,6 +338,11 @@ export interface QueryOptions {
    * a torn-down window re-registers it.
    */
   deregisterOnCleanup?: boolean;
+  /**
+   * Override the client's `deregisterGraceMs` (default 15_000 ms) for this
+   * hook when `deregisterOnCleanup` is true. Pass `0` for immediate eviction.
+   */
+  deregisterGraceMs?: number;
 }
 
 export interface UseQueryResult<TData> {
@@ -458,15 +463,21 @@ export function useQuery(
   }, [store, db, identity]);
 
   const deregister = options?.deregisterOnCleanup ?? false;
+  const deregisterGraceMs = options?.deregisterGraceMs;
   useEffect(() => {
     if (!deregister) return;
     // Declared after the attach effect, so on unmount its cleanup runs second:
     // this hook's callback is already gone and deregisterQuery's refcount guard
     // sees the true remaining-subscriber count.
     return () => {
-      if (store.activeHash) db.getSp00ky().deregisterQuery(store.activeHash);
+      if (!store.activeHash) return;
+      if (deregisterGraceMs !== undefined) {
+        db.getSp00ky().deregisterQuery(store.activeHash, { graceMs: deregisterGraceMs });
+      } else {
+        db.getSp00ky().deregisterQuery(store.activeHash);
+      }
     };
-  }, [store, db, deregister]);
+  }, [store, db, deregister, deregisterGraceMs]);
 
   const isOne = query?.isOne;
   let data = state.data;

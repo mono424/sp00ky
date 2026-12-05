@@ -53,7 +53,7 @@ metadata:
 - Return `null` to skip: `useQuery(() => (id ? db.query('post').where({ id }).one().build() : null))`.
 - Result getters: `data`, `error`, `isLoading` (cold first load only), `isFetching`, `isAuthoritative`, `hasData`, `isEmpty` (server said "no rows"), `isSettled` (authoritative and idle).
 - Never destructure a result; read `posts.data` where it is used.
-- Options: `{ enabled?: boolean | (() => boolean), deregisterOnCleanup?: boolean }`.
+- Options: `{ enabled?: boolean | (() => boolean), deregisterOnCleanup?: boolean, deregisterGraceMs?: number }` (`deregisterGraceMs` overrides the client's 15 s eviction grace; `0` evicts at once).
 - `usePreload(() => query)` warms the cache for a likely-next screen.
 
 ## Mutations

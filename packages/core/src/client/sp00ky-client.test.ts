@@ -222,7 +222,30 @@ describe('Sp00kyClient facade', () => {
     off();
     client.deregisterQuery(hash);
     await flush();
+    // Default 15s grace keeps the view resident until the grace timer fires.
+    expect(client.state.queries.has(hash)).toBe(true);
+    // Re-subscribing within the grace window cancels eviction.
+    const off2 = await client.subscribe(hash, () => {});
+    a.timers.fire(`evict:${hash}`);
+    await flush();
+    expect(client.state.queries.has(hash)).toBe(true);
+    // Re-registering within the grace window cancels eviction even before subscribe().
+    off2();
+    client.deregisterQuery(hash);
+    await client.queryRaw('SELECT * FROM thing', {}, '10m');
+    a.timers.fire(`evict:${hash}`);
+    await flush();
+    expect(client.state.queries.has(hash)).toBe(true);
+    // Once unsubscribed again, firing the grace timer evicts the view.
+    client.deregisterQuery(hash);
+    a.timers.fire(`evict:${hash}`);
+    await flush();
     expect(client.state.queries.has(hash)).toBe(false);
+    // Explicit `{ graceMs: 0 }` evicts immediately without waiting for a timer.
+    const hash2 = await client.queryRaw('SELECT * FROM thing', { k: 2 }, '10m');
+    client.deregisterQuery(hash2, { graceMs: 0 });
+    await flush();
+    expect(client.state.queries.has(hash2)).toBe(false);
     client.deregisterQuery('missing');
   });
 
@@ -266,6 +289,34 @@ describe('Sp00kyClient facade', () => {
     let stored = 0;
     client.subscribeToStorageHealth(() => stored++);
     expect(stored).toBe(1);
+  });
+
+  it('foreground cold query registers remote at high priority before subscribe, while preload uses low', async () => {
+    const priorities: Array<{ sql: string; priority: string | undefined }> = [];
+    const { client, a } = makeClient({
+      services: { 'auth.restoreSession': async () => 'user:u1', 'auth.sessionAuthId': () => 'user:u1' },
+      remote: {
+        queryResponses: async (sql: string, _vars?: unknown, priority?: string) => {
+          if (sql.startsWith('fn::query::register')) {
+            priorities.push({ sql, priority });
+            return [ok(null), ok([]), ok({ rowCount: 0, state: 'ready' }), ok([])];
+          }
+          return [ok(null)];
+        },
+      },
+    });
+    await client.init();
+    // 1. Cold foreground view (before subscribe() attaches) -> high
+    await client.queryRaw('SELECT * FROM thing WHERE a = 1', {}, '10m');
+    await flush(6);
+    expect(priorities.at(-1)?.priority).toBe('high');
+    // 2. Background preload -> low
+    const pre = { innerQuery: { tableName: 'thing', selectQuery: { query: 'SELECT * FROM thing WHERE a = 2', vars: {} } } } as any;
+    const p = client.preload(pre);
+    await flush(6);
+    for (const key of [...a.timers.pending.keys()]) if (key.startsWith('mat:')) a.timers.fire(key);
+    await p;
+    expect(priorities.at(-1)?.priority).toBe('low');
   });
 
   it('preload: cold waits for membership + bodies; cached returns at once; abort rejects', async () => {

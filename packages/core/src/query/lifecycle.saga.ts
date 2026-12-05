@@ -1,5 +1,5 @@
 import type { Saga } from '../kernel/saga';
-import type { Settled, StatementResult } from '../kernel/effects';
+import type { RegisterResult, Settled, StatementResult } from '../kernel/effects';
 import { fx } from '../kernel/effects';
 import { ACK_GRACE_MS, GC_CHUNK, GC_INTERVAL_MS, TTL_HEARTBEAT_FRACTION, VIEW_RETENTION_MS } from '../kernel/constants';
 import type { IngestRecord } from '../services/stream-processor/index';
@@ -23,7 +23,7 @@ export function* lifecycleTick(env: SagaEnv): Saga<void> {
   if (remaining.length > 0) {
     const beat = sql.heartbeatBatch(remaining.map((e) => e.def.id));
     try {
-      const results = (yield fx.remote.query(beat.sql, beat.vars, env.remoteTimeoutMs)) as StatementResult[];
+      const results = (yield fx.remote.query(beat.sql, beat.vars, env.remoteTimeoutMs, 'low')) as StatementResult[];
       let reclaimed = 0;
       for (let i = 0; i < remaining.length; i++) {
         const r = results[i];
@@ -57,6 +57,42 @@ export function* evictQuery(hash: string): Saga<void> {
   }
   yield fx.state.update(R.removeQuery(hash));
   yield fx.emit({ type: 'query:evicted', hash });
+}
+
+/** Evict only when still unsubscribed (used by the deferred `deregisterQuery` grace timer). */
+export function* evictIfUnused(hash: string): Saga<void> {
+  const entry = (yield fx.state.read((s) => {
+    if (s.registering.has(hash)) return undefined;
+    const e = s.queries.get(hash);
+    return e !== undefined && e.subscribers === 0 ? e : undefined;
+  })) as QueryEntry | undefined;
+  if (!entry) return;
+  try {
+    yield fx.ssp.unregister(hash);
+  } catch (error) {
+    yield fx.emit({ type: 'log', level: 'debug', message: 'unregister failed', data: { hash, error } });
+  }
+  // Atomically remove only if still unsubscribed and not mid-registration.
+  yield fx.state.update(R.removeQueryIfUnused(hash));
+  const remaining = (yield fx.state.read((s) => s.queries.get(hash))) as QueryEntry | undefined;
+  if (!remaining) {
+    yield fx.emit({ type: 'query:evicted', hash });
+    return;
+  }
+  // A subscriber raced in while unregister was in flight: restore the local
+  // SSP view and apply its fresh localArray.
+  try {
+    const reg = (yield fx.ssp.register({
+      queryHash: hash,
+      surql: remaining.def.surql,
+      params: remaining.def.params,
+      ttl: remaining.def.ttl,
+      tableName: remaining.def.tableName,
+    })) as RegisterResult;
+    yield fx.state.update(R.setLocalArray(hash, reg.localArray));
+  } catch (error) {
+    yield fx.emit({ type: 'log', level: 'warn', message: 're-register after raced eviction failed', data: { hash, error } });
+  }
 }
 
 /** Drop acked outbox items membership never named within the grace window. */

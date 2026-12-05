@@ -43,7 +43,7 @@ return posts.data.map((p) => <PostRow key={String(p.id)} post={p} />);
 - Build the query inline; the hook re-registers only when its identity (surql + vars) changes.
 - `null` skips: `useQuery(id ? db.query('post').where({ id }).one().build() : null)`.
 - Result: `data`, `error`, `isLoading` (cold first load only), `isFetching`, `isAuthoritative`, `hasData`, `isEmpty` (server said "no rows"), `isSettled` (authoritative and idle).
-- Options: `{ enabled?: boolean, deregisterOnCleanup?: boolean }`.
+- Options: `{ enabled?: boolean, deregisterOnCleanup?: boolean, deregisterGraceMs?: number }` (`deregisterGraceMs` overrides the client's 15 s eviction grace; `0` evicts at once).
 - `usePreload(query)` warms the cache for a likely-next screen.
 
 ## Mutations

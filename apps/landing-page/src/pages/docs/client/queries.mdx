@@ -89,7 +89,8 @@ Two options are worth knowing:
 | Option | Effect |
 | --- | --- |
 | `enabled: () => boolean` | Skip registration until the accessor returns `true`. |
-| `deregisterOnCleanup: true` | Tear the synced view down on unmount instead of keeping it warm. See [Pagination](/docs/client/pagination). |
+| `deregisterOnCleanup: true` | Tear the synced view down after `deregisterGraceMs` (default 15 s) once unsubscribed or re-keyed, instead of keeping it warm for its full TTL. Re-subscribing within the grace window cancels eviction. See [Pagination](/docs/client/pagination). |
+| `deregisterGraceMs: number` | Override the client's `deregisterGraceMs` for this query (`0` evicts immediately). |
 
 If your app is wrapped in `<Sp00kyProvider>`, you can drop the first argument and call
 `useQuery(() => …)`. The client comes from context.

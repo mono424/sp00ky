@@ -211,12 +211,13 @@ export function* readMembership(
     { now }
   );
   const byHash = new Map(entries.map((e) => [e.def.hash, e]));
+  const priority = opts.force ? 'normal' : 'low';
   const single = (e: QueryEntry) =>
-    fx.remote.query(sql.singleSnapshotSelect(table), { in: e.def.id }, env.remoteTimeoutMs);
+    fx.remote.query(sql.singleSnapshotSelect(table), { in: e.def.id }, env.remoteTimeoutMs, priority);
   const requests = chunks.map((chunk) =>
     chunk.length === 1
       ? single(byHash.get(chunk[0])!)
-      : fx.remote.query(sql.batchSnapshotSelect(table), { ins: chunk.map((h) => byHash.get(h)!.def.id) }, env.remoteTimeoutMs)
+      : fx.remote.query(sql.batchSnapshotSelect(table), { ins: chunk.map((h) => byHash.get(h)!.def.id) }, env.remoteTimeoutMs, priority)
   );
   const results = (yield fx.all(requests)) as Settled[];
 

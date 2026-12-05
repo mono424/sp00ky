@@ -52,7 +52,7 @@ Vite needs `vite-plugin-wasm`, `build.target: 'esnext'`, `optimizeDeps.exclude: 
   - `hasData`: rows for a list, a row for `.one()`.
   - `isEmpty`: authoritative AND no data. Empty states go on this, never on `!hasData`.
   - `isSettled`: authoritative AND idle. Gate windowed-list end detection and create-if-missing on it. Not monotonic.
-  - Options: `enabled?: boolean`, `deregisterOnCleanup?: boolean`.
+  - Options: `enabled?: boolean`, `deregisterOnCleanup?: boolean`, `deregisterGraceMs?: number` (`deregisterGraceMs` overrides the client's 15 s eviction grace; `0` evicts at once).
   - On an identity change the previous `data` stays until the new identity emits (flags reset), so growing `.limit()` never flashes empty.
 - **`usePreload(query, options?)`**: fire-and-forget prewarm of a likely-next query (`db.preload`), keyed on its identity. Options: `enabled?: boolean`, `signal?`.
 - **`useSubmission(fn)`**: `{ submit, pending, error, result, clearError }`. `submit` is stable, calls the latest `fn`, never rejects. No optimistic layer: the engine already commits locally first.

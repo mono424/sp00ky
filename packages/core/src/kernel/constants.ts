@@ -85,6 +85,10 @@ export const GC_CHUNK = 200;
 export const VIEW_RETENTION_MS = 14 * 24 * 60 * 60 * 1000;
 /** Remote adapter slot limit. */
 export const REMOTE_CONCURRENCY = 16;
+/** Max concurrent low-priority remote RPCs (preloads, polls, heartbeats) out of the remote slot budget. */
+export const REMOTE_LOW_PRIORITY_SLOTS = 2;
+/** Default grace period before `deregisterQuery` evicts an unsubscribed view. */
+export const DEREGISTER_GRACE_MS = 15_000;
 /** Rolling telemetry sample window per query. */
 export const TELEMETRY_SAMPLE_WINDOW = 100;
 

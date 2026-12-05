@@ -194,11 +194,13 @@ describe('Runtime state hooks', () => {
     const events: string[] = [];
     const off = rt.on('activity:changed', (e) => events.push(JSON.stringify(e)));
     rt.on('*', (e) => events.push(`*${e.type}`));
+    // Unsubscribed query (preload) does not drive activity until a subscriber attaches.
     rt.update(R.applyLifecycle('q', { type: 'fetch-begin' }));
-    expect(events).toEqual(['{"type":"activity:changed","fetching":1,"pending":0}', '*activity:changed']);
-    off();
+    expect(events).toEqual([]);
     const rows: unknown[] = [];
     const unsub = rt.subscribe('q', (r) => rows.push(r), { immediate: true });
+    expect(events).toEqual(['{"type":"activity:changed","fetching":1,"pending":0}', '*activity:changed']);
+    off();
     expect(rows).toEqual([[]]);
     expect(rt.state.queries.get('q')!.subscribers).toBe(1);
     rt.emit({ type: 'query:records', hash: 'q', records: [{ id: 1 }] });

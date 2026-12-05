@@ -72,7 +72,7 @@ export class PostList {
 
 - Pass a function; it re-runs when the signals it reads change, and the query re-registers only when its identity (surql + vars) changes. Return `null` to skip.
 - Result signals: `data`, `error`, `isLoading` (cold first load only), `isFetching`, `isAuthoritative`, `hasData`, `isEmpty` (server said "no rows"), `isSettled` (authoritative and idle).
-- Options: `{ enabled?, deregisterOnCleanup?, injector? }`. `injectPreload(() => query)` warms the cache for a likely-next screen.
+- Options: `{ enabled?, deregisterOnCleanup?, deregisterGraceMs?, injector? }` (`deregisterGraceMs` overrides the client's 15 s eviction grace; `0` evicts at once). `injectPreload(() => query)` warms the cache for a likely-next screen.
 
 ## Mutations
 

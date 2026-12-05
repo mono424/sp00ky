@@ -19,6 +19,7 @@ export type RuntimeEvent =
   | { type: 'FetchRows' }
   | { type: 'Materialize'; hash: QueryHash }
   | { type: 'MaterializeDirty' }
+  | { type: 'EvictQuery'; hash: QueryHash }
   | { type: 'LifecycleTick' }
   | { type: 'GcTick' }
   | { type: 'Drain' }

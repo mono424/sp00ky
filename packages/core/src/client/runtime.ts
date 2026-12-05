@@ -245,6 +245,7 @@ export class Runtime {
   }
 
   subscribe(hash: QueryHash, cb: QueryUpdateCallback, options: { immediate?: boolean } = {}): () => void {
+    this.cancelEvict(hash);
     const set = this.recordSubs.get(hash) ?? new Set();
     set.add(cb);
     this.recordSubs.set(hash, set);
@@ -258,6 +259,18 @@ export class Runtime {
       if (set.size === 0) this.recordSubs.delete(hash);
       this.setState(R.unsubscribe(hash, this.adapters.clock.now())(this.stateValue));
     };
+  }
+
+  /** Defer eviction of an unsubscribed query; cancelled automatically if a subscriber attaches. */
+  scheduleEvict(hash: QueryHash, delayMs: number): void {
+    this.adapters.timers.set(`evict:${hash}`, delayMs, () => {
+      void this.dispatch({ type: 'EvictQuery', hash });
+    });
+  }
+
+  /** Cancel a pending deferred eviction for `hash`, if any. */
+  cancelEvict(hash: QueryHash): void {
+    this.adapters.timers.clear(`evict:${hash}`);
   }
 
   subscribeStatus(hash: QueryHash, cb: QueryStatusCallback, options: { immediate?: boolean } = {}): () => void {

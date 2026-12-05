@@ -1,7 +1,7 @@
 import type { Diagnostic} from 'surrealdb';
 import { DEFAULT_LOCAL_OP_TIMEOUT_MS, LocalOpTimeoutError } from './errors';
 import { applyDiagnostics, DateTime, RecordId, Surreal } from 'surrealdb';
-import type { LocalWorkers, Sp00kyConfig } from '../../types';
+import type { LocalWorkers, QueryPriority, Sp00kyConfig } from '../../types';
 import type { Logger } from '../logger/index';
 import { AbstractDatabaseService } from './database';
 import { createDatabaseEventSystem, DatabaseEventTypes } from './events/index';
@@ -155,7 +155,7 @@ export class LocalDatabaseService extends AbstractDatabaseService {
   override async query<T extends unknown[]>(
     query: string,
     vars?: Record<string, unknown>,
-    opts?: { epoch?: number }
+    opts?: { epoch?: number; priority?: QueryPriority }
   ): Promise<T> {
     await this.gate;
     // A write whose async chain started before a bucket switch must not land
@@ -164,13 +164,13 @@ export class LocalDatabaseService extends AbstractDatabaseService {
     if (opts?.epoch !== undefined && opts.epoch !== this.storeEpoch) {
       throw new StaleEpochError();
     }
-    return super.query(query, vars);
+    return super.query(query, vars, opts);
   }
 
   override async execute<T>(
     query: SealedQuery<T>,
     vars?: Record<string, unknown>,
-    opts?: { epoch?: number }
+    opts?: { epoch?: number; priority?: QueryPriority }
   ): Promise<T> {
     const raw = await this.query<unknown[]>(query.sql, vars, opts);
     return query.extract(raw);

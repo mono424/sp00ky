@@ -395,6 +395,37 @@ describe('createQuery', () => {
     });
   });
 
+  it('deregisterOnCleanup deregisters previous hash on reactive re-keying and forwards deregisterGraceMs', async () => {
+    const eng = mockEngine();
+    await createRoot(async (dispose) => {
+      const [key, setKey] = createSignal('h1');
+      const q = createQuery<any, any, any, any, false, any>(eng.db, () => mockQuery(key()), {
+        deregisterOnCleanup: true,
+        deregisterGraceMs: 5000,
+      });
+      createEffect(
+        () => q.data(),
+        () => {}
+      );
+      flush();
+      await settle();
+      expect(eng.hasSub('h1')).toBe(true);
+
+      setKey('h2');
+      flush();
+      await settle();
+      expect(eng.unsubscribed).toContain('h1');
+      expect(eng.deregistered).toEqual(['h1']);
+      expect(eng.sp00ky.deregisterQuery).toHaveBeenLastCalledWith('h1', { graceMs: 5000 });
+      expect(eng.hasSub('h2')).toBe(true);
+
+      dispose();
+      await settle();
+      expect(eng.deregistered).toEqual(['h1', 'h2']);
+      expect(eng.sp00ky.deregisterQuery).toHaveBeenLastCalledWith('h2', { graceMs: 5000 });
+    });
+  });
+
   it('reports frontend timing per emission', async () => {
     const eng = mockEngine();
     await createRoot(async (dispose) => {

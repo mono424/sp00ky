@@ -4,6 +4,7 @@ import type {
   DatabaseEventSystem,
   DatabaseEventTypes} from './events/index';
 import type { SealedQuery } from '../../utils/surql';
+import type { QueryPriority } from '../../types';
 import { withTimeout } from '../../utils/index';
 
 export abstract class AbstractDatabaseService {
@@ -63,26 +64,54 @@ export abstract class AbstractDatabaseService {
    * something when this is above 1.
    */
   protected maxConcurrentQueries = 1;
+  /**
+   * Maximum concurrent `'low'` priority statements when `maxConcurrentQueries > 1`.
+   * Leaves slots immediately available for foreground clicks/mutations even while
+   * background preloads or polls are queued. Ignored when `maxConcurrentQueries === 1`.
+   */
+  protected maxLowPriorityQueries = Number.POSITIVE_INFINITY;
   private inFlightQueries = 0;
-  private queryWaiters: Array<() => void> = [];
+  private inFlightLowQueries = 0;
+  private highWaiters: Array<() => void> = [];
+  private normalWaiters: Array<() => void> = [];
+  private lowWaiters: Array<() => void> = [];
 
-  /** FIFO slot acquisition, so `maxConcurrentQueries = 1` keeps strict order. */
-  private acquireQuerySlot(): Promise<void> {
-    if (this.inFlightQueries < this.maxConcurrentQueries) {
+  /**
+   * Slot acquisition. Strict FIFO when `maxConcurrentQueries <= 1` (local DB);
+   * priority-tiered (`high` -> `normal` -> `low`) with a low-priority cap when
+   * concurrent (remote DB).
+   */
+  private acquireQuerySlot(priority: QueryPriority = 'normal'): Promise<void> {
+    const effectivePriority: QueryPriority = this.maxConcurrentQueries <= 1 ? 'normal' : priority;
+    const lowAllowed = effectivePriority !== 'low' || this.inFlightLowQueries < this.maxLowPriorityQueries;
+    if (this.inFlightQueries < this.maxConcurrentQueries && lowAllowed) {
       this.inFlightQueries++;
+      if (effectivePriority === 'low') this.inFlightLowQueries++;
       return Promise.resolve();
     }
+    const queue =
+      effectivePriority === 'high'
+        ? this.highWaiters
+        : effectivePriority === 'low'
+          ? this.lowWaiters
+          : this.normalWaiters;
     return new Promise<void>((resolve) => {
-      this.queryWaiters.push(() => {
+      queue.push(() => {
         this.inFlightQueries++;
+        if (effectivePriority === 'low') this.inFlightLowQueries++;
         resolve();
       });
     });
   }
 
-  private releaseQuerySlot(): void {
+  private releaseQuerySlot(priority: QueryPriority = 'normal'): void {
+    const effectivePriority: QueryPriority = this.maxConcurrentQueries <= 1 ? 'normal' : priority;
     this.inFlightQueries--;
-    const next = this.queryWaiters.shift();
+    if (effectivePriority === 'low') this.inFlightLowQueries--;
+    const next =
+      this.highWaiters.shift() ??
+      this.normalWaiters.shift() ??
+      (this.inFlightLowQueries < this.maxLowPriorityQueries ? this.lowWaiters.shift() : undefined);
     if (next) next();
   }
 
@@ -92,8 +121,8 @@ export abstract class AbstractDatabaseService {
    * Bounded by {@link queryTimeoutMs}, like the statements it waits on.
    */
   protected async drainStatements(): Promise<void> {
-    for (let i = 0; i < this.maxConcurrentQueries; i++) await this.acquireQuerySlot();
-    for (let i = 0; i < this.maxConcurrentQueries; i++) this.releaseQuerySlot();
+    for (let i = 0; i < this.maxConcurrentQueries; i++) await this.acquireQuerySlot('normal');
+    for (let i = 0; i < this.maxConcurrentQueries; i++) this.releaseQuerySlot('normal');
   }
 
   /**
@@ -113,8 +142,17 @@ export abstract class AbstractDatabaseService {
    * slot is released, even though the underlying RPC is still parked in the
    * SDK's pending map.
    */
-  async query<T extends unknown[]>(query: string, vars?: Record<string, unknown>): Promise<T> {
-    return this.runStatement<T>(query, vars, () => this.client.query(query, vars) as unknown as Promise<T>);
+  async query<T extends unknown[]>(
+    query: string,
+    vars?: Record<string, unknown>,
+    options?: { priority?: QueryPriority }
+  ): Promise<T> {
+    return this.runStatement<T>(
+      query,
+      vars,
+      () => this.client.query(query, vars) as unknown as Promise<T>,
+      options?.priority
+    );
   }
 
   /**
@@ -125,20 +163,31 @@ export abstract class AbstractDatabaseService {
    */
   async queryResponses(
     query: string,
-    vars?: Record<string, unknown>
+    vars?: Record<string, unknown>,
+    options?: { priority?: QueryPriority }
   ): Promise<Array<{ status: 'OK'; result: unknown } | { status: 'ERR'; error: string }>> {
-    return this.runStatement(query, vars, async () => {
-      const responses = await this.client.query(query, vars).responses();
-      return responses.map((r) =>
-        r.success
-          ? { status: 'OK' as const, result: r.result }
-          : { status: 'ERR' as const, error: r.error instanceof Error ? r.error.message : String(r.error) }
-      );
-    });
+    return this.runStatement(
+      query,
+      vars,
+      async () => {
+        const responses = await this.client.query(query, vars).responses();
+        return responses.map((r) =>
+          r.success
+            ? { status: 'OK' as const, result: r.result }
+            : { status: 'ERR' as const, error: r.error instanceof Error ? r.error.message : String(r.error) }
+        );
+      },
+      options?.priority
+    );
   }
 
-  private async runStatement<T>(query: string, vars: Record<string, unknown> | undefined, dispatch: () => Promise<T>): Promise<T> {
-    await this.acquireQuerySlot();
+  private async runStatement<T>(
+    query: string,
+    vars: Record<string, unknown> | undefined,
+    dispatch: () => Promise<T>,
+    priority: QueryPriority = 'normal'
+  ): Promise<T> {
+    await this.acquireQuerySlot(priority);
     try {
       await this.beforeQuery();
       const startTime = performance.now();
@@ -187,7 +236,7 @@ export abstract class AbstractDatabaseService {
         throw err;
       }
     } finally {
-      this.releaseQuerySlot();
+      this.releaseQuerySlot(priority);
     }
   }
 

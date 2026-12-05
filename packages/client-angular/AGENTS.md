@@ -74,7 +74,7 @@ Missing any of these shows as a 404 on `worker-agent.mjs` / a `.wasm` file and a
   - `hasData`: rows for a list, a row for `.one()`.
   - `isEmpty`: authoritative AND no data. Empty states go on this, never on `!hasData()`.
   - `isSettled`: authoritative AND idle. Gate windowed-list end detection and create-if-missing on it. Not monotonic.
-  - Options: `enabled?: boolean | Signal<boolean> | (() => boolean)`, `deregisterOnCleanup?: boolean`, `injector?: Injector`.
+  - Options: `enabled?: boolean | Signal<boolean> | (() => boolean)`, `deregisterOnCleanup?: boolean`, `deregisterGraceMs?: number` (`deregisterGraceMs` overrides the client's 15 s eviction grace; `0` evicts at once), `injector?: Injector`.
   - On an identity change the previous `data` stays until the new identity emits (flags reset), so growing `.limit()` never flashes empty.
 - **`injectPreload(query, options?)`**: fire-and-forget prewarm of a likely-next query, keyed on its identity. Options: `enabled?`, `signal?`, `injector?`.
 - **`injectSubmission(fn)`**: `{ submit, pending, error, result, clearError }`. `submit` never rejects. No injection context needed.

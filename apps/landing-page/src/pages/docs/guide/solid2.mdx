@@ -128,7 +128,7 @@ A query that painted cached rows is therefore **not loading** while the server i
 up, and a list that is merely waiting for the server is **not empty**. Gates built on
 `isLoading()` / `isEmpty()` stop guessing with timeouts.
 
-Options: `{ enabled?: () => boolean, deregisterOnCleanup?: boolean }`, as in client-solid.
+Options: `{ enabled?: () => boolean, deregisterOnCleanup?: boolean, deregisterGraceMs?: number }`. `deregisterOnCleanup` fires on both unmount and reactive query re-keying; `deregisterGraceMs` overrides the client's default 15 s grace window (`0` evicts immediately).
 
 <Warning title="Rows are store proxies">
   Solid 2 stores wrap class instances too and serve their methods bound. A `RecordId` read out of a

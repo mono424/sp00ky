@@ -130,6 +130,11 @@ export interface QueryOptions extends InjectOptions {
    * scrolling back to a torn-down window re-registers it.
    */
   deregisterOnCleanup?: boolean;
+  /**
+   * Override the client's `deregisterGraceMs` (default 15_000 ms) for this
+   * injection when `deregisterOnCleanup` is true. Pass `0` for immediate eviction.
+   */
+  deregisterGraceMs?: number;
 }
 
 /** A live query. Every field is a read-only signal: `posts.data()`, `posts.isLoading()`. */
@@ -401,7 +406,10 @@ export function injectQuery(
       // sees the true remaining-subscriber count.
       inject(DestroyRef).onDestroy(() => {
         attach.destroy();
-        if (activeHash) sp00ky.deregisterQuery(activeHash);
+        if (!activeHash) return;
+        const graceMs = options?.deregisterGraceMs;
+        if (graceMs !== undefined) sp00ky.deregisterQuery(activeHash, { graceMs });
+        else sp00ky.deregisterQuery(activeHash);
       });
     }
 

@@ -356,6 +356,15 @@ export interface Sp00kyConfig<S extends SchemaStructure> {
    */
   channels?: ChannelsConfig;
   /**
+   * Default grace period (ms) before `deregisterQuery` evicts a query after its
+   * last subscriber leaves. Re-subscribing within the window cancels eviction,
+   * so bouncing back to a recently visited view costs no WASM rebuild or remote
+   * re-registration. Pass `0` for immediate eviction. Can also be overridden per
+   * call (`deregisterQuery(hash, { graceMs })`) or per hook (`deregisterGraceMs`).
+   * Defaults to `15_000` (15 seconds).
+   */
+  deregisterGraceMs?: number;
+  /**
    * Cadence (ms) for the `_00_list_ref` poll that catches cross-session
    * UPDATEs the SurrealDB v3 LIVE-permission gap drops. Lower = faster
    * convergence + more query load; higher = the inverse. Non-positive
@@ -726,6 +735,19 @@ export type QueryConfigRecord = QueryConfig & { id: string };
  *   flip back to `idle`, so idle status never races ahead of the rows.
  */
 export type QueryStatus = 'idle' | 'fetching';
+
+/** Scheduling tier on the remote database queue (ignored on serialized local stores). */
+export type QueryPriority = 'high' | 'normal' | 'low';
+
+/** Options for `deregisterQuery`. */
+export interface DeregisterQueryOptions {
+  /**
+   * Milliseconds to keep an unsubscribed view alive before evicting it.
+   * Re-subscribing within the window cancels eviction. Pass `0` to evict
+   * immediately. Defaults to the client's `deregisterGraceMs` (15_000 ms).
+   */
+  graceMs?: number;
+}
 
 /**
  * What the server's `_00_query` row says about a view, read alongside its

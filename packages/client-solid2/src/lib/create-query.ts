@@ -10,7 +10,6 @@ import {
   createMemo,
   createSignal,
   createStore,
-  onCleanup,
   untrack,
   type Accessor,
 } from 'solid-js';
@@ -36,12 +35,17 @@ export type QueryOptions = {
   enabled?: () => boolean;
   /**
    * Tear down the query (remote `_00_query` view + local WASM view) when this
-   * hook is disposed and no other subscriber remains, instead of keeping it
-   * resident for cheap re-subscription. Use for viewport-windowed lists that
-   * mount/unmount a query per scroll window and want off-screen windows
-   * cancelled. Trade-off: scrolling back to a torn-down window re-registers it.
+   * hook is disposed or re-keys onto a different query and no other subscriber
+   * remains, instead of keeping it resident for the full TTL. Use for
+   * viewport-windowed lists or detail views that mount/unmount a query per
+   * entity/window. Trade-off: revisiting after the grace period re-registers it.
    */
   deregisterOnCleanup?: boolean;
+  /**
+   * Override the client's `deregisterGraceMs` (default 15_000 ms) for this
+   * hook when `deregisterOnCleanup` is true. Pass `0` for immediate eviction.
+   */
+  deregisterGraceMs?: number;
 };
 
 export type CreateQueryResult<TData> = {
@@ -201,9 +205,15 @@ export function createQuery<
   const [hasPainted, setHasPainted] = createSignal(seed !== undefined, { ownedWrite: true });
   const [isFetching, setIsFetching] = createSignal(false, { ownedWrite: true });
 
-  // The hash of the currently-installed subscription, for opt-in deregister on
-  // dispose (see `deregisterOnCleanup`).
-  let activeHash: string | undefined;
+  // Helper to request eviction for a hash left behind by re-keying or dispose.
+  const deregister = (hash: string) => {
+    if (!options?.deregisterOnCleanup) return;
+    if (options.deregisterGraceMs !== undefined) {
+      sp00ky.deregisterQuery(hash, { graceMs: options.deregisterGraceMs });
+    } else {
+      sp00ky.deregisterQuery(hash);
+    }
+  };
 
   // Results live in a plain store, written from the engine's subscription
   // callback and reconciled in place keyed by `id`, so unchanged rows keep
@@ -273,10 +283,12 @@ export function createQuery<
       }
 
       const cleanups: (() => void)[] = [];
+      const pendingUnsubs = new Set<Promise<void>>();
       let disposed = false;
       // Authority as last delivered. Kept here because a signal read right
       // after its write still returns the old value.
       let wasKnown = false;
+      let runHash: string | undefined;
       // `sp00ky.subscribe` resolves its unsubscribe asynchronously; the status
       // subscription returns one directly. Accept both, and if teardown already
       // happened while the promise was in flight, unsubscribe immediately.
@@ -287,11 +299,13 @@ export function createQuery<
           else cleanups.push(c);
           return;
         }
-        void Promise.resolve(c).then((fn) => {
+        const p = Promise.resolve(c).then((fn) => {
+          pendingUnsubs.delete(p);
           if (typeof fn !== 'function') return;
           if (disposed) fn();
           else cleanups.push(fn);
         });
+        pendingUnsubs.add(p);
       };
 
       /**
@@ -304,8 +318,11 @@ export function createQuery<
       query
         .run()
         .then(({ hash }: { hash: string }) => {
-          if (disposed || myRun !== runId) return;
-          activeHash = hash;
+          if (disposed || myRun !== runId) {
+            deregister(hash);
+            return;
+          }
+          runHash = hash;
 
           // Mirror the query's fetch status so the UI can show a "loading
           // more" state while the sync engine pulls records in the background.
@@ -378,6 +395,19 @@ export function createQuery<
       return () => {
         disposed = true;
         for (const c of cleanups) c();
+        // Opt-in: schedule eviction once this run (its last subscriber) is gone
+        // — covers both component disposal and reactive re-keying (e.g. params.id
+        // changing without unmounting). Subscriptions above have already been
+        // torn down synchronously where possible; if `subscribe` returned a
+        // Promise, defer `deregister` one microtask so its unsubscribe lands first.
+        if (options?.deregisterOnCleanup && runHash) {
+          const hashToDrop = runHash;
+          if (pendingUnsubs.size > 0) {
+            void Promise.all([...pendingUnsubs]).then(() => deregister(hashToDrop));
+          } else {
+            deregister(hashToDrop);
+          }
+        }
       };
     }
   );
@@ -415,18 +445,6 @@ export function createQuery<
     readyGate();
     return data();
   };
-
-  // Tear down the live subscription when the hook's owner is disposed. The
-  // projection's own onCleanup (inside the compute) already unsubscribes; this
-  // hook-scope cleanup only handles the opt-in query deregistration.
-  onCleanup(() => {
-    // Opt-in: cancel the query once this hook (its last subscriber) is gone.
-    // The compute's cleanup removed this hook's callback, so deregisterQuery's
-    // refcount guard sees the true remaining-subscriber count.
-    if (options?.deregisterOnCleanup && activeHash) {
-      sp00ky.deregisterQuery(activeHash);
-    }
-  });
 
   const hasData = () => {
     const v = store.value as unknown;

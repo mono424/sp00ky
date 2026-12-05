@@ -119,7 +119,7 @@ export function* drain(env: SagaEnv): Saga<void> {
     const req = remoteBatch(rows, new Set(batch.filter((i) => i.inDoubt).map((i) => i.id)));
     let results: StatementResult[];
     try {
-      const raw = (yield fx.remote.query(req.sql, req.vars, env.pushTimeoutMs)) as unknown;
+      const raw = (yield fx.remote.query(req.sql, req.vars, env.pushTimeoutMs, 'high')) as unknown;
       // A response without statement results is a transport fault: every
       // row stays queued, in doubt (handled as `!r` below).
       results = Array.isArray(raw) ? (raw as StatementResult[]) : [];

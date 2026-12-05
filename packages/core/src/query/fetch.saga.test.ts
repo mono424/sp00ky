@@ -153,6 +153,86 @@ describe('fetchRows', () => {
     expect(calls).toBe(2);
     expect(out.state.versions.get('thing:2')).toBe(1);
   });
+  it('marks fetches on already-answered queries as background and assigns remote priority', async () => {
+    const answeredState = primed(
+      buildState([
+        buildEntry({
+          def: { hash: 'painted' },
+          subscribers: 1,
+          lifecycle: { phase: 'live', answered: true, notified: true },
+          remoteArray: [['thing:1', 2]],
+        }),
+      ])
+    );
+    const seen: Array<{ fetchDepth: number; backgroundDepth: number; priority?: string }> = [];
+    const out = await runPure(fetchRows(env), {
+      state: answeredState,
+      handlers: {
+        'remote.query': (e: any, ctx) => {
+          const l = ctx.state.queries.get('painted')!.lifecycle;
+          seen.push({ fetchDepth: l.fetchDepth, backgroundDepth: l.backgroundDepth, priority: e.priority });
+          return [ok([{ id: new RecordId('thing', '1'), a: 'v2' }])];
+        },
+        'local.execute': () => undefined,
+        'ssp.ingest': () => undefined,
+      },
+    });
+    expect(seen).toEqual([{ fetchDepth: 1, backgroundDepth: 1, priority: 'normal' }]);
+    expect(out.state.queries.get('painted')!.lifecycle).toMatchObject({ fetchDepth: 0, backgroundDepth: 0 });
+
+    const coldSubscribed = primed(
+      buildState([
+        buildEntry({
+          def: { hash: 'cold' },
+          subscribers: 1,
+          lifecycle: { phase: 'live', answered: false },
+          remoteArray: [['thing:2', 1]],
+        }),
+      ])
+    );
+    let coldPriority: string | undefined;
+    await runPure(fetchRows(env), {
+      state: coldSubscribed,
+      handlers: {
+        'remote.query': (e: any, ctx) => {
+          const l = ctx.state.queries.get('cold')!.lifecycle;
+          expect(l.fetchDepth).toBe(1);
+          expect(l.backgroundDepth).toBe(0);
+          coldPriority = e.priority;
+          return [ok([{ id: new RecordId('thing', '2'), a: 'v1' }])];
+        },
+        'local.execute': () => undefined,
+        'ssp.ingest': () => undefined,
+      },
+    });
+    expect(coldPriority).toBe('high');
+
+    const preloadOnly = primed(
+      buildState([
+        buildEntry({
+          def: { hash: 'pre' },
+          subscribers: 0,
+          lifecycle: { phase: 'live', answered: false },
+          remoteArray: [['thing:3', 1]],
+        }),
+      ])
+    );
+    let preloadPriority: string | undefined;
+    await runPure(fetchRows(env), {
+      state: preloadOnly,
+      handlers: {
+        'remote.query': (e: any) => {
+          preloadPriority = e.priority;
+          return [ok([{ id: new RecordId('thing', '3'), a: 'v1' }])];
+        },
+        'local.execute': () => undefined,
+        'ssp.ingest': () => undefined,
+      },
+    });
+    // Row downloads run on the serial fetch lane and never drop below `normal`,
+    // so a preload batch never holds up a foreground click's download behind it.
+    expect(preloadPriority).toBe('normal');
+  });
 });
 
 describe('landChunk', () => {

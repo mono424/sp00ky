@@ -105,14 +105,19 @@ describe('needed / planFetch / settled', () => {
     expect(S.queryStatus(R.applyLifecycle('a', { type: 'fetch-begin' })(s), 'a')).toBe('fetching');
     expect(S.queryStatus(s, 'missing')).toBeUndefined();
   });
-  it('fetchingQueryCount counts entries with fetch depth', () => {
-    const s = buildState([e('a', { lifecycle: { fetchDepth: 2 } }), e('b')]);
+  it('fetchingQueryCount counts subscribed entries with foreground fetch depth', () => {
+    const s = buildState([
+      e('a', { subscribers: 1, lifecycle: { fetchDepth: 2 } }),
+      e('preload', { subscribers: 0, lifecycle: { fetchDepth: 1 } }),
+      e('b', { subscribers: 1 }),
+    ]);
     expect(S.fetchingQueryCount(s)).toBe(1);
   });
-  it('fetchingQueryCount leaves out background re-verification', () => {
+  it('fetchingQueryCount leaves out background re-verification and unsubscribed preloads', () => {
     const s = buildState([
-      e('verifying', { lifecycle: { phase: 'cached', fetchDepth: 1, backgroundDepth: 1 } }),
-      e('downloading', { lifecycle: { phase: 'live', fetchDepth: 2, backgroundDepth: 1 } }),
+      e('verifying', { subscribers: 1, lifecycle: { phase: 'cached', fetchDepth: 1, backgroundDepth: 1 } }),
+      e('downloading', { subscribers: 1, lifecycle: { phase: 'live', fetchDepth: 2, backgroundDepth: 1 } }),
+      e('unsubscribed', { subscribers: 0, lifecycle: { phase: 'cold', fetchDepth: 1, backgroundDepth: 0 } }),
     ]);
     expect(S.fetchingQueryCount(s)).toBe(1);
     expect(S.queryStatus(s, 'verifying')).toBe('fetching');

@@ -59,12 +59,16 @@ export function BucketImage(props: BucketImageProps): JSX.Element {
     typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
 
   const root = document.createElement('div');
+  // Establish a positioning context immediately (before onMount) so the
+  // absolutely positioned placeholder/img layers never escape on first paint.
+  root.style.position = 'relative';
   createEffect(() => {
     root.className = props.class ?? '';
   });
-  // Layers are absolutely positioned; give them an anchor without stomping on
-  // a caller class that already positions the container (inline would win).
   onMount(() => {
+    // If a caller class already sets non-static positioning (e.g. absolute/fixed),
+    // clear our inline fallback so the class wins cleanly.
+    root.style.position = '';
     if (getComputedStyle(root).position === 'static') root.style.position = 'relative';
   });
 
@@ -90,7 +94,11 @@ export function BucketImage(props: BucketImageProps): JSX.Element {
 
   const img = document.createElement('img');
   img.decoding = 'async';
-  img.style.cssText = `${LAYER_STYLE}opacity:0;`;
+  const initiallyReady = image.ready();
+  img.style.cssText = `${LAYER_STYLE}opacity:${initiallyReady ? '1' : '0'};`;
+  if (initiallyReady && image.url()) {
+    img.src = image.url()!;
+  }
   createEffect(() => {
     img.className = props.imgClass ?? '';
   });
@@ -101,9 +109,10 @@ export function BucketImage(props: BucketImageProps): JSX.Element {
     img.alt = props.alt ?? '';
   });
   createEffect(() => {
-    img.style.transition = reducedMotion
-      ? 'none'
-      : `opacity ${props.transition ?? 300}ms ${props.easing ?? 'cubic-bezier(0.16, 1, 0.3, 1)'}`;
+    img.style.transition =
+      reducedMotion || image.isHot()
+        ? 'none'
+        : `opacity ${props.transition ?? 300}ms ${props.easing ?? 'cubic-bezier(0.16, 1, 0.3, 1)'}`;
   });
   createEffect(() => {
     const url = image.url();
@@ -111,8 +120,8 @@ export function BucketImage(props: BucketImageProps): JSX.Element {
       img.removeAttribute('src');
       return;
     }
-    img.src = url;
-    image.gate(img);
+    if (img.getAttribute('src') !== url) img.src = url;
+    if (!image.ready()) image.gate(img);
   });
   createEffect(() => {
     img.style.opacity = image.ready() ? '1' : '0';
@@ -121,10 +130,14 @@ export function BucketImage(props: BucketImageProps): JSX.Element {
   // Placeholders leave the DOM once the fade is over (a shelf of covers should
   // not composite three layers each forever) and come back when the path
   // changes mid-life (`ready` re-arms via the hook).
-  const [settled, setSettled] = createSignal(false);
+  const [settled, setSettled] = createSignal(initiallyReady);
   createEffect(() => {
     if (!image.ready()) {
       setSettled(false);
+      return;
+    }
+    if (image.isHot()) {
+      setSettled(true);
       return;
     }
     const wait = (reducedMotion ? 0 : (props.transition ?? 300)) + 120;
@@ -136,6 +149,7 @@ export function BucketImage(props: BucketImageProps): JSX.Element {
     else if (!placeholder.isConnected) root.insertBefore(placeholder, img);
   });
 
-  root.append(placeholder, img);
+  if (initiallyReady) root.append(img);
+  else root.append(placeholder, img);
   return root;
 }

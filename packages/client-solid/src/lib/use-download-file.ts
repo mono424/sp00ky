@@ -1,4 +1,4 @@
-import { createSignal, createEffect, createMemo, onCleanup, type Accessor } from 'solid-js';
+import { createSignal, createEffect, createMemo, onCleanup, untrack, type Accessor } from 'solid-js';
 import type { SchemaStructure, BucketNames } from '@spooky-sync/query-builder';
 import type { BlobUrlLease } from '@spooky-sync/core';
 import type { SyncedDb } from '../index';
@@ -30,6 +30,8 @@ export interface UseDownloadFileOptions {
 
 export interface UseDownloadFileResult {
   url: Accessor<string | null>;
+  /** True when the current `url()` was acquired synchronously from the hot in-memory cache. */
+  isHot: Accessor<boolean>;
   isLoading: Accessor<boolean>;
   error: Accessor<Error | null>;
   refetch: () => void;
@@ -71,14 +73,37 @@ export function useDownloadFile<S extends SchemaStructure>(
 
   const useCache = options.cache !== false;
 
-  const [url, setUrl] = createSignal<string | null>(null);
-  const [isLoading, setIsLoading] = createSignal(false);
-  const [error, setError] = createSignal<Error | null>(null);
+  // Dedupe reactive reads that return the same path string so a parent query
+  // emission (e.g. a thread comment arriving) never releases and re-acquires
+  // the blob URL lease for an unchanged avatar.
+  const stablePath = createMemo(() => path());
 
   // Exactly one of these is held at a time: a refcounted lease on the shared
   // cache entry, or a private URL this instance minted and must revoke itself.
   let lease: BlobUrlLease | null = null;
   let privateUrl: string | null = null;
+  let seededPath: string | null | undefined;
+
+  // Try to grab a hot in-memory URL synchronously before the first render so
+  // already-decoded images (e.g. an avatar seen on the previous screen) paint
+  // on frame 0 without flashing a fallback initial or crossfade.
+  const initialPath = untrack(() => stablePath());
+  let initialUrl: string | null = null;
+  let initialHot = false;
+  if (useCache && initialPath && options.revalidate !== 'head') {
+    const hot = db.bucket(bucketName).peekUrl?.(initialPath) ?? null;
+    if (hot) {
+      lease = hot;
+      seededPath = initialPath;
+      initialUrl = hot.url;
+      initialHot = true;
+    }
+  }
+
+  const [url, setUrl] = createSignal<string | null>(initialUrl);
+  const [isHot, setIsHot] = createSignal(initialHot);
+  const [isLoading, setIsLoading] = createSignal(false);
+  const [error, setError] = createSignal<Error | null>(null);
 
   const [refetchSignal, setRefetchSignal] = createSignal(0);
   /** Consumed by the next effect run, so `refetch()` bypasses every layer once. */
@@ -93,33 +118,49 @@ export function useDownloadFile<S extends SchemaStructure>(
     }
   }
 
-  // Dedupe reactive reads that return the same path string so a parent query
-  // emission (e.g. a thread comment arriving) never releases and re-acquires
-  // the blob URL lease for an unchanged avatar.
-  const stablePath = createMemo(() => path());
-
   createEffect(() => {
     const filePath = stablePath();
     // Subscribe to refetch signal so effect re-runs
     refetchSignal();
 
+    const reload = reloadOnce;
+    reloadOnce = false;
+
+    // First effect run after a synchronous hot seed: already holding the lease.
+    if (!reload && seededPath !== undefined && filePath === seededPath && lease) {
+      seededPath = undefined;
+      return;
+    }
+    seededPath = undefined;
+
     releaseCurrent();
 
     if (!filePath) {
+      setIsHot(false);
       setUrl(null);
       setIsLoading(false);
       setError(null);
       return;
     }
 
-    const reload = reloadOnce;
-    reloadOnce = false;
+    const bucket = db.bucket(bucketName);
+    if (useCache && !reload && options.revalidate !== 'head') {
+      const hot = bucket.peekUrl?.(filePath) ?? null;
+      if (hot) {
+        lease = hot;
+        setIsHot(true);
+        setUrl(hot.url);
+        setIsLoading(false);
+        setError(null);
+        return;
+      }
+    }
 
     let cancelled = false;
+    setIsHot(false);
     setIsLoading(true);
     setError(null);
 
-    const bucket = db.bucket(bucketName);
     const resolve = useCache
       ? bucket
           .url(filePath, {
@@ -176,5 +217,5 @@ export function useDownloadFile<S extends SchemaStructure>(
     setRefetchSignal((n) => n + 1);
   };
 
-  return { url, isLoading, error, refetch };
+  return { url, isHot, isLoading, error, refetch };
 }

@@ -295,6 +295,17 @@ export class BucketHandle {
   }
 
   /**
+   * Synchronous refcounted object URL when `path` is already hot in the
+   * in-memory blob URL cache, or `null` otherwise. Callers MUST `release()` a
+   * non-null lease. Lets UI hooks paint already-cached images on frame 0
+   * without flashing a placeholder.
+   */
+  peekUrl(path: string): BlobUrlLease | null {
+    if (!this.blobs) return null;
+    return this.blobs.acquireHotUrl({ bucket: this.bucketName, path });
+  }
+
+  /**
    * A refcounted object URL for `path`, suitable for `<img src>`. The caller
    * MUST call `release()` when the URL goes off screen. Returns null when the
    * file does not exist, or when object URLs are unavailable (non-browser).

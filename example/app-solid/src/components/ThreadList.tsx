@@ -1,8 +1,9 @@
-import { For, Show, createSignal, onCleanup } from 'solid-js';
+import { For, Show, createEffect, createSignal, onCleanup } from 'solid-js';
 import { Dynamic } from 'solid-js/web';
 import { useNavigate } from '@solidjs/router';
 import { useQuery, useDb, createPreload } from '@spooky-sync/client-solid';
 import { createHotkey } from '../lib/keyboard';
+import { prefetchCollaborators } from '../lib/collaborators';
 import type { schema } from '../schema.gen';
 import { ProfilePicture } from './ProfilePicture';
 import { ArrowDownAZ, ArrowUpZA, CalendarArrowDown, CalendarArrowUp, Plus } from 'lucide-solid';
@@ -54,6 +55,13 @@ export function ThreadList() {
       .limit(10)
       .build()
   );
+
+  // Prewarm collaborator lists and their avatars for the visible threads so
+  // clicking into a thread paints invited people on frame 0.
+  createEffect(() => {
+    const ids = threads().map((t) => t.id);
+    if (ids.length > 0) void prefetchCollaborators(db, ids);
+  });
 
   const chooseSort = (next: Sort) => {
     setSort(next);

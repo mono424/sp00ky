@@ -6,7 +6,13 @@ import { useCrdtField, useDb, useQuery } from '@spooky-sync/client-solid';
 import { Lock, MoreVertical } from 'lucide-solid';
 import type { schema } from '../schema.gen';
 import { useAuth } from '../lib/auth';
-import { idString, toRecordId } from '../lib/ids';
+import {
+  collaboratorsCache,
+  loadThreadCollaborators,
+  prefetchCollaborators,
+  type Collaborator,
+} from '../lib/collaborators';
+import { idString } from '../lib/ids';
 import { createHotkey, isInputActive } from '../lib/keyboard';
 import { CollaborativeEditor } from './CollaborativeEditor';
 import { CommentBox } from './CommentBox';
@@ -17,18 +23,7 @@ import { ShareDialog } from './ShareDialog';
 import { ThreadSidebar } from './ThreadSidebar';
 import { Tooltip } from './Tooltip';
 
-interface Collaborator {
-  /** The `collaborates_on` edge, what removing them deletes. */
-  edge: string;
-  id: string;
-  username?: string;
-  profile_picture?: string | null;
-}
-
 const focusReply = () => document.querySelector<HTMLTextAreaElement>('#comment-textarea')?.focus();
-
-/** Per-thread cache of collaborator rows so switching threads paints avatars immediately. */
-const collaboratorsCache = new Map<string, Collaborator[]>();
 
 export function ThreadDetail() {
   const db = useDb<typeof schema>();
@@ -102,6 +97,13 @@ export function ThreadDetail() {
   });
   const collaborators = () => collaboratorsState.list;
 
+  // Prefetch collaborators for every sidebar thread in one query (covers direct
+  // loads of /thread/:id without visiting the home list first).
+  createEffect(() => {
+    const ids = threads().map((t) => t.id);
+    if (ids.length > 0) void prefetchCollaborators(db, ids);
+  });
+
   createEffect(() => {
     const id = params.id ? `thread:${params.id}` : undefined;
     if (!id) {
@@ -117,17 +119,9 @@ export function ThreadDetail() {
       )
     );
     let cancelled = false;
-    void db
-      .remoteQuery<[Array<{ id: unknown; user: Collaborator | null }>]>(
-        'SELECT id, in.* AS user FROM collaborates_on WHERE out = $thread',
-        { thread: toRecordId(id) }
-      )
-      .then(([rows]) => {
+    void loadThreadCollaborators(db, id)
+      .then((next) => {
         if (cancelled) return;
-        const next = rows.flatMap((r) =>
-          r.user ? [{ ...r.user, edge: idString(r.id), id: idString(r.user.id) }] : []
-        );
-        collaboratorsCache.set(id, next);
         setCollaboratorsState(
           'list',
           reconcile(
@@ -212,7 +206,7 @@ export function ThreadDetail() {
           isLoading={threadsResult.isLoading()}
         />
 
-        <div class="flex-1 overflow-y-auto">
+        <div class="flex-1 overflow-y-auto" style={{ 'scrollbar-gutter': 'stable' }}>
           <div class="max-w-3xl mx-auto w-full px-6 py-6">
             <Show
               when={thread()}
@@ -264,29 +258,31 @@ export function ThreadDetail() {
                       </div>
                       <div class="flex-1" />
 
-                      <div class="flex -space-x-1.5">
-                        <For each={collaborators()}>
-                          {(c) => (
-                            <div class="relative group">
-                              <Tooltip text={c.username || 'Collaborator'}>
-                                <div class="ring-2 ring-zinc-950 rounded-full">
-                                  <ProfilePicture path={c.profile_picture} username={c.username} size="xs" />
-                                </div>
-                              </Tooltip>
-                              <Show when={isAuthor()}>
-                                <button
-                                  onMouseDown={() => removeCollaborator(c.edge)}
-                                  class="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-zinc-900 border border-white/[0.06] text-zinc-500 hover:text-red-400 text-[10px] leading-none opacity-0 group-hover:opacity-100 transition-opacity"
-                                  title="Remove collaborator"
-                                  aria-label="Remove collaborator"
-                                >
-                                  ×
-                                </button>
-                              </Show>
-                            </div>
-                          )}
-                        </For>
-                      </div>
+                      <Show when={collaborators().length > 0}>
+                        <div class="flex items-center -space-x-1.5">
+                          <For each={collaborators()}>
+                            {(c) => (
+                              <div class="relative group flex items-center hover:z-10">
+                                <Tooltip text={c.username || 'Collaborator'}>
+                                  <div class="ring-2 ring-zinc-950 rounded-full leading-none">
+                                    <ProfilePicture path={c.profile_picture} username={c.username} size="xs" />
+                                  </div>
+                                </Tooltip>
+                                <Show when={isAuthor()}>
+                                  <button
+                                    onMouseDown={() => removeCollaborator(c.edge)}
+                                    class="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-zinc-900 border border-white/[0.06] text-zinc-500 hover:text-red-400 text-[10px] leading-none opacity-0 group-hover:opacity-100 transition-opacity"
+                                    title="Remove collaborator"
+                                    aria-label="Remove collaborator"
+                                  >
+                                    ×
+                                  </button>
+                                </Show>
+                              </div>
+                            )}
+                          </For>
+                        </div>
+                      </Show>
 
                       <div class="flex items-center gap-2">
                         <Show when={canEdit() && !threadData().published}>

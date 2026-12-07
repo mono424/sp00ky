@@ -204,6 +204,19 @@ export class BlobCache {
   }
 
   /**
+   * Synchronous refcounted lease when `key` already has an active or idle
+   * object URL in memory. Returns `null` on a miss so callers can fall back to
+   * async {@link acquireUrl}.
+   */
+  acquireHotUrl(key: BlobKey): BlobUrlLease | null {
+    if (!this.urlFactory) return null;
+    const id = blobKeyId(key);
+    const live = this.urls.get(id);
+    if (!live) return null;
+    return this.lease(id, live);
+  }
+
+  /**
    * An object URL for `key`, refcounted. Callers MUST `release()`; the URL is
    * revoked once the last holder lets go and it falls out of the hot window.
    */

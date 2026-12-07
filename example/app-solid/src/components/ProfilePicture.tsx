@@ -18,7 +18,7 @@ export function ProfilePicture(props: {
       bucket="profile_pictures"
       path={props.path}
       alt=""
-      class={`${sizeClasses[props.size ?? 'xs']} rounded-full overflow-hidden flex-shrink-0`}
+      class={`relative ${sizeClasses[props.size ?? 'xs']} rounded-full overflow-hidden flex-shrink-0`}
       fallback={
         <div class="w-full h-full bg-zinc-800 text-zinc-400 flex items-center justify-center font-semibold">
           {props.username?.charAt(0).toUpperCase() || '?'}

@@ -80,9 +80,12 @@ export function useBucketImage<S extends SchemaStructure>(
 
   const file = useDownloadFile(db, bucketName, path, options);
 
-  const [ready, setReady] = createSignal(false);
-  // A new url (path change, refetch) means a new undecoded bitmap.
-  createEffect(on(file.url, () => setReady(false), { defer: true }));
+  // Hot-cached object URLs were already decoded in this tab: mark ready
+  // immediately so mounting a fresh BucketImage paints on frame 0 without
+  // flashing the fallback plate or running a 300ms fade-in.
+  const [ready, setReady] = createSignal(file.isHot());
+  // A new url (path change, refetch) means a new undecoded bitmap unless hot.
+  createEffect(on(file.url, () => setReady(file.isHot()), { defer: true }));
 
   const gate = (img: HTMLImageElement) => {
     const done = () => setReady(true);

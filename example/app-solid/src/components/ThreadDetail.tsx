@@ -56,14 +56,12 @@ export function ThreadDetail() {
   };
   // Keep the rendered article mounted across the brief switch between warm
   // threads so `<Show>` doesn't tear down `<ProfilePicture>` and re-fade it on
-  // every click. Once the new query settles (or errors) without a match, fall
-  // through to "Thread not found" / error.
-  const thread = () => {
-    const matched = matchedThread();
-    if (matched) return matched;
-    if (threadResult.isSettled() || threadResult.error()) return null;
-    return threadResult.data() ?? null;
-  };
+  // every click. Notice `<Show>` evaluates before `useQuery`'s `createEffect`
+  // resets `isSettled()`, so checking `isSettled()` against a mismatched row
+  // would briefly return `null` on every click. When a target thread is truly
+  // missing (or cold), `subscribe` emits `[]` and `threadResult.data()` becomes
+  // `undefined`, which naturally enters the fallback ("Loading" / "Not found").
+  const thread = () => (threadResult.error() ? null : (threadResult.data() ?? null));
 
   // Comments live in their own top-level query so `author: me()` binds as a
   // `$author` parameter (safe for digit-prefixed record IDs like `user:1...`

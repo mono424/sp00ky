@@ -1,4 +1,4 @@
-import { createSignal, createEffect, onCleanup, type Accessor } from 'solid-js';
+import { createSignal, createEffect, createMemo, onCleanup, type Accessor } from 'solid-js';
 import type { SchemaStructure, BucketNames } from '@spooky-sync/query-builder';
 import type { SyncedDb } from '../index';
 import { useDb } from './context';
@@ -47,8 +47,10 @@ export function useBlurhash<S extends SchemaStructure>(
   const [hash, setHash] = createSignal<string | null>(null);
   const [isLoading, setIsLoading] = createSignal(false);
 
+  const stablePath = createMemo(() => path());
+
   createEffect(() => {
-    const filePath = path();
+    const filePath = stablePath();
     if (!filePath) {
       setHash(null);
       setIsLoading(false);

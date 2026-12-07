@@ -1,5 +1,6 @@
 import type { JSX } from 'solid-js';
-import { createResource, createSignal, For, onCleanup, Show } from 'solid-js';
+import { createEffect, createSignal, For, onCleanup, Show } from 'solid-js';
+import { createStore, reconcile } from 'solid-js/store';
 import { useNavigate, useParams } from '@solidjs/router';
 import { useCrdtField, useDb, useQuery } from '@spooky-sync/client-solid';
 import { Lock, MoreVertical } from 'lucide-solid';
@@ -26,6 +27,9 @@ interface Collaborator {
 
 const focusReply = () => document.querySelector<HTMLTextAreaElement>('#comment-textarea')?.focus();
 
+/** Per-thread cache of collaborator rows so switching threads paints avatars immediately. */
+const collaboratorsCache = new Map<string, Collaborator[]>();
+
 export function ThreadDetail() {
   const db = useDb<typeof schema>();
   const auth = useAuth();
@@ -36,24 +40,48 @@ export function ThreadDetail() {
   const [menuOpen, setMenuOpen] = createSignal(false);
   const me = () => auth.userId() ?? '';
 
-  // The thread with its author and newest comments, live.
+  // The thread with its author, live. Kept independent from `commentFilter` so
+  // toggling All/Mine never re-subscribes the thread or remounts the header/editor.
   const threadResult = useQuery(() =>
     db
       .query('thread')
       .where({ id: `thread:${params.id}` })
       .related('author')
-      .related('comments', (c) => {
-        const newest = c.related('author').orderBy('created_at', 'desc');
-        return commentFilter() === 'mine' ? newest.where({ author: me() }) : newest.limit(10);
-      })
       .one()
       .build()
   );
-  // useQuery keeps the previous thread's row until the next one arrives: show
-  // nothing rather than the old thread under the new URL (j/k navigation).
-  const thread = () => {
+  const matchedThread = () => {
     const data = threadResult.data();
     return data && idString(data.id) === `thread:${params.id}` ? data : null;
+  };
+  // Keep the rendered article mounted across the brief switch between warm
+  // threads so `<Show>` doesn't tear down `<ProfilePicture>` and re-fade it on
+  // every click. Once the new query settles (or errors) without a match, fall
+  // through to "Thread not found" / error.
+  const thread = () => {
+    const matched = matchedThread();
+    if (matched) return matched;
+    if (threadResult.isSettled() || threadResult.error()) return null;
+    return threadResult.data() ?? null;
+  };
+
+  // Comments live in their own top-level query so `author: me()` binds as a
+  // `$author` parameter (safe for digit-prefixed record IDs like `user:1...`
+  // that break SSP's subquery parser when inlined as `user:⟨1...⟩`) and
+  // toggling All/Mine only updates the replies list.
+  const commentsResult = useQuery(() => {
+    const threadId = `thread:${params.id}`;
+    const mine = commentFilter() === 'mine';
+    const base = db
+      .query('comment')
+      .where(mine ? { thread: threadId, author: me() } : { thread: threadId })
+      .related('author')
+      .orderBy('created_at', 'desc');
+    return (mine ? base : base.limit(10)).build();
+  });
+  const comments = () => {
+    const tid = `thread:${params.id}`;
+    return (commentsResult.data() ?? []).filter((c) => idString(c.thread) === tid);
   };
 
   // The sidebar list, which j/k step through.
@@ -63,36 +91,77 @@ export function ThreadDetail() {
   // `title` (`@crdt text`) and `content` (`@crdt prosemirror @cursor`) are
   // edited through their Loro documents; the columns hold the server-written
   // plain text the lists show.
-  const recordId = () => (thread() ? `thread:${params.id}` : undefined);
+  const recordId = () => (matchedThread() ? `thread:${params.id}` : undefined);
   const titleField = useCrdtField('thread', recordId, 'title');
   const contentField = useCrdtField('thread', recordId, 'content');
 
   // Who else may edit: the `collaborates_on` edges an accepted invite makes.
   // A relation table's `in`/`out` are not generated columns, so the query
-  // builder cannot filter it; this one read goes to the server, once per
-  // thread.
-  const [collaborators, { mutate: setCollaborators }] = createResource(
-    () => thread()?.id,
-    async (id): Promise<Collaborator[]> => {
-      try {
-        const [rows] = await db.remoteQuery<[Array<{ id: unknown; user: Collaborator | null }>]>(
-          'SELECT id, in.* AS user FROM collaborates_on WHERE out = $thread',
-          { thread: toRecordId(id) }
-        );
-        return rows.flatMap((r) => (r.user ? [{ ...r.user, edge: idString(r.id), id: idString(r.user.id) }] : []));
-      } catch (e) {
-        console.error('[ThreadDetail] failed to load collaborators', e);
-        return [];
-      }
-    },
-    { initialValue: [] }
-  );
+  // builder cannot filter it; this read goes to the server, cached per thread
+  // and reconciled by user id so avatars stay mounted across visits and updates.
+  const [collaboratorsState, setCollaboratorsState] = createStore<{ list: Collaborator[] }>({
+    list: [],
+  });
+  const collaborators = () => collaboratorsState.list;
 
-  const isAuthor = () => !!me() && idString(thread()?.author?.id) === me();
+  createEffect(() => {
+    const id = params.id ? `thread:${params.id}` : undefined;
+    if (!id) {
+      setCollaboratorsState('list', reconcile([], { key: 'id' }));
+      return;
+    }
+    const cached = collaboratorsCache.get(id);
+    setCollaboratorsState(
+      'list',
+      reconcile(
+        (cached ?? []).map((c) => ({ ...c })),
+        { key: 'id' }
+      )
+    );
+    let cancelled = false;
+    void db
+      .remoteQuery<[Array<{ id: unknown; user: Collaborator | null }>]>(
+        'SELECT id, in.* AS user FROM collaborates_on WHERE out = $thread',
+        { thread: toRecordId(id) }
+      )
+      .then(([rows]) => {
+        if (cancelled) return;
+        const next = rows.flatMap((r) =>
+          r.user ? [{ ...r.user, edge: idString(r.id), id: idString(r.user.id) }] : []
+        );
+        collaboratorsCache.set(id, next);
+        setCollaboratorsState(
+          'list',
+          reconcile(
+            next.map((c) => ({ ...c })),
+            { key: 'id' }
+          )
+        );
+      })
+      .catch((e) => {
+        console.error('[ThreadDetail] failed to load collaborators', e);
+      });
+    onCleanup(() => {
+      cancelled = true;
+    });
+  });
+
+  const isAuthor = () => !!me() && idString(matchedThread()?.author?.id) === me();
   const canEdit = () => isAuthor() || collaborators().some((c) => c.id === me());
 
   const removeCollaborator = (edge: string) => {
-    setCollaborators((list) => list.filter((c) => c.edge !== edge));
+    const id = params.id ? `thread:${params.id}` : undefined;
+    const next = collaborators()
+      .filter((c) => c.edge !== edge)
+      .map((c) => ({ ...c }));
+    if (id) collaboratorsCache.set(id, next);
+    setCollaboratorsState(
+      'list',
+      reconcile(
+        next.map((c) => ({ ...c })),
+        { key: 'id' }
+      )
+    );
     void db.delete('collaborates_on', edge);
   };
 
@@ -328,7 +397,7 @@ export function ThreadDetail() {
                               d="M12 20.25c4.97 0 9-3.694 9-8.25s-4.03-8.25-9-8.25S3 7.444 3 12c0 2.104.859 4.023 2.273 5.48.432.447.74 1.04.586 1.641a4.483 4.483 0 01-.923 1.785A5.969 5.969 0 006 21c1.282 0 2.47-.402 3.445-1.087.81.22 1.668.337 2.555.337z"
                             />
                           </svg>
-                          {threadData().comments?.length ?? 0}
+                          {comments().length}
                         </button>
                       </Tooltip>
                     </div>
@@ -340,7 +409,7 @@ export function ThreadDetail() {
                       <h2 class="text-base font-semibold">
                         Replies
                         <span class="text-zinc-600 font-normal text-sm ml-1.5">
-                          {threadData().comments?.length ?? 0}
+                          {comments().length}
                         </span>
                       </h2>
 
@@ -348,7 +417,7 @@ export function ThreadDetail() {
                         <For each={['all', 'mine'] as const}>
                           {(filter) => (
                             <button
-                              onMouseDown={() => setCommentFilter(filter)}
+                              onClick={() => setCommentFilter(filter)}
                               class={`px-3 py-1.5 transition-colors duration-150 ${
                                 commentFilter() === filter
                                   ? 'bg-surface-hover text-white'
@@ -363,12 +432,12 @@ export function ThreadDetail() {
                     </div>
 
                     <div class="mb-6">
-                      <CommentForm threadId={threadData().id} />
+                      <CommentForm threadId={`thread:${params.id}`} />
                     </div>
 
                     <div class="space-y-1">
                       <For
-                        each={threadData().comments ?? []}
+                        each={comments()}
                         fallback={
                           <div class="py-10 text-center text-sm text-zinc-600">
                             No replies yet. Be the first to respond.
@@ -386,7 +455,7 @@ export function ThreadDetail() {
         </div>
       </div>
 
-      <Show when={shareOpen() && thread()}>
+      <Show when={shareOpen() && matchedThread()}>
         {(t) => (
           <ShareDialog threadId={t().id} published={!!t().published} onClose={() => setShareOpen(false)} />
         )}

@@ -1,4 +1,4 @@
-import { createSignal, createEffect, onCleanup, type Accessor } from 'solid-js';
+import { createSignal, createEffect, createMemo, onCleanup, type Accessor } from 'solid-js';
 import type { SchemaStructure, BucketNames } from '@spooky-sync/query-builder';
 import type { BlobUrlLease } from '@spooky-sync/core';
 import type { SyncedDb } from '../index';
@@ -93,8 +93,13 @@ export function useDownloadFile<S extends SchemaStructure>(
     }
   }
 
+  // Dedupe reactive reads that return the same path string so a parent query
+  // emission (e.g. a thread comment arriving) never releases and re-acquires
+  // the blob URL lease for an unchanged avatar.
+  const stablePath = createMemo(() => path());
+
   createEffect(() => {
-    const filePath = path();
+    const filePath = stablePath();
     // Subscribe to refetch signal so effect re-runs
     refetchSignal();
 

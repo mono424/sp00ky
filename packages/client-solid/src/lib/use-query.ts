@@ -41,6 +41,28 @@ type QueryOptions = {
   deregisterGraceMs?: number;
 };
 
+/**
+ * A copy of an emission that this hook's store can own. The core hands every
+ * subscriber the very array it keeps as the query's current result, and
+ * replays that array to the next subscriber. A Solid store writes into the
+ * objects it holds (`reconcile` merges the next emission into the previous
+ * one in place), so storing an emission as-is turned the store into a writer
+ * of the core's cache: moving a hook from query A to query B wrote B's rows
+ * into A's records, and coming back to A showed B until a reload (any other
+ * hook on A showed B at once). Only plain objects and arrays are copied, the
+ * nodes a store wraps and writes into; RecordId, Date and other instances are
+ * replaced, never written into, so they are shared as they are.
+ */
+function ownCopy<T>(value: T): T {
+  if (Array.isArray(value)) return value.map(ownCopy) as T;
+  if (value === null || typeof value !== 'object') return value;
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return value;
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(value)) out[key] = ownCopy((value as Record<string, unknown>)[key]);
+  return out as T;
+}
+
 // Overload: context-based (no explicit db)
 export function useQuery<
   S extends SchemaStructure,
@@ -187,7 +209,7 @@ export function useQuery<
       setIsPainted(false);
       return;
     }
-    setState('value', reconcile((query.isOne ? rows[0] : rows) as any, { key: 'id' }));
+    setState('value', reconcile(ownCopy(query.isOne ? rows[0] : rows) as any, { key: 'id' }));
     setVersion((v) => v + 1);
     setIsPainted(true);
   };
@@ -244,11 +266,12 @@ export function useQuery<
     const unsub = await sp00ky.subscribe(
       hash,
       (e) => {
-        const queryData = (query.isOne ? e[0] : e) as TData;
         // Merge into the store by record id: unchanged rows keep their identity,
-        // changed rows update in place. Replaces wholesale for `one()`/null.
-        // Time the reconcile → report as the "frontend" phase for DevTools/MCP.
+        // changed rows update in place. The store merges into a copy, never into
+        // the core's rows (see `ownCopy`). Time the copy + reconcile → report as
+        // the "frontend" phase for DevTools/MCP.
         const reconcileStart = performance.now();
+        const queryData = ownCopy(query.isOne ? e[0] : e) as TData;
         setState('value', reconcile(queryData as any, { key: 'id' }));
         // Notify coarse `data()` readers (see the `version` note above): reconcile
         // keeps the array ref stable, so this is what re-runs `<For>`/copy-effects

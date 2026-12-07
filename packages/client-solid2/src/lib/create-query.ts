@@ -48,6 +48,23 @@ export type QueryOptions = {
   deregisterGraceMs?: number;
 };
 
+/**
+ * Copy plain objects and arrays before storing them in the Solid 2 store.
+ * The core hands subscribers its cached `records` array by reference; without
+ * owning a copy, `mergeRows` mutates the core's array and row objects in place
+ * on subsequent updates or query re-keys. Class instances (RecordId, Date, ...)
+ * are never written into and stay shared as-is.
+ */
+function ownCopy<T>(value: T): T {
+  if (Array.isArray(value)) return value.map(ownCopy) as T;
+  if (value === null || typeof value !== 'object') return value;
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return value;
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(value)) out[key] = ownCopy((value as Record<string, unknown>)[key]);
+  return out as T;
+}
+
 export type CreateQueryResult<TData> = {
   /**
    * Reactive result. Never suspends and never throws: born as an empty
@@ -231,17 +248,19 @@ export function createQuery<
   // Wrapped in an object so `one()` queries (row object or null) and list
   // queries share one store shape; `mergeRows` keys `value`'s contents by id.
   const [store, setStore] = createStore<{ value: TData }>({
-    value: seed ? seed.data : (null as TData),
+    value: seed ? ownCopy(seed.data) : (null as TData),
   });
   // One way into the store, for an emission and for painted rows alike.
-  const show = (isOne: boolean, next: TData) =>
+  const show = (isOne: boolean, next: TData) => {
+    const owned = ownCopy(next);
     setStore((s) => {
-      if (isOne || next === null || !Array.isArray(s.value)) {
-        s.value = next;
+      if (isOne || owned === null || !Array.isArray(s.value)) {
+        s.value = owned;
       } else {
-        mergeRows(s.value as any[], next as any[]);
+        mergeRows(s.value as any[], owned as any[]);
       }
     });
+  };
 
   // Identity of the installed subscription, so a superseded run cannot write
   // results for a query the caller has already moved off.

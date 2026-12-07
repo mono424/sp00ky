@@ -898,6 +898,14 @@ export interface QueryTimings {
 }
 
 // Callback types
+/**
+ * `records` is the query's current result as the engine keeps it: the same
+ * array (and row objects) goes to every subscriber and is replayed to the
+ * next one, and the engine diffs the next render against it. Read-only: a
+ * binding that merges emissions in place (a Solid store's `reconcile` or
+ * `mergeRows`) must merge a copy, or it rewrites the engine's cache for that
+ * query.
+ */
 export type QueryUpdateCallback = (records: Record<string, any>[]) => void;
 export type QueryStatusCallback = (status: QueryStatus) => void;
 /**

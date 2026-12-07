@@ -636,4 +636,43 @@ describe('createQuery on rows the core already holds', () => {
       dispose();
     });
   });
+
+  it('does not mutate the core cached array or row objects across list updates or query switches', async () => {
+    const eng = mockEngine();
+    const rowsA = [
+      { id: 't:1', title: 'Alpha' },
+      { id: 't:2', title: 'Beta' },
+    ];
+    const rowsB = [{ id: 't:1', title: 'Alpha edited' }];
+    eng.held.set('ha', rowsA);
+    eng.held.set('hb', rowsB);
+
+    await createRoot(async (dispose) => {
+      const [id, setId] = createSignal('ha');
+      const q = createQuery<any, any, any, any, false, any>(eng.db, () => mockQuery(id()));
+      createEffect(
+        () => q.data(),
+        () => {}
+      );
+      flush();
+      await settle();
+      expect(q.data().map((r: any) => r.title)).toEqual(['Alpha', 'Beta']);
+
+      setId('hb');
+      flush();
+      await settle();
+      expect(q.data().map((r: any) => r.title)).toEqual(['Alpha edited']);
+
+      // Switching back to `ha` must still see the untouched cached rows.
+      expect(rowsA).toEqual([
+        { id: 't:1', title: 'Alpha' },
+        { id: 't:2', title: 'Beta' },
+      ]);
+      setId('ha');
+      flush();
+      await settle();
+      expect(q.data().map((r: any) => r.title)).toEqual(['Alpha', 'Beta']);
+      dispose();
+    });
+  });
 });

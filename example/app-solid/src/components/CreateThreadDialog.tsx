@@ -47,6 +47,7 @@ export function CreateThreadDialog(props: { onClose: () => void }) {
         author: me,
         active: true,
         published: false,
+        created_at: new Date().toISOString(),
       });
       // The drafts' edits become the thread's first title and content edits.
       // Closing queues them in the outbox (offline it keeps them on the device).

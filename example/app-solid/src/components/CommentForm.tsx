@@ -22,6 +22,7 @@ export function CommentForm(props: { threadId: string }) {
       thread: props.threadId,
       content: text,
       author: me,
+      created_at: new Date().toISOString(),
     });
     setContent('');
   };

@@ -98,9 +98,13 @@ export function Warmup() {
   };
 
   const [sspId, setSspId] = createSignal<string>();
+  // Every deploy starts a new SSP and its record outlives it, so the serving
+  // ones are tabs and the retired ones wait in a select.
+  const serving = () => data()?.ssps.filter((s) => s.live) ?? [];
+  const retired = () => data()?.ssps.filter((s) => !s.live) ?? [];
   const ssp = createMemo(() => {
     const all = data()?.ssps ?? [];
-    return all.find((s) => s.ssp_id === sspId()) ?? all[0];
+    return all.find((s) => s.ssp_id === sspId()) ?? all.find((s) => s.live) ?? all[0];
   });
   const rows = createMemo(() => (ssp() ? rowsOf(ssp()!) : []));
   const [picked, setPicked] = createSignal<string>();
@@ -120,21 +124,45 @@ export function Warmup() {
         subtitle={<span class="cap">indexes kept built ahead of demand</span>}
         actions={
           <Show when={(data()?.ssps.length ?? 0) > 1}>
-            <div class="fx-range" role="tablist" aria-label="SSP">
-              <For each={data()!.ssps}>
-                {(s) => (
-                  <button
-                    role="tab"
-                    aria-selected={s.ssp_id === ssp()?.ssp_id}
-                    classList={{ on: s.ssp_id === ssp()?.ssp_id }}
-                    title={s.live ? 'serving' : `last record ${formatDuration(s.age_ms)} ago`}
-                    onClick={() => setSspId(s.ssp_id)}
+            <div class="wu-pick">
+              <Show when={serving().length > 0}>
+                <div class="fx-range" role="tablist" aria-label="Serving SSPs">
+                  <For each={serving()}>
+                    {(s) => (
+                      <button
+                        role="tab"
+                        aria-selected={s.ssp_id === ssp()?.ssp_id}
+                        classList={{ on: s.ssp_id === ssp()?.ssp_id }}
+                        title="serving"
+                        onClick={() => setSspId(s.ssp_id)}
+                      >
+                        {s.ssp_id}
+                      </button>
+                    )}
+                  </For>
+                </div>
+              </Show>
+              <Show when={retired().length > 0}>
+                <label class="wu-past" classList={{ on: !!ssp() && !ssp()!.live }}>
+                  <select
+                    aria-label="Retired SSPs"
+                    value={ssp()?.live ? '' : (ssp()?.ssp_id ?? '')}
+                    onChange={(e) => setSspId(e.currentTarget.value || serving()[0]?.ssp_id)}
                   >
-                    {s.ssp_id}
-                    {s.live ? '' : ' · gone'}
-                  </button>
-                )}
-              </For>
+                    <option value="">Retired · {retired().length}</option>
+                    <For each={retired()}>
+                      {(s) => (
+                        <option value={s.ssp_id}>
+                          {s.ssp_id} · gone {formatDuration(s.age_ms)}
+                        </option>
+                      )}
+                    </For>
+                  </select>
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                    <path d="M7 10l5 5 5-5" />
+                  </svg>
+                </label>
+              </Show>
             </div>
           </Show>
         }

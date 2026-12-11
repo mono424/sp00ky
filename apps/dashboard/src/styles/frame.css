@@ -6976,7 +6976,7 @@ a.bt-box:hover .bt-go { color: var(--accent-strong) !important; }
 /* ======================================================================
    CONSOLE RAIL, SOFT: sans labels, solid icons, a rounded pill for where
    you are, folding group headings and an icon-only width. Scoped to
-   `.cx-rail`, so the scheduler-hosted /admin keeps its own rail.
+   `.cx-rail`, which both the console and the scheduler-hosted /admin use.
    ====================================================================== */
 .cx-rail {
   --rail-bg: #161616;
@@ -7390,6 +7390,10 @@ a.bt-box:hover .bt-go { color: var(--accent-strong) !important; }
 .shell:has(.cx-rail) .ph-ctx .cx-proj.on { border-color: rgba(255, 255, 255, 0.08); background: rgba(255, 255, 255, 0.05); }
 .shell:has(.cx-rail) .ph-ctx .cx-proj > svg { color: var(--ink-ghost); }
 .shell:has(.cx-rail) .ph-crumb .cx-pop { left: -8px; top: calc(100% + 10px); width: 360px; }
+/* a scheduler serves one project: the same name, nothing to switch */
+.cx-proj.fixed { cursor: default; }
+.shell:has(.cx-rail) .ph-ctx .cx-proj.fixed:hover,
+.mh-proj .cx-proj.fixed:hover { border-color: transparent; background: none; }
 
 /* ---- phone: the same soft frame. The bar sits on the rail's colour, the page
    is the dark rounded card under it, the drawer is the rail itself. ---- */
@@ -7610,6 +7614,44 @@ a.bt-box:hover .bt-go { color: var(--accent-strong) !important; }
   color: var(--ink-faint);
 }
 
+/* which SSP: the serving ones as tabs, the retired ones in a select beside them */
+.wu-pick {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.wu-past {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  height: 30px;
+  margin: 0;
+  border: 1px solid var(--line);
+  color: var(--ink-faint);
+}
+.wu-past:hover { color: var(--ink-dim); }
+.wu-past.on { background: rgba(255, 255, 255, 0.05); color: var(--ink); }
+.wu-past select {
+  height: 100%;
+  max-width: 260px;
+  margin: 0;
+  padding: 0 28px 0 10px;
+  border: 0;
+  background: none;
+  appearance: none;
+  -webkit-appearance: none;
+  font: 500 10.5px var(--mono);
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: inherit;
+  cursor: pointer;
+}
+.wu-past select:focus { outline: none; box-shadow: none; }
+.wu-past:focus-within { border-color: rgba(156, 165, 211, 0.45); }
+.wu-past > svg { position: absolute; right: 9px; pointer-events: none; }
+.wu-past option { text-transform: none; letter-spacing: 0; background: #1c1c1c; color: var(--ink); }
+
 /* a row per day, a column per hour */
 .wu-grid {
   display: grid;
@@ -7768,6 +7810,40 @@ a.bt-box:hover .bt-go { color: var(--accent-strong) !important; }
 }
 
 @media (max-width: 860px) {
+  .mh-panel .wu-pick { display: grid; gap: 8px; width: 100%; }
+  .mh-panel .wu-pick .fx-range { display: flex; flex-wrap: wrap; }
+  .mh-panel .wu-pick .fx-range button { flex: 1 1 auto; height: 34px; }
+  .mh-panel .wu-past { width: 100%; height: 36px; }
+  .mh-panel .wu-past select { width: 100%; max-width: none; }
+  /* the index list as two lines a row: the index, then how warm, now and size */
+  table.wu-list,
+  table.wu-list tbody { display: block; width: auto; }
+  table.wu-list colgroup,
+  table.wu-list thead { display: none; }
+  table.wu-list tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    column-gap: 14px;
+    row-gap: 3px;
+    padding: 11px var(--pad) 12px;
+    border-top: 1px solid var(--line-soft);
+  }
+  table.wu-list td {
+    height: auto;
+    padding: 0 !important;
+    border-top: 0;
+    background: none !important;
+    box-shadow: none !important;
+  }
+  table.wu-list td:first-child { grid-column: 1 / -1; }
+  table.wu-list td:first-child .fx-who { min-width: 0; }
+  table.wu-list td:first-child .wu-name { overflow: hidden; text-overflow: ellipsis; }
+  table.wu-list td:nth-child(2) { padding-left: 19px !important; color: var(--ink-faint); }
+  table.wu-list td:nth-child(4) { display: none; }
+  table.wu-list td:nth-child(5),
+  table.wu-list td:nth-child(6) { color: var(--ink-faint); text-align: right; }
+  table.wu-list tr.pick:hover { background: var(--bg-hover); }
+  table.wu-list tr.on { background: rgba(156, 165, 211, 0.06); box-shadow: inset 2px 0 0 var(--accent); }
   .wu-list .wu-c-week,
   .wu-list .wu-week-h,
   .wu-list .wu-week-c {

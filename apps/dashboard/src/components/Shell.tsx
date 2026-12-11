@@ -3,9 +3,9 @@ import { A, useLocation, useNavigate, useResolvedPath } from '@solidjs/router';
 import { currentMode, servedByNode } from '../api/client';
 import { formatCount } from '../lib/format';
 import { Logo } from './Chrome';
-import { pageSkeleton, type PageSkeletonSpec } from '../skeletons';
+import { pageSkeleton } from '../skeletons';
 import type { LoginResponse, Overview } from '../api/types';
-import { GEAR, MobileHeadSlot, WORKSPACE_LINKS, WorkspaceMenu, projectLine, projectTone, useConsoleChrome } from '../console/chrome';
+import { GEAR, MobileHeadSlot, WORKSPACE_LINKS, WorkspaceMenu, projectLine, projectTone, useConsoleChrome, usePopover } from '../console/chrome';
 
 export interface NavLink {
   href: string;
@@ -317,18 +317,23 @@ function NavItem(props: { link: NavLink; atRoot: () => boolean; rail?: boolean }
 let lastLayer: 'workspace' | 'project' | undefined;
 
 /**
- * The console's rail, in two layers. The workspace layer lists the
+ * The rail, the same on both hosts: the wordmark with search and the width
+ * toggle, the quick links, then the cluster in folding groups, and who is
+ * signed in at the foot.
+ *
+ * In the console it has two layers. The workspace layer lists the
  * workspace's projects between its quick links and its own pages; opening a
  * project drills into the project layer: a way back, its quick links, then
- * the cluster and the project's settings in groups. The project switcher heads
- * both; the foot is one menu for the account and its workspaces.
+ * the cluster and the project's settings in groups. The foot is one menu for
+ * the account and its workspaces. On a scheduler the foot is the operator,
+ * with access and signing out.
  */
-function ConsoleRail(props: { links: NavLink[]; workspaceLayer: boolean; atRoot: () => boolean; onJump: () => void }) {
-  const cx = useConsoleChrome()!;
+function Rail(props: { links: NavLink[]; workspaceLayer: boolean; atRoot: () => boolean; onJump: () => void; foot: JSX.Element }) {
+  const cx = useConsoleChrome();
   const layer = props.workspaceLayer ? 'workspace' : 'project';
   const dir = lastLayer && lastLayer !== layer ? (layer === 'project' ? 'in' : 'out') : '';
   lastLayer = layer;
-  const ws = () => cx.workspace();
+  const ws = () => cx?.workspace();
   const quick = () => sectionsOf(props.links).filter((x) => !x.group);
   const grouped = () => sectionsOf(props.links).filter((x) => x.group);
   const location = useLocation();
@@ -400,7 +405,7 @@ function ConsoleRail(props: { links: NavLink[]; workspaceLayer: boolean; atRoot:
             <Section group="Projects" count={w().projects.length}>
               <Index each={w().projects}>
                 {(p) => (
-                  <button class="nav-link cx-pl" title={`${p().slug} · ${projectLine(p())}`} onClick={() => cx.go(`/${w().slug}/${p().slug}`)}>
+                  <button class="nav-link cx-pl" title={`${p().slug} · ${projectLine(p())}`} onClick={() => cx!.go(`/${w().slug}/${p().slug}`)}>
                     <span class="row" style={{ gap: '10px', 'min-width': '0' }}>
                       <span class="rail-sq"><span class={`fx-sq ${projectTone(p())}`} /></span>
                       <span class="cx-pl-name nav-label">{p().slug}</span>
@@ -422,10 +427,85 @@ function ConsoleRail(props: { links: NavLink[]; workspaceLayer: boolean; atRoot:
           )}
         </Index>
       </div>
-      <div class="sb-foot cx-foot">
-        <WorkspaceMenu />
-      </div>
+      <div class="sb-foot cx-foot">{props.foot}</div>
     </>
+  );
+}
+
+/** The project's name on a scheduler, which serves one project. */
+export function hostSlug(): string {
+  return currentMode().config?.project_slug ?? currentMode().config?.scheduler_id ?? 'sp00ky';
+}
+
+/**
+ * A scheduler's rail foot: the operator signed in, on the project this
+ * scheduler serves. The menu holds what an operator reaches for there: the
+ * access page, the version, signing out.
+ */
+function OperatorMenu(props: { session: LoginResponse; version: string; onSignOut: () => void }) {
+  const [open, setOpen] = usePopover('.cx-who-wrap');
+  const location = useLocation();
+  createEffect(() => {
+    location.pathname;
+    setOpen(false);
+  });
+  const how = () => (props.session.mode === 'breakglass' ? 'break-glass password' : props.session.subject);
+  return (
+    <div class="cx-who-wrap">
+      <Show when={open()}>
+        <div class="cx-menu cx-who-menu" role="menu">
+          <div class="cx-who-acct">
+            <span class="cx-uav" aria-hidden="true">{initials(props.session.label)}</span>
+            <span class="cx-mi-text">
+              <b>{props.session.label}</b>
+              <small title={how()}>{how()}</small>
+            </span>
+          </div>
+          <div class="cx-who-sec">
+            <div class="cap cx-h">
+              <span>{hostSlug()}</span>
+              <Show when={props.version}>
+                <kbd>{props.version}</kbd>
+              </Show>
+            </div>
+          </div>
+          <div class="cx-who-foot">
+            <A class="cx-mi" href="/access" role="menuitem" onClick={() => setOpen(false)}>
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+                <path d="M5 10h14v11H5z M8 10V6a4 4 0 0 1 8 0v4 M12 14v3" />
+              </svg>
+              Access
+            </A>
+            <button class="cx-mi" role="menuitem" onClick={() => { setOpen(false); props.onSignOut(); }}>
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+                <path d="M14 4h5v16h-5 M10 8l-4 4 4 4 M6 12h10" />
+              </svg>
+              Sign out
+            </button>
+          </div>
+        </div>
+      </Show>
+      <button
+        class="cx-me"
+        classList={{ on: open() }}
+        onClick={() => setOpen(!open())}
+        aria-haspopup="menu"
+        aria-expanded={open()}
+        aria-label={`${props.session.label} on ${hostSlug()}: access and signing out`}
+      >
+        <span class="cx-face" aria-hidden="true">
+          <span class="cx-uav">{initials(props.session.label)}</span>
+          <span class="cx-face-ws">{initials(hostSlug()).slice(0, 1)}</span>
+        </span>
+        <span class="cx-wsw-text">
+          <b>{hostSlug()}</b>
+          <small>{props.session.label}</small>
+        </span>
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+          <path d="M8 9l4-4 4 4 M8 15l4 4 4-4" />
+        </svg>
+      </button>
+    </div>
   );
 }
 
@@ -477,8 +557,6 @@ export function Shell(props: {
     );
   };
 
-  const sections = () => sectionsOf(links());
-
   // ⌘K reaches past this router in the console: other projects, the
   // workspace's own pages, other workspaces.
   const paletteLinks = (): NavLink[] => {
@@ -497,7 +575,8 @@ export function Shell(props: {
     return [...links(), ...extra];
   };
 
-  const slug = () => currentMode().config?.project_slug ?? 'sp00ky';
+  const version = () =>
+    (props.overview?.scheduler?.version ?? currentMode().config?.version ?? '').replace(/^0\.0\.1-/, '');
 
   // Navigating closes the drawer — otherwise tapping a link leaves it sitting
   // open over the page it just moved to.
@@ -535,30 +614,16 @@ export function Shell(props: {
   // root's own href, base included, with the trailing slash dropped.
   const rootPath = useResolvedPath(() => '/');
   const atRoot = () => location.pathname.replace(/\/$/, '') === (rootPath() ?? '').replace(/\/$/, '');
-  const [menuOpen, setMenuOpen] = createSignal(false);
   const [paletteOpen, setPaletteOpen] = createSignal(false);
-  createEffect(() => {
-    location.pathname;
-    setMenuOpen(false);
-  });
-  // A click anywhere outside the user menu closes it.
-  const onDocClick = (e: MouseEvent) => {
-    if (menuOpen() && !(e.target as Element).closest('.sb-me')) setMenuOpen(false);
-  };
-  document.addEventListener('click', onDocClick);
-  onCleanup(() => document.removeEventListener('click', onDocClick));
 
   const onKey = (e: KeyboardEvent) => {
-    if (e.key === 'Escape') {
-      setOpen(false);
-      setMenuOpen(false);
-    }
+    if (e.key === 'Escape') setOpen(false);
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
       setPaletteOpen(!paletteOpen());
     }
-    // ⌘B folds the console rail to its icons, except while typing (an editor may want it).
-    if (cx && (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'b') {
+    // ⌘B folds the rail to its icons, except while typing (an editor may want it).
+    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'b') {
       const t = e.target;
       if (t instanceof Element && t.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"], .cm-editor')) return;
       e.preventDefault();
@@ -569,7 +634,7 @@ export function Shell(props: {
   onCleanup(() => window.removeEventListener('keydown', onKey));
 
   return (
-    <div class="shell" classList={{ settled: settled(), 'rail-min': !!cx && railMin() }}>
+    <div class="shell" classList={{ settled: settled(), 'rail-min': railMin() }}>
       {/* Mobile only; `display:none` above the breakpoint. */}
       <header class="mobile-bar">
         <button
@@ -584,86 +649,23 @@ export function Shell(props: {
           <span />
         </button>
         <Logo />
-        <Show when={cx}>
-          <div class="mb-slot" ref={setHeadSlot} />
-        </Show>
+        <div class="mb-slot" ref={setHeadSlot} />
       </header>
 
       <Show when={open()}>
         <div class="scrim show" onClick={() => setOpen(false)} />
       </Show>
 
-      <nav class="sidebar" classList={{ open: open(), 'cx-rail': !!cx }}>
-        {/* Who is signed in. The menu holds what used to sit at the foot:
-            access and signing out. In the console the account lives in the
-            workspace menu, and the rail starts with the wordmark. */}
-        <Show when={cx}>
-          <ConsoleRail
-            links={links()}
-            workspaceLayer={!!props.nav}
-            atRoot={atRoot}
-            onJump={() => setPaletteOpen(true)}
-          />
-        </Show>
-        <Show when={!cx}>
-        <div class="sb-me">
-          <button
-            class="sb-me-btn"
-            aria-haspopup="menu"
-            aria-expanded={menuOpen()}
-            onClick={() => setMenuOpen(!menuOpen())}
-          >
-            <span class="sb-av" aria-hidden="true">{initials(props.session.label)}</span>
-            <span class="sb-me-name" title={props.session.subject}>{props.session.label}</span>
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-              stroke-width="1.6" aria-hidden="true">
-              <path d="M7 10l5 5 5-5" />
-            </svg>
-          </button>
-          <Show when={menuOpen()}>
-            <div class="sb-menu" role="menu">
-              <div class="sb-menu-sub">
-                {slug()} · {props.session.mode === 'breakglass' ? 'break-glass' : props.session.subject}
-              </div>
-              <A href="/access" role="menuitem" onClick={() => setMenuOpen(false)}>
-                Access and tokens
-              </A>
-              <button role="menuitem" onClick={props.onSignOut}>
-                Sign out
-              </button>
-            </div>
-          </Show>
-        </div>
-
-        <button class="sb-jump cap" onClick={() => setPaletteOpen(true)}>
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-            stroke-width="1.6" aria-hidden="true">
-            <path d="M10.5 4a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13z M20 20l-4.5-4.5" />
-          </svg>
-          Jump to
-          <kbd>⌘K</kbd>
-        </button>
-
-        <div class="nav">
-          <Index each={sections()}>
-            {(section) => (
-              <div class="nav-section">
-                <Show when={section().group}>
-                  <div class="nav-heading">{section().group}</div>
-                </Show>
-                <Index each={section().links}>{(link) => <NavItem link={link()} atRoot={atRoot} />}</Index>
-              </div>
-            )}
-          </Index>
-        </div>
-
-        {/* The foot of the rail: the version, pinned to the bottom. */}
-        <div class="sb-foot">
-          <div class="sb-ver cap">
-            {props.overview?.scheduler?.version?.replace(/^0\.0\.1-/, '') ?? currentMode().config?.version?.replace(/^0\.0\.1-/, '') ?? ''}
-          </div>
-        </div>
-        </Show>
+      <nav class="sidebar cx-rail" classList={{ open: open() }}>
+        <Rail
+          links={links()}
+          workspaceLayer={!!props.nav}
+          atRoot={atRoot}
+          onJump={() => setPaletteOpen(true)}
+          foot={
+            cx ? <WorkspaceMenu /> : <OperatorMenu session={props.session} version={version()} onSignOut={props.onSignOut} />
+          }
+        />
       </nav>
 
       <Show when={paletteOpen()}>
@@ -759,8 +761,7 @@ export function FrameSkeleton(props: { console?: boolean }) {
     ? pageSkeleton(seg.slice(2).join('/'), !!workspace)
     : pageSkeleton(seg[0] === 'admin' ? seg.slice(1).join('/') : seg.join('/'));
   return (
-    <Show when={props.console} fallback={<AdminFrameSkeleton links={links()} page={page} />}>
-      {/* The console's rail as it will paint: same classes, icons, folds and width. */}
+    // The rail as it will paint: same classes, icons, folds and width.
       <div class="shell settled" classList={{ 'rail-min': railMin() }}>
         <header class="mobile-bar">
           <span class="burger" aria-hidden="true"><span /><span /><span /></span>
@@ -822,57 +823,6 @@ export function FrameSkeleton(props: { console?: boolean }) {
           </main>
         </div>
       </div>
-    </Show>
-  );
-}
-
-/** The scheduler-hosted /admin frame while it loads. */
-function AdminFrameSkeleton(props: { links: NavLink[]; page: PageSkeletonSpec }) {
-  return (
-    <div class="shell settled">
-      <header class="mobile-bar">
-        <span class="burger" aria-hidden="true"><span /><span /><span /></span>
-        <Logo />
-      </header>
-      <nav class="sidebar" aria-hidden="true">
-        <div class="sb-me">
-          <span class="sb-me-btn"><span class="sb-av sk" /><span class="sk sk-cap" style={{ width: '96px' }} /></span>
-        </div>
-        <div class="sb-jump cap">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
-            <path d="M10.5 4a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13z M20 20l-4.5-4.5" />
-          </svg>
-          Jump to
-          <kbd>⌘K</kbd>
-        </div>
-        <div class="nav">
-          <For each={sectionsOf(props.links)}>
-            {(section) => (
-              <div class="nav-section">
-                <Show when={section.group}>
-                  <div class="nav-heading">{section.group}</div>
-                </Show>
-                <For each={section.links}>
-                  {(link) => (
-                    <span class="nav-link">
-                      <span class="row" style={{ gap: '10px' }}><NavIcon href={link.href} icon={link.icon} /><span>{link.label}</span></span>
-                    </span>
-                  )}
-                </For>
-              </div>
-            )}
-          </For>
-        </div>
-        <div class="sb-foot">
-          <div class="sb-ver cap" />
-        </div>
-      </nav>
-      <div class="main-frame">
-        <main class="main">
-          <PageSkeleton title={props.page.title} body={props.page.body} />
-        </main>
-      </div>
-    </div>
   );
 }
 

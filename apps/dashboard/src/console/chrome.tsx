@@ -110,7 +110,7 @@ export function projectLine(p: WorkspaceProject): string {
 }
 
 /** Close a popover on an outside click or Escape. */
-function usePopover(selector: string): [Accessor<boolean>, (v: boolean) => void] {
+export function usePopover(selector: string): [Accessor<boolean>, (v: boolean) => void] {
   const [open, setOpen] = createSignal(false);
   const onClick = (e: MouseEvent) => {
     if (open() && !(e.target as Element).closest(selector)) setOpen(false);

@@ -19,12 +19,12 @@ export function PageHead(props: {
   // In the console it names the project (or workspace); the rail switches.
   const slug = () => currentMode().config?.project_slug ?? currentMode().config?.scheduler_id ?? 'sp00ky';
   const cx = useConsoleChrome();
-  // On a phone, in the console, the head moves into the top bar.
+  // On a phone the head moves into the top bar.
   const slot = useMobileHeadSlot();
   const phone = useMedia('(max-width: 860px)');
   return (
     <Show
-      when={cx && phone() && slot()}
+      when={phone() && slot()}
       fallback={<DeskHead {...props} slug={slug()} console={!!cx} />}
     >
       {(el) => (
@@ -62,7 +62,11 @@ function PhoneHead(props: { crumb?: string; crumbHref?: string; title: string; a
         </Show>
         <h1>{props.title}</h1>
       </div>
-      <span class="mh-proj"><ProjectSwitcher /></span>
+      <span class="mh-proj">
+        <Show when={useConsoleChrome()} fallback={<HostProject />}>
+          <ProjectSwitcher />
+        </Show>
+      </span>
       <Show when={props.actions}>
         <div class="mh-more" ref={wrap}>
           <button class="mh-btn" classList={{ on: open() }} aria-label="Page actions" aria-haspopup="menu" aria-expanded={open()} onClick={() => setOpen(!open())}>
@@ -77,6 +81,19 @@ function PhoneHead(props: { crumb?: string; crumbHref?: string; title: string; a
   );
 }
 
+/** The project a scheduler serves, where the console has its switcher: it is up, it answered. */
+function HostProject(props: { slug?: string }) {
+  const slug = () => props.slug ?? currentMode().config?.project_slug ?? currentMode().config?.scheduler_id ?? 'sp00ky';
+  return (
+    <span class="cx-proj-wrap">
+      <span class="cx-proj fixed">
+        <span class="fx-sq ok" />
+        <b>{slug()}</b>
+      </span>
+    </span>
+  );
+}
+
 /** The page's head as a bar on top of the page. */
 function DeskHead(props: { crumb?: string; crumbHref?: string; title: string; subtitle?: JSX.Element; actions?: JSX.Element; slug: string; console: boolean }) {
   const slug = () => props.slug;
@@ -84,12 +101,12 @@ function DeskHead(props: { crumb?: string; crumbHref?: string; title: string; su
   return (
     <div class="page-head">
       <div class="ph-crumb cap">
-        <Show when={cx} fallback={<span>{slug()}</span>}>
-          {/* The project's name switches projects (⌘P); the rail's foot switches workspaces. */}
-          <span class="ph-ctx">
+        {/* The project's name switches projects (⌘P) in the console; a scheduler serves one. */}
+        <span class="ph-ctx">
+          <Show when={cx} fallback={<HostProject slug={slug()} />}>
             <ProjectSwitcher />
-          </span>
-        </Show>
+          </Show>
+        </span>
         <Show when={props.crumb}>
           <span class="ph-sep">/</span>
           <A href={props.crumbHref ?? `/${props.crumb!.toLowerCase()}`}>{props.crumb}</A>

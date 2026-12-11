@@ -199,7 +199,7 @@ pub mod view {
     /// evaluates false, and the row never enters the membership set. When the
     /// offending predicate came from a table permission, every caller of that
     /// table sees an empty result and the rows read as deleted.
-    fn reject_opaque_field_evaluation(
+    pub(crate) fn reject_opaque_field_evaluation(
         root: &crate::operator::plan::OperatorPlan,
         opaque_fields: &HashMap<String, BTreeSet<String>>,
     ) -> Result<()> {

@@ -125,6 +125,9 @@ pub struct SspNode {
     pub impersonation: bool,
     /// Query allowlist state + gate (`NodeConfig.query_allowlist`).
     pub query_allowlist: Arc<crate::allowlist_state::QueryAllowlist>,
+    /// When each index is wanted, counted from registrations (see
+    /// [`crate::index_demand`]). The shell decides what to do with it.
+    pub index_demand: Arc<crate::index_demand::IndexDemand>,
     /// `true` when no scheduler fronts this SSP (standalone mode): this node
     /// handles all jobs and owns the recovery sweep.
     pub standalone: bool,
@@ -1759,6 +1762,7 @@ impl SspNode {
         request_start: web_time::Instant,
     ) {
         stages.request_ms = request_start.elapsed().as_secs_f64() * 1000.0;
+        self.index_demand.note(indexes, crate::now_epoch_ms());
         {
             let mut metrics = self.view_metrics.write().await;
             let state = metrics.entry(view_id.to_string()).or_insert_with(|| {

@@ -13,6 +13,7 @@ export interface AllowlistEntry {
   name: string;
   surql: string;
   whereMode: WhereMode;
+  prewarm?: true;
 }
 
 export interface Allowlist {
@@ -162,6 +163,7 @@ export async function generateAllowlist(opts: GenerateOptions): Promise<Generate
   const warnings: string[] = [];
   const skip = readStringList(queryModule, 'allowlistSkip');
   const forceAny = readStringList(queryModule, 'allowlistWhereAny');
+  const prewarm = readStringList(queryModule, 'allowlistPrewarm');
   const samplesRaw = queryModule.allowlistSamples;
   const samples: Record<string, unknown[][]> =
     samplesRaw && typeof samplesRaw === 'object' ? (samplesRaw as Record<string, unknown[][]>) : {};
@@ -226,14 +228,22 @@ export async function generateAllowlist(opts: GenerateOptions): Promise<Generate
   collected.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   const bySurql = new Map<string, AllowlistEntry>();
   for (const entry of collected) {
+    const shouldPrewarm = prewarm.delete(entry.name);
     const existing = bySurql.get(entry.surql);
     if (!existing) {
-      bySurql.set(entry.surql, { ...entry });
-    } else if (entry.whereMode === 'any' && existing.whereMode !== 'any') {
+      if (shouldPrewarm) entry.prewarm = true;
+      bySurql.set(entry.surql, entry);
+      continue;
+    }
+    if (entry.whereMode === 'any') {
       // Same text, but one caller supplies its predicate at runtime: the
       // permissive mode is the only one that admits both.
       existing.whereMode = 'any';
     }
+    if (shouldPrewarm) existing.prewarm = true;
+  }
+  for (const name of prewarm) {
+    errors.push({ name, error: 'allowlistPrewarm names a query entry that was not generated' });
   }
   const entries = [...bySurql.values()].sort((a, b) =>
     a.name < b.name ? -1 : a.name > b.name ? 1 : 0

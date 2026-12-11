@@ -993,11 +993,15 @@ Anything the SSP keeps on disk is a cache that exists to make a restart cheaper.
   `SPKY_SSP_INDEX_IDLE_RELEASE_SECS`, until `SPKY_SSP_INDEX_PREBUILD_SECS`
   (default 60, a soft limit checked before each index: the build under way
   finishes) runs out and within `SPKY_SSP_INDEX_PREBUILD_MAX_MB` (default:
-  as much as the largest earlier SSP held). Its own line goes first (records
-  written by itself, by the SSP it replaces, or by an SSP of the same `ssp-N`
-  slot), most recently read first; other SSPs' records only fill what is
-  left of the memory budget. Each index keeps the idle age it had, so it is freed when its
-  grace runs out rather than a whole grace after every deploy.
+  the largest earlier SSP's recorded size). Indexes selected by
+  [marked allowlist queries](/docs/guide/query-allowlist#prewarm-indexes-for-startup-queries)
+  and the indexes [demand](#demand-warming) wants now are built first, with
+  `SPKY_SSP_INDEX_WARM_MAX_MB` (default 256) as the minimum default memory
+  budget.
+  The starting SSP's own records claim the next share, most recently read
+  first. These are records from itself, the SSP it replaces, or an SSP in
+  the same `ssp-N` slot. The other SSPs fill the remaining budget.
+  Historical indexes carry their recorded idle age through the restart.
   - A blue/green standby does this before it reports Ready, while its
     predecessor still serves: one build at a time, each in one pass under a
     circuit read lock that is freed between builds.
@@ -1011,16 +1015,16 @@ Anything the SSP keeps on disk is a cache that exists to make a restart cheaper.
     re-bootstrap); a part-built index is finished by the next registration
     that needs it.
 
-  `Rebuilt the indexes the SSPs before this one held` carries `mode`
-  (`before_ready` or `background`), `source` (`database` or `local`),
-  `built`, `already_built` (built by a re-registered view), `skipped`,
+  `Prebuilt SSP indexes` carries `mode` (`before_ready` or `background`),
+  `source` (`database`, `local` or `none`), `preferred` (indexes marked
+  queries and demand gave first claim), `built`, `already_built` (built by
+  a re-registered view), `skipped`,
   `rows_indexed` and `ms`; `Left indexes to build on first use` names each
   skipped index with its reason (`idle_past_grace`, `memory_budget`,
   `time_budget`, `stopped`, `not_defined`, `redefined`). Anything not built
-  here is built by the first registration that needs it, as before. With no
-  record to go by, a warm restart falls back to the `indexes.json` the row
-  checkpoint writes, by the same rule (before Ready for a standby, in the
-  background otherwise) and with no time limit, as before.
+  here is built by the first registration that needs it. With no historical
+  database record, a warm restart uses `indexes.json` from the row checkpoint.
+  It applies the prebuild budget when marked queries or demand select indexes.
 - Standalone mode keeps nothing but the arena across restarts: every start
   rebuilds from SurrealDB. Without a scheduler there is no content hash to
   verify a checkpoint against, and listing a table's ids to reconcile one
@@ -1034,6 +1038,30 @@ Anything the SSP keeps on disk is a cache that exists to make a restart cheaper.
   [clean restart](/docs/reference/admin-dashboard#restarting-an-ssp) from the
   dashboard deletes these files, which is what forces the cold rebuild it
   promises.
+
+### Demand warming
+
+The SSP keeps an index warm in the hours it is wanted.
+Every view registration, a new view or a join, counts the indexes its
+plan reads in the hour of the week it arrived (UTC, 168 hours), and the
+SSP counts the hours it served in each. Both halve every 14 days, so
+their ratio is the recent registrations per served hour. An index is warm
+in every hour when that rate over the whole week is at least 0.5 (one
+registration every two hours), and otherwise in each hour of the week
+whose own rate is at least 0.5, from 10 minutes before that hour to its
+end: a daily 03:00 report is built at 02:50, then gets the usual grace
+from its last reader. An hour the
+SSP never served says nothing yet. Once a minute the serving SSP pins the
+warm indexes, busiest first within `SPKY_SSP_INDEX_WARM_MAX_MB`, and
+builds the missing ones 25 ms at a time in the background. A pinned index
+outlives `SPKY_SSP_INDEX_IDLE_RELEASE_SECS`; once it leaves the warm set
+the grace counts from its last reader again. The counts ride in the SSP's
+`ssp_indexes` record, so a starting SSP inherits them once: from its own
+line's newest record, else the record that served the most hours. A
+standby counts nothing. `Keeping indexes warm` logs each change of the
+pinned set (`warm` lists each index as `always` or `periodic <n>h/week`
+with its rate, `over_budget` what did not fit), `Built indexes ahead of
+demand` each build.
 
 ### Memory Management
 

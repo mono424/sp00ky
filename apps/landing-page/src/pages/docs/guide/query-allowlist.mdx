@@ -93,7 +93,7 @@ bound row-wise.
 
 ### Sidecar exports
 
-Three optional exports in the query module steer the generator:
+Optional exports in the query module steer the generator:
 
 <CodeBlock code={sidecarCode} lang="typescript" fileName="src/lib/query.ts" />
 
@@ -102,9 +102,33 @@ Three optional exports in the query module steer the generator:
 | `allowlistSamples: Record<string, unknown[][]>` | Extra invocations with **real** arguments, one entry per argument array, recorded as static entries named `qName#<i>`. Use it for a builder that picks a predicate at runtime (`opts.collections.length ? _or : owner`): a proxy takes exactly one branch (arrays are length 1, strings are truthy). Also the fix for a proxy reaching a subquery `where`, which is inlined as the literal `proxy:<path>` and can never match. |
 | `allowlistWhereAny: string[]` | Force `whereMode: "any"` for those exports. |
 | `allowlistSkip: string[]` | Do not run those exports at all. |
+| `allowlistPrewarm: string[]` | Mark generated entries whose indexes should be built on SSP startup. Use the exact entry name, including any `#<i>` or `[<table>]` suffix. |
 
 Entries are deduplicated by SurrealQL text (the alphabetically first name wins; if any duplicate is
-`any`, the kept entry is `any`) and sorted by name.
+`any`, the kept entry is `any`) and sorted by name. A prewarm selection on any duplicate carries over to the kept entry.
+
+### Prewarm indexes for startup queries
+
+Export `allowlistPrewarm` for the few queries that regularly run as users open the app.
+For example, `export const allowlistPrewarm = ['qHomeGames', 'qGamesWindow#0'];`.
+Generate and deploy the allowlist with `sync.queryAllowlist: warn` or `enforce`.
+The native SSP plans marked query shapes against the mirrored schema, including table
+permissions, and builds the secondary indexes the planner picks before any view
+registration is needed. Use a concrete `allowlistSamples` entry when a startup query's
+predicate is supplied at runtime. The plain `whereMode: any` entry only provides its recorded
+shape, which may omit the predicate.
+
+Marked indexes get first claim on the [SSP prebuild budget](/docs/self-hosting#ssp-sidecar) and an
+index shared by several entries builds once. A blue/green standby does this before it reports
+Ready. Other native SSPs do it in the background after Ready. Both use the published allowlist
+at startup, including on an in-place rebootstrap. The time limit works as before. When marked
+indexes are found, the default memory budget is the greater of `SPKY_SSP_INDEX_WARM_MAX_MB`
+(256 MiB) and the largest prior index record. For a cold index its cost is estimated from the
+mirrored row count. Use `SPKY_SSP_INDEX_PREBUILD_MAX_MB` to set the budget explicitly.
+
+Marks are for what you know ahead of traffic. Beyond them the SSP learns which indexes are wanted
+in which hours of the week from the registrations it serves, and keeps those warm on its own, see
+[demand warming](/docs/reference/ssp-api#demand-warming).
 
 ## Generate and publish
 

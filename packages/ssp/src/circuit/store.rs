@@ -337,6 +337,7 @@ impl Collection {
     pub fn release_indexes(
         &mut self,
         used: &BTreeSet<String>,
+        pinned: &BTreeSet<String>,
         defined: &BTreeSet<String>,
         now: web_time::Instant,
         grace: std::time::Duration,
@@ -352,13 +353,21 @@ impl Collection {
             if index.idle_since.is_none() {
                 index.set_idle(now, std::time::Duration::ZERO);
             }
-            index.idle_for(now).unwrap_or_default() < grace
+            // A pinned index stays, idle clock running (see
+            // `Circuit::set_warm_indexes`).
+            pinned.contains(name) || index.idle_for(now).unwrap_or_default() < grace
         });
     }
 
     /// See the `writes` field.
     pub fn writes(&self) -> u64 {
         self.writes
+    }
+
+    /// Whether this collection holds the index `def` describes, complete
+    /// (not part built, not to another definition). Touches nothing.
+    pub fn index_complete(&self, def: &IndexDef) -> bool {
+        self.indexes.lock().get(&def.name).is_some_and(|index| index.def == *def && index.is_complete())
     }
 
     /// Names of the indexes currently built.

@@ -193,6 +193,7 @@ impl TestHarness {
                     anonymous_live_queries: false,
                     impersonation: false,
                     query_allowlist: Arc::new(ssp_node::allowlist_state::QueryAllowlist::new(ssp::allowlist::Mode::Off)),
+                    index_demand: Default::default(),
                     standalone: true,
                     // These tests drive the HTTP surface, not the schedule sweep.
                     schedule_engine: None,

@@ -141,7 +141,7 @@ async fn a_replacement_ssp_builds_what_the_one_before_it_held_before_it_serves()
     // rows. Before Ready it rebuilds both from blue's record.
     let green = bootstrapped(game_indexes());
     assert!(built(&*green.read().await).is_empty());
-    let limits = PrebuildLimits { time: Duration::from_secs(60), max_bytes: None, idle_grace: green.read().await.index_idle_release() };
+    let limits = PrebuildLimits { time: Duration::from_secs(60), max_bytes: None, idle_grace: green.read().await.index_idle_release(), preferred_bytes: 0 };
     let selection = select(&records, ssp_node::now_epoch_ms(), &limits, &green_line());
     let report = prebuild(&green, selection, limits.time).await;
     assert_eq!(report.built.iter().map(|(label, _)| label.as_str()).collect::<Vec<_>>(), vec!["game.game_white", "game.game_black"],
@@ -167,6 +167,7 @@ async fn a_replacement_ssp_builds_what_the_one_before_it_held_before_it_serves()
         ssp_id: "ssp-0-gone".into(),
         at_ms: now - RECORD_KEEP.as_millis() as u64 - 60_000,
         indexes: Vec::new(),
+        demand: None,
     };
     db.query(
         "UPSERT _00_sync_evidence:⟨ssp_indexes:ssp-0-gone⟩ CONTENT $r RETURN NONE",
@@ -185,7 +186,7 @@ async fn a_replacement_ssp_builds_what_the_one_before_it_held_before_it_serves()
     db.query("UPSERT _00_sync_evidence:zzz SET kind = 'ssp_indexes', format = 1, ssp_id = 'other', at_ms = 0, indexes = []", &[]).await.unwrap();
     // The slow-operation samples in the same table are untouched by either.
     db.query("UPSERT _00_sync_evidence:slow_operations SET samples = [1]", &[]).await.unwrap();
-    write_record(&db, &SspIndexRecord { format: RECORD_FORMAT, ssp_id: "ssp-0-g1".into(), at_ms: now, indexes: Vec::new() })
+    write_record(&db, &SspIndexRecord { format: RECORD_FORMAT, ssp_id: "ssp-0-g1".into(), at_ms: now, indexes: Vec::new(), demand: None })
         .await
         .unwrap();
     let samples = db.query("SELECT samples FROM ONLY _00_sync_evidence:slow_operations", &[]).await.unwrap();
@@ -213,7 +214,7 @@ async fn a_replacement_skips_what_the_schema_dropped_or_redefined_and_what_aged_
     // The deploy that recreates the SSP also migrated the schema: game_black
     // is gone, game_white now covers other fields.
     let green = bootstrapped(vec![def("game_white", &["white", "source"]), def("game_owner_source", &["owner", "source"])]);
-    let limits = PrebuildLimits { time: Duration::from_secs(60), max_bytes: None, idle_grace: Duration::from_secs(3600) };
+    let limits = PrebuildLimits { time: Duration::from_secs(60), max_bytes: None, idle_grace: Duration::from_secs(3600), preferred_bytes: 0 };
     let report = prebuild(&green, select(&records, ssp_node::now_epoch_ms(), &limits, &green_line()), limits.time).await;
     assert_eq!(report.built.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>(), vec!["game.game_owner_source"]);
     let mut skipped = report.skipped.clone();
@@ -261,7 +262,7 @@ fn green_line() -> Lineage {
 }
 
 fn limits() -> PrebuildLimits {
-    PrebuildLimits { time: Duration::from_secs(60), max_bytes: None, idle_grace: Duration::from_secs(3600) }
+    PrebuildLimits { time: Duration::from_secs(60), max_bytes: None, idle_grace: Duration::from_secs(3600), preferred_bytes: 0 }
 }
 
 /// What `SspNode`'s registration does before it takes the circuit's write
@@ -358,4 +359,62 @@ async fn a_background_prebuild_stops_between_steps_and_leaves_the_rest_to_the_ne
     assert_eq!(partial + client_rows, ROWS, "finished from where it stopped");
     assert_eq!(client_builds, 1, "the registration's step completed it");
     assert_eq!(green.read().await.held_indexes()[0].rows, ROWS);
+}
+
+/// Demand one SSP learned rides in its record; the SSP after it keeps the
+/// index warm (pinned and built) through its busy hour, within the budget,
+/// and lets it go after.
+#[tokio::test]
+async fn demand_learned_by_one_ssp_keeps_its_index_warm_on_the_next_through_its_busy_hour() {
+    use ssp_node::index_demand::{keep_warm, DemandProfile, IndexDemand, Warmth};
+    const HOUR: u64 = 3_600_000;
+    let db = mem_db().await;
+    let now = ssp_node::now_epoch_ms();
+
+    // Three weeks served, and every day someone opened their white games in
+    // this hour of the day.
+    let start = now - 21 * 24 * HOUR;
+    let mut learned = DemandProfile { at_ms: start, ..Default::default() };
+    let uses = vec![("game".to_string(), "game_white".to_string())];
+    for day in 0..21 {
+        let from = start + day * 24 * HOUR;
+        learned.observe(from, from + 24 * HOUR);
+        // The same time of day as now: the last one is now.
+        learned.note(&uses, from + 24 * HOUR);
+    }
+    let blue_demand = Arc::new(IndexDemand::default());
+    let seed = SspIndexRecord { format: RECORD_FORMAT, ssp_id: "ssp-0".into(), at_ms: now, indexes: Vec::new(), demand: Some(learned) };
+    assert!(blue_demand.inherit(&[seed], &Lineage::new("ssp-0", None)));
+    let blue = bootstrapped(game_indexes());
+    IndexRecorder::new("ssp-0").with_demand(Arc::clone(&blue_demand)).record(&db, &blue, true).await.unwrap();
+
+    // Green replaces it and inherits what blue learned.
+    let records = read_records(&db).await.unwrap();
+    assert!(records[0].demand.is_some(), "the profile went out with the record");
+    let green_demand = IndexDemand::default();
+    assert!(green_demand.inherit(&records, &Lineage::new("ssp-0-g1", Some("ssp-0".into()))));
+    let green = bootstrapped(game_indexes());
+    let never_stop = || false;
+
+    let tiny = keep_warm(&green, &green_demand, now, 1, Duration::from_millis(5), never_stop).await;
+    assert_eq!(tiny.plan.over_budget, vec!["game.game_white"]);
+    assert!(built(&*green.read().await).is_empty(), "over the budget: left to build on first use");
+
+    let pass = keep_warm(&green, &green_demand, now, u64::MAX, Duration::from_millis(5), never_stop).await;
+    assert!(pass.changed);
+    assert!(matches!(pass.plan.pinned[0].warmth, Warmth::Periodic { .. }), "{}", pass.plan.pinned_summary());
+    assert_eq!(pass.report.built.len(), 1);
+    assert_eq!(built(&*green.read().await), vec!["game_white"], "built before anyone asked");
+    assert!(green.read().await.warm_indexes().contains(&uses[0]));
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let again = keep_warm(&green, &green_demand, now + 60_000, u64::MAX, Duration::from_millis(5), never_stop).await;
+    assert!(!again.changed && again.plan.build.is_empty(), "nothing to do a minute later");
+    assert!(green.read().await.held_indexes()[0].idle_ms >= 30, "unread since its build: the pass left its idle clock alone");
+
+    // Twelve hours on, nobody opens it at this time of day: unpinned, and
+    // past its grace it goes.
+    green.write().await.set_index_idle_release(Duration::ZERO);
+    let later = keep_warm(&green, &green_demand, now + 12 * HOUR, u64::MAX, Duration::from_millis(5), never_stop).await;
+    assert!(later.changed && later.plan.pinned.is_empty());
+    assert!(built(&*green.read().await).is_empty());
 }

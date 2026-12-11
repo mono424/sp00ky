@@ -235,6 +235,7 @@ fn build_node(
         anonymous_live_queries: false,
         impersonation: false,
         query_allowlist: Arc::new(ssp_node::allowlist_state::QueryAllowlist::new(ssp::allowlist::Mode::Off)),
+        index_demand: Default::default(),
         standalone: true,
         // No schedule engine: this shell has no job runner wired (`_job_rx` is
         // dropped), so a fired schedule would spawn rows nothing executes.

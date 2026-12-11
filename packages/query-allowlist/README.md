@@ -57,6 +57,8 @@ misfiled as a `q*` is reported rather than silently missing.
   _or : owner`), which a proxy can only take one branch of.
 - `allowlistWhereAny: string[]`: force `whereMode: 'any'` for those names.
 - `allowlistSkip: string[]`: do not run those exports at all.
+- `allowlistPrewarm: string[]` marks exact generated entry names for index
+  prewarming on native SSP startup. A mark carries over when entries deduplicate.
 
 Entries are deduped by surql text (the alphabetically first name wins; if any
 duplicate is `any`, the kept entry is `any`) and sorted by name.

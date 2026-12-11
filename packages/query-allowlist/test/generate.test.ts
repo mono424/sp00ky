@@ -53,6 +53,7 @@ describe('generateAllowlist', () => {
       name: 'qStatic',
       surql: 'SELECT id, white FROM game ORDER BY sort_index asc LIMIT 20;',
       whereMode: 'static',
+      prewarm: true,
     });
     // same text: deduped, first name wins
     expect(byName.qStaticTwin).toBeUndefined();
@@ -87,6 +88,8 @@ describe('generateAllowlist', () => {
 
     // proxied table name fans out over every schema table
     expect(byName['qRowById[game]'].surql).toBe('SELECT * FROM game WHERE id = $id LIMIT 1;');
+    expect(byName['qRowById[game]'].prewarm).toBe(true);
+    expect(byName['qRowById[player_name]'].prewarm).toBeUndefined();
     expect(byName['qRowById[player_name]'].surql).toBe('SELECT * FROM player_name WHERE id = $id LIMIT 1;');
     // user's by-id text is the same as qOne's: deduped under the earlier name
     expect(byName['qRowById[user]']).toBeUndefined();

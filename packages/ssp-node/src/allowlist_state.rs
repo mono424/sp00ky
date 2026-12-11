@@ -10,6 +10,7 @@
 use serde::Serialize;
 use serde_json::{json, Value};
 use ssp::allowlist::{self, Compiled, Decision, Entry, Mode, Shape, Source};
+use ssp::circuit::{Circuit, HeldIndex};
 use ssp::converter::LinkMap;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -64,6 +65,23 @@ impl QueryAllowlist {
 
     pub fn enabled(&self) -> bool {
         self.mode != Mode::Off
+    }
+
+    /// Resolve generated startup hints against the SSP's mirrored indexes.
+    pub async fn prewarm_indexes(&self, processor: &RwLock<Circuit>) -> Vec<HeldIndex> {
+        let queries: Vec<_> = self.compiled.read().await.prewarm_queries()
+            .map(|(entry, plan)| (entry.app.clone(), entry.name.clone(), plan.clone()))
+            .collect();
+        let mut indexes = Vec::new();
+        for (app, name, plan) in queries {
+            let chosen = processor.read().await.indexes_for_query_shape(plan);
+            match chosen {
+                Ok(chosen) => indexes.extend(chosen),
+                Err(e) => warn!(target: "ssp::policy", app = %app, entry = %name, error = %e,
+                    "Could not plan indexes for allowlisted startup query"),
+            }
+        }
+        indexes
     }
 
     /// Read every `_00_query_allowlist` row and recompile. A missing table

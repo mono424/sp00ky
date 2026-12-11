@@ -357,6 +357,7 @@ async fn build(opts: HarnessOpts) -> Harness {
         anonymous_live_queries: opts.anonymous_live_queries,
         impersonation: opts.impersonation,
         query_allowlist: Arc::new(ssp_node::allowlist_state::QueryAllowlist::new(opts.query_allowlist)),
+        index_demand: Default::default(),
         standalone: true,
         schedule_engine: opts.schedules.then(|| {
             ssp_node::schedules::build_engine(
@@ -1914,6 +1915,43 @@ async fn an_ingest_lands_while_a_window_builds_its_index() {
     keys.sort();
     assert!(keys.contains(&"game:n1".to_string()), "{keys:?}");
     assert_eq!(keys.len(), 3);
+}
+
+// Every registration, new view or join, counts toward when its indexes are
+// wanted (`ssp_node::index_demand`), in the hour of the week it arrived.
+#[tokio::test]
+async fn registrations_count_the_indexes_they_read() {
+    let h = build(HarnessOpts::default()).await;
+    {
+        let mut c = h.node.processor.write().await;
+        c.set_table_meta("game", ssp::circuit::TableMeta {
+            permission: "true".into(),
+            indexes: vec![ssp::circuit::index::IndexDef {
+                name: "game_db_sort".into(),
+                fields: vec!["database".into(), "sort_index".into()],
+            }],
+            ..Default::default()
+        });
+        c.load((0..50u64).map(|i| {
+            ssp::circuit::Record::new("game", &format!("g{i}"), json!({ "database": "game_database:0", "sort_index": i }))
+        }));
+    }
+    let reg = |client: &str| json!({
+        "id": "v1",
+        "surql": "SELECT * FROM game WHERE database = $database ORDER BY sort_index ASC LIMIT 3",
+        "clientId": client, "ttl": "30m", "lastActiveAt": "2024-01-01T00:00:00Z",
+        "params": { "database": "game_database:0" }
+    });
+    for client in ["a", "b"] {
+        let r = h.node.route(authed(Method::Post, "/view/register", reg(client))).await.unwrap();
+        assert_eq!(r.status, 200);
+    }
+    let now = ssp_node::now_epoch_ms();
+    let profile = h.node.index_demand.snapshot(now).expect("counted");
+    assert_eq!(profile.indexes.len(), 1);
+    assert_eq!((profile.indexes[0].table.as_str(), profile.indexes[0].name.as_str()), ("game", "game_db_sort"));
+    // Summed: an hour may turn between the registrations and `now`.
+    assert_eq!(profile.indexes[0].registrations.iter().sum::<f64>(), 2.0, "the view and the join");
 }
 
 #[tokio::test]

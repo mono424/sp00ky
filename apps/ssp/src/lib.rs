@@ -32,6 +32,7 @@ pub mod warm;
 use metrics::Metrics;
 use view_metrics::ViewMetrics;
 
+use ssp_node::allowlist_state::QueryAllowlist;
 use ssp_node::jobs::{
     JobConfig, JobControl, JobDispatcher, JobEntry, JobRunner,
 };
@@ -1148,6 +1149,7 @@ pub async fn run_server() -> anyhow::Result<()> {
         anonymous_live_queries: config.anonymous_live_queries,
         impersonation: config.impersonation,
         query_allowlist: Arc::new(ssp_node::allowlist_state::QueryAllowlist::new(config.query_allowlist)),
+        index_demand: Default::default(),
         standalone: config.scheduler_url.is_none(),
         schedule_engine,
         push_engine,
@@ -1166,10 +1168,18 @@ pub async fn run_server() -> anyhow::Result<()> {
     });
     let runtime = ssp_node::Runtime::new(node.clone());
 
-    // Which indexes this SSP holds, kept in the database for the SSP that
-    // replaces it (`ssp_node::index_memory`); the shutdown path writes once more.
-    let index_recorder = Arc::new(ssp_node::index_memory::IndexRecorder::new(config.ssp_id.clone()));
-    spawn_index_recorder(Arc::clone(&node), Arc::clone(&index_recorder));
+    // Which indexes this SSP holds and when they are wanted, kept in the
+    // database for the SSP that replaces it (`ssp_node::index_memory`,
+    // `ssp_node::index_demand`); the shutdown path writes once more.
+    let index_recorder = Arc::new(
+        ssp_node::index_memory::IndexRecorder::new(config.ssp_id.clone())
+            .with_demand(Arc::clone(&node.index_demand)),
+    );
+    spawn_index_recorder(
+        Arc::clone(&node),
+        Arc::clone(&index_recorder),
+        ssp_node::index_memory::Lineage::new(config.ssp_id.clone(), std::env::var("SPKY_SSP_REPLACES").ok()),
+    );
 
     // Standalone changefeed tail: with no scheduler in front, this node reads
     // `SHOW CHANGES` itself when the schema was deployed with
@@ -2100,26 +2110,30 @@ impl ClusterBoot {
                     // refreshes the allowlist): its predecessor's edges stand
                     // until `POST /handover/promote` compares digests.
                     let standby = node.is_standby();
-                    // Rebuild the indexes the SSPs before this one held: a
-                    // list opened before the restart would otherwise pay the
-                    // build, a pass over its whole table that its
-                    // registration waits for, on its first window after. A
-                    // standby does it now, while its predecessor serves; any
-                    // other SSP goes Ready first and does it in the
-                    // background (below), so no restart waits for it.
-                    if standby {
-                        prebuild_held_indexes(node.platform.db.as_ref(), processor, row_checkpoints.as_deref(), &self.lineage).await;
-                    }
                     let republish_started = std::time::Instant::now();
                     if let Err(e) = node.republish_restored_views().await {
                         error!(error = %e, "Bootstrap membership repair failed");
                         *status.write().await = SspStatus::Failed;
                         break;
                     }
+                    let republish_ms = republish_started.elapsed().as_millis() as u64;
+                    // The allowlist is loaded above. Prebuild its startup
+                    // indexes and remembered indexes before a standby goes
+                    // Ready. A serving SSP does this in the background.
+                    if standby {
+                        prebuild_held_indexes(
+                            node.platform.db.as_ref(),
+                            processor,
+                            row_checkpoints.as_deref(),
+                            &self.lineage,
+                            &node.query_allowlist,
+                            &node.index_demand,
+                        ).await;
+                    }
                     *status.write().await = SspStatus::Ready;
                     info!(
                         standby,
-                        republish_ms = republish_started.elapsed().as_millis() as u64,
+                        republish_ms,
                         "SSP ready"
                     );
                     if !standby {
@@ -2129,6 +2143,8 @@ impl ClusterBoot {
                             Arc::clone(status),
                             row_checkpoints.clone(),
                             self.lineage.clone(),
+                            Arc::clone(&node.query_allowlist),
+                            Arc::clone(&node.index_demand),
                         );
                     }
                     if standby {
@@ -2163,52 +2179,102 @@ struct HeldIndexPlan {
     selection: ssp_node::index_memory::Selection,
     /// No new build starts past it.
     time: std::time::Duration,
-    /// `database` (the records in `_00_sync_evidence`) or `local` (the warm
-    /// restart's `indexes.json`).
+    /// `database` (the records in `_00_sync_evidence`), `local` (the warm
+    /// restart's `indexes.json`) or `none` (only preferred indexes).
     source: &'static str,
     records: usize,
+    /// Indexes given first claim: marked allowlist queries and what demand
+    /// wants now.
+    preferred: usize,
 }
 
-/// Read what to rebuild: every SSP's record in `_00_sync_evidence` (see
-/// [`ssp_node::index_memory`]), within `SPKY_SSP_INDEX_PREBUILD_SECS` and
-/// `SPKY_SSP_INDEX_PREBUILD_MAX_MB`. With no record to go by (none written
-/// yet, the read failed, or that prebuild turned off) what the row
-/// checkpoint directory says the previous process held, with no time limit,
-/// as before. `None` when there is nothing to rebuild.
+/// Every SSP's index record, within [`INDEX_RECORD_READ`]; none when the
+/// read fails or times out.
+async fn read_index_records(db: &dyn ssp_node::ports::Db) -> Vec<ssp_node::index_memory::SspIndexRecord> {
+    match tokio::time::timeout(INDEX_RECORD_READ, ssp_node::index_memory::read_records(db)).await {
+        Ok(Ok(records)) => records,
+        Ok(Err(e)) => {
+            warn!(error = %e, "Could not read which indexes the SSPs before this one held");
+            Vec::new()
+        }
+        Err(_) => {
+            warn!(
+                timeout_secs = INDEX_RECORD_READ.as_secs(),
+                "Reading which indexes the SSPs before this one held timed out"
+            );
+            Vec::new()
+        }
+    }
+}
+
+/// Read what to rebuild: marked allowlist queries and the indexes demand
+/// wants now first ([`ssp_node::index_demand`]), then each SSP's record in
+/// `_00_sync_evidence` (see [`ssp_node::index_memory`]). The records also
+/// hand this process the demand its predecessor learned. With no record to
+/// go by and nothing preferred, the local checkpoint's unbudgeted fallback.
 async fn held_index_plan(
     db: &dyn ssp_node::ports::Db,
     processor: &RwLock<Circuit>,
     rows: Option<&warm::RowCheckpoints>,
     own: &ssp_node::index_memory::Lineage,
+    allowlist: &QueryAllowlist,
+    demand: &ssp_node::index_demand::IndexDemand,
 ) -> Option<HeldIndexPlan> {
     use ssp_node::index_memory;
     let grace = processor.read().await.index_idle_release();
     let limits = index_memory::PrebuildLimits::from_env(grace);
-    let records = if limits.time.is_zero() {
-        Vec::new()
-    } else {
-        // Bounded: a standby reads this before it reports Ready.
-        match tokio::time::timeout(INDEX_RECORD_READ, index_memory::read_records(db)).await {
-            Ok(Ok(records)) => records,
-            Ok(Err(e)) => {
-                warn!(error = %e, "Could not read which indexes the SSPs before this one held");
-                Vec::new()
+    // Bounded: a standby reads this before it reports Ready.
+    let records = read_index_records(db).await;
+    demand.inherit(&records, own);
+    let mut records = if limits.time.is_zero() { Vec::new() } else { records };
+    let now = ssp_node::now_epoch_ms();
+    let mut preferred = Vec::new();
+    if !limits.time.is_zero() {
+        preferred = allowlist.prewarm_indexes(processor).await;
+        let circuit = processor.read().await;
+        preferred.extend(
+            demand.warm_at(now).iter().filter_map(|warm| circuit.estimate_index_build(&warm.table, &warm.name)),
+        );
+    }
+    if !preferred.is_empty() {
+        let unique: std::collections::BTreeSet<_> = preferred.iter().map(|i| (i.table.clone(), i.name.clone())).collect();
+        let record_count = records.len();
+        let source = if records.is_empty() {
+            let local = rows.map(|rows| rows.read_built_indexes()).unwrap_or_default();
+            let circuit = processor.read().await;
+            let indexes: Vec<_> = local.iter().flat_map(|(table, names)| {
+                names.iter().filter_map(|name| circuit.estimate_index_build(table, name))
+            }).collect();
+            if indexes.is_empty() {
+                "none"
+            } else {
+                records.push(index_memory::SspIndexRecord {
+                    format: index_memory::RECORD_FORMAT,
+                    ssp_id: String::new(),
+                    at_ms: now,
+                    indexes,
+                    demand: None,
+                });
+                "local"
             }
-            Err(_) => {
-                warn!(
-                    timeout_secs = INDEX_RECORD_READ.as_secs(),
-                    "Reading which indexes the SSPs before this one held timed out"
-                );
-                Vec::new()
-            }
-        }
-    };
+        } else {
+            "database"
+        };
+        return Some(HeldIndexPlan {
+            selection: index_memory::select_preferring(&records, now, &limits, own, preferred),
+            time: limits.time,
+            source,
+            records: record_count,
+            preferred: unique.len(),
+        });
+    }
     if !records.is_empty() {
         return Some(HeldIndexPlan {
-            selection: index_memory::select(&records, ssp_node::now_epoch_ms(), &limits, own),
+            selection: index_memory::select(&records, now, &limits, own),
             time: limits.time,
             source: "database",
             records: records.len(),
+            preferred: 0,
         });
     }
     let wanted = rows?.read_built_indexes();
@@ -2216,7 +2282,7 @@ async fn held_index_plan(
         return None;
     }
     let selection = index_memory::local_selection(&*processor.read().await, &wanted);
-    Some(HeldIndexPlan { selection, time: std::time::Duration::MAX, source: "local", records: 0 })
+    Some(HeldIndexPlan { selection, time: std::time::Duration::MAX, source: "local", records: 0, preferred: 0 })
 }
 
 fn log_index_prebuild(plan: &HeldIndexPlan, budget_mb: u64, report: &ssp_node::index_memory::PrebuildReport, mode: &'static str) {
@@ -2224,6 +2290,7 @@ fn log_index_prebuild(plan: &HeldIndexPlan, budget_mb: u64, report: &ssp_node::i
         mode,
         source = plan.source,
         records = plan.records,
+        preferred = plan.preferred,
         built = report.built.len(),
         already_built = report.already_built,
         skipped = report.skipped.len(),
@@ -2231,7 +2298,7 @@ fn log_index_prebuild(plan: &HeldIndexPlan, budget_mb: u64, report: &ssp_node::i
         ms = report.elapsed.as_millis() as u64,
         budget_mb,
         built_indexes = %report.built_summary(),
-        "Rebuilt the indexes the SSPs before this one held"
+        "Prebuilt SSP indexes"
     );
     if !report.skipped.is_empty() {
         info!(mode, skipped = %report.skipped_summary(), "Left indexes to build on first use");
@@ -2247,8 +2314,10 @@ async fn prebuild_held_indexes(
     processor: &RwLock<Circuit>,
     rows: Option<&warm::RowCheckpoints>,
     own: &ssp_node::index_memory::Lineage,
+    allowlist: &QueryAllowlist,
+    demand: &ssp_node::index_demand::IndexDemand,
 ) {
-    let Some(mut plan) = held_index_plan(db, processor, rows, own).await else { return };
+    let Some(mut plan) = held_index_plan(db, processor, rows, own, allowlist, demand).await else { return };
     let selection = std::mem::take(&mut plan.selection);
     let budget_mb = selection.byte_budget / (1024 * 1024);
     let report = ssp_node::index_memory::prebuild(processor, selection, plan.time).await;
@@ -2289,6 +2358,8 @@ impl BackgroundPrebuild {
         status: Arc<RwLock<SspStatus>>,
         rows: Option<Arc<warm::RowCheckpoints>>,
         own: ssp_node::index_memory::Lineage,
+        allowlist: Arc<QueryAllowlist>,
+        demand: Arc<ssp_node::index_demand::IndexDemand>,
     ) {
         let stop = Arc::new(AtomicBool::new(false));
         let step = self.step;
@@ -2299,7 +2370,7 @@ impl BackgroundPrebuild {
                 let should_stop = || {
                     stop.load(Ordering::SeqCst) || status.try_read().is_ok_and(|s| *s != SspStatus::Ready)
                 };
-                let Some(mut plan) = held_index_plan(db.as_ref(), &processor, rows.as_deref(), &own).await else { return };
+                let Some(mut plan) = held_index_plan(db.as_ref(), &processor, rows.as_deref(), &own, &allowlist, &demand).await else { return };
                 let selection = std::mem::take(&mut plan.selection);
                 let budget_mb = selection.byte_budget / (1024 * 1024);
                 let report = ssp_node::index_memory::prebuild_in_background(
@@ -2336,24 +2407,74 @@ impl BackgroundPrebuild {
     }
 }
 
-/// Keep this SSP's record of the indexes it holds current while it serves
-/// (see [`ssp_node::index_memory`]): a check every
-/// [`ssp_node::index_memory::RECORD_EVERY`], a write when it changed. A
-/// standby or a retired SSP writes nothing.
-fn spawn_index_recorder(node: Arc<ssp_node::SspNode>, recorder: Arc<ssp_node::index_memory::IndexRecorder>) {
+/// The serving SSP's index loop, every
+/// [`ssp_node::index_memory::RECORD_EVERY`]:
+/// - counts the time it serves toward the demand profile
+///   ([`ssp_node::index_demand::IndexDemand::tick`]);
+/// - keeps its record of the indexes it holds (and that profile) current
+///   (see [`ssp_node::index_memory`]), a write when it changed;
+/// - pins the indexes demand wants now and builds the missing ones a short
+///   step at a time ([`ssp_node::index_demand::keep_warm`]), within
+///   `SPKY_SSP_INDEX_WARM_MAX_MB`.
+///
+/// A standby or a retired SSP does none of it. One that never read the
+/// records (standalone mode has no bootstrap prebuild) inherits the demand
+/// its predecessor learned here, once.
+fn spawn_index_recorder(node: Arc<ssp_node::SspNode>, recorder: Arc<ssp_node::index_memory::IndexRecorder>, own: ssp_node::index_memory::Lineage) {
     tokio::spawn(async move {
+        let max_bytes = ssp_node::index_demand::warm_max_bytes_from_env();
         let mut every = tokio::time::interval(ssp_node::index_memory::RECORD_EVERY);
         every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             every.tick().await;
-            if node.is_standby() || *node.status.read().await != SspStatus::Ready {
+            let serving = !node.is_standby() && *node.status.read().await == SspStatus::Ready;
+            node.index_demand.tick(ssp_node::now_epoch_ms(), serving);
+            if !serving {
                 continue;
+            }
+            if !node.index_demand.has_inherited() {
+                node.index_demand.inherit(&read_index_records(node.platform.db.as_ref()).await, &own);
             }
             if let Err(e) = recorder.record(node.platform.db.as_ref(), &node.processor, false).await {
                 warn!(error = %e, "Could not record which indexes this SSP holds");
             }
+            // A contended status lock reads as "still serving".
+            let should_stop = || node.status.try_read().is_ok_and(|s| *s != SspStatus::Ready);
+            let pass = ssp_node::index_demand::keep_warm(
+                &node.processor,
+                &node.index_demand,
+                ssp_node::now_epoch_ms(),
+                max_bytes,
+                ssp_node::index_memory::BACKGROUND_STEP,
+                should_stop,
+            )
+            .await;
+            log_warm_pass(&pass, max_bytes);
         }
     });
+}
+
+fn log_warm_pass(pass: &ssp_node::index_demand::WarmPass, max_bytes: u64) {
+    if pass.changed {
+        info!(
+            warm = %pass.plan.pinned_summary(),
+            over_budget = %pass.plan.over_budget.join(", "),
+            budget_mb = max_bytes / (1024 * 1024),
+            "Keeping indexes warm"
+        );
+    }
+    let report = &pass.report;
+    if !report.built.is_empty() {
+        info!(
+            built_indexes = %report.built_summary(),
+            rows_indexed = report.stats.rows_indexed,
+            ms = report.elapsed.as_millis() as u64,
+            "Built indexes ahead of demand"
+        );
+    }
+    if !report.skipped.is_empty() {
+        info!(skipped = %report.skipped_summary(), "Left warm indexes to build on first use");
+    }
 }
 
 /// Re-run the cluster bootstrap without leaving the process: views and graphs
@@ -2462,6 +2583,46 @@ mod background_prebuild_tests {
 
     const ROWS: usize = 20_000;
 
+    fn allowlist_off() -> Arc<QueryAllowlist> {
+        Arc::new(QueryAllowlist::new(ssp::allowlist::Mode::Off))
+    }
+
+    #[tokio::test]
+    async fn a_standby_prebuilds_marked_allowlist_indexes_without_history() {
+        let processor = RwLock::new(Circuit::new());
+        {
+            let mut circuit = processor.write().await;
+            circuit.set_table_meta("game", TableMeta {
+                permission: "owner = $auth.id".into(),
+                indexes: vec![
+                    IndexDef { name: "game_owner_n".into(), fields: vec!["owner".into(), "n".into()] },
+                    IndexDef { name: "game_owner_title".into(), fields: vec!["owner".into(), "title".into()] },
+                ],
+                ..Default::default()
+            });
+            circuit.load([Record::new("game", "g1", json!({ "owner": "user:a", "n": 4, "title": "one" }))]);
+        }
+        let allowlist = QueryAllowlist::new(ssp::allowlist::Mode::Enforce);
+        let allowlist_db = FakeDb(Some(json!([{
+            "app": "web", "version": "1", "entries": [
+                {"name": "qNumber", "surql": "SELECT * FROM game WHERE n = $n LIMIT 10", "prewarm": true},
+                {"name": "qTitle", "surql": "SELECT * FROM game WHERE title = $title LIMIT 10"}
+            ]
+        }])));
+        allowlist.reload(&allowlist_db, &ssp::converter::LinkMap::new()).await;
+        prebuild_held_indexes(
+            &FakeDb(Some(json!([]))),
+            &processor,
+            None,
+            &ssp_node::index_memory::Lineage::default(),
+            &allowlist,
+            &Default::default(),
+        ).await;
+        let circuit = processor.read().await;
+        assert_eq!(circuit.built_indexes(), BTreeMap::from([("game".into(), vec!["game_owner_n".into()])]));
+        assert_eq!(circuit.view_count(), 0);
+    }
+
     fn circuit() -> Arc<RwLock<Circuit>> {
         let mut c = Circuit::new();
         c.set_table_meta("game", TableMeta {
@@ -2502,7 +2663,7 @@ mod background_prebuild_tests {
         let status = Arc::new(RwLock::new(SspStatus::Ready));
         let background = BackgroundPrebuild::default();
         let started = Instant::now();
-        background.start(Arc::new(FakeDb(None)), Arc::clone(&processor), Arc::clone(&status), None, ssp_node::index_memory::Lineage::new("ssp-0", None));
+        background.start(Arc::new(FakeDb(None)), Arc::clone(&processor), Arc::clone(&status), None, ssp_node::index_memory::Lineage::new("ssp-0", None), allowlist_off(), Default::default());
         assert!(started.elapsed() < Duration::from_millis(50), "{:?}", started.elapsed());
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(rows_held(&processor), 0, "still waiting on the database");
@@ -2520,7 +2681,7 @@ mod background_prebuild_tests {
         let processor = circuit();
         let status = Arc::new(RwLock::new(SspStatus::Ready));
         let background = BackgroundPrebuild::default();
-        background.start(Arc::new(records()), Arc::clone(&processor), Arc::clone(&status), None, ssp_node::index_memory::Lineage::new("ssp-0", None));
+        background.start(Arc::new(records()), Arc::clone(&processor), Arc::clone(&status), None, ssp_node::index_memory::Lineage::new("ssp-0", None), allowlist_off(), Default::default());
         assert_eq!(rows_held(&processor), 0, "nothing built before the caller moves on");
         let mut writes = 0;
         while rows_held(&processor) < ROWS {
@@ -2545,7 +2706,7 @@ mod background_prebuild_tests {
         let status = Arc::new(RwLock::new(SspStatus::Ready));
         // 512-row steps: 40 of them for this table.
         let background = BackgroundPrebuild { step: Duration::ZERO, ..Default::default() };
-        background.start(Arc::new(records()), Arc::clone(&processor), Arc::clone(&status), None, ssp_node::index_memory::Lineage::new("ssp-0", None));
+        background.start(Arc::new(records()), Arc::clone(&processor), Arc::clone(&status), None, ssp_node::index_memory::Lineage::new("ssp-0", None), allowlist_off(), Default::default());
         // Take the circuit between two steps (the write lock queues the
         // prebuild's next read behind it) and leave Ready there. From a
         // spawned task: the test body itself is only polled every ~60 polls
@@ -2596,7 +2757,7 @@ mod background_prebuild_tests {
         let processor = circuit();
         let status = Arc::new(RwLock::new(SspStatus::Ready));
         let background = BackgroundPrebuild::default();
-        background.start(Arc::new(FakeDb(None)), Arc::clone(&processor), Arc::clone(&status), None, ssp_node::index_memory::Lineage::new("ssp-0", None));
+        background.start(Arc::new(FakeDb(None)), Arc::clone(&processor), Arc::clone(&status), None, ssp_node::index_memory::Lineage::new("ssp-0", None), allowlist_off(), Default::default());
         let recorder = Arc::new(ssp_node::index_memory::IndexRecorder::new("ssp-0"));
         let hung: Arc<dyn Db> = Arc::new(FakeDb(None));
         let started = Instant::now();
@@ -2631,7 +2792,7 @@ mod background_prebuild_tests {
         );
         let processor = circuit();
         let started = tokio::time::Instant::now();
-        prebuild_held_indexes(&FakeDb(None), &processor, Some(&rows), &ssp_node::index_memory::Lineage::new("ssp-0", None)).await;
+        prebuild_held_indexes(&FakeDb(None), &processor, Some(&rows), &ssp_node::index_memory::Lineage::new("ssp-0", None), &allowlist_off(), &Default::default()).await;
         assert_eq!(started.elapsed(), INDEX_RECORD_READ, "waited the bound, no longer");
         assert_eq!(rows_held(&processor), ROWS, "then built from the local file");
         let _ = std::fs::remove_dir_all(&dir);
@@ -2652,7 +2813,7 @@ mod background_prebuild_tests {
         let processor = circuit();
         let status = Arc::new(RwLock::new(SspStatus::Ready));
         let background = BackgroundPrebuild::default();
-        background.start(Arc::new(FakeDb(Some(json!([])))), Arc::clone(&processor), status, Some(rows), ssp_node::index_memory::Lineage::new("ssp-0", None));
+        background.start(Arc::new(FakeDb(Some(json!([])))), Arc::clone(&processor), status, Some(rows), ssp_node::index_memory::Lineage::new("ssp-0", None), allowlist_off(), Default::default());
         assert_eq!(rows_held(&processor), 0);
         until("the local index", || rows_held(&processor) == ROWS).await;
         background.stop().await;

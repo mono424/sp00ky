@@ -203,6 +203,9 @@ pub struct Circuit {
     /// How long a built index outlives its last reader; see
     /// [`Collection::release_indexes`].
     index_idle_release: std::time::Duration,
+    /// Indexes kept past their idle grace because demand says they are
+    /// wanted now (see [`Self::set_warm_indexes`]). Not part of a snapshot.
+    warm_indexes: std::collections::BTreeSet<(String, String)>,
 }
 
 /// How long a built index outlives its last reader before
@@ -508,6 +511,7 @@ impl Circuit {
             missing_fields: BTreeMap::new(),
             index_defs: HashMap::new(),
             index_idle_release: index_idle_release_default(),
+            warm_indexes: Default::default(),
         }
     }
 
@@ -633,7 +637,37 @@ impl Circuit {
     /// the same result as the plan as written, from far less work on a large
     /// table.
     pub(crate) fn build_graph(&self, root: &OperatorPlan, params: Option<&Sp00kyValue>) -> Graph {
-        Graph::from_plan_with(root, &IndexChoice { defs: &self.index_defs, params })
+        Graph::from_plan_with(root, &IndexChoice { defs: &self.index_defs, params, unbound_params: false })
+    }
+
+    /// Find the mirrored indexes an allowlisted query may use, without a
+    /// caller or a registered view. Give permission lowering an auth shape
+    /// and leave every predicate operand unbound during index discovery.
+    pub fn indexes_for_query_shape(&self, mut root: OperatorPlan) -> anyhow::Result<Vec<HeldIndex>> {
+        let auth_shape = serde_json::json!({ "auth": { "id": "user:__prewarm__" } });
+        crate::permission_inject::inject_permissions_with_links(
+            &mut root,
+            &self.permissions,
+            Some(&auth_shape),
+            &self.link_targets,
+        )?;
+        crate::service::view::reject_opaque_field_evaluation(&root, &self.opaque_fields)?;
+        let graph = Graph::from_plan_with(&root, &IndexChoice {
+            defs: &self.index_defs,
+            params: None,
+            unbound_params: true,
+        });
+        Ok(graph.index_uses().into_iter()
+            .filter_map(|(table, name)| self.estimate_index_build(&table, &name))
+            .collect())
+    }
+
+    /// A budget estimate for an index whose size has never been recorded.
+    pub fn estimate_index_build(&self, table: &str, name: &str) -> Option<HeldIndex> {
+        let fields = self.index_def(table, name)?.fields.clone();
+        let rows = self.store.get_collection(table)?.rows.len();
+        let bytes = super::index::OrderedIndex::estimated_build_bytes(rows, fields.len());
+        Some(HeldIndex { table: table.into(), name: name.into(), fields, idle_ms: 0, rows, bytes })
     }
 
     /// Build only the mirrored indexes this plan will actually use. Hosts may
@@ -741,8 +775,31 @@ impl Circuit {
                 .get(name)
                 .map(|defs| defs.iter().map(|d| d.name.clone()).collect())
                 .unwrap_or_default();
-            coll.release_indexes(used.get(name).unwrap_or(&empty), &defined, now, self.index_idle_release);
+            let pinned: std::collections::BTreeSet<String> = self
+                .warm_indexes
+                .iter()
+                .filter(|(table, _)| table == name)
+                .map(|(_, index)| index.clone())
+                .collect();
+            coll.release_indexes(used.get(name).unwrap_or(&empty), &pinned, &defined, now, self.index_idle_release);
         }
+    }
+
+    /// Keep these indexes (table, name) built past their idle grace, until
+    /// the next call leaves one out: then the grace applies again from its
+    /// last reader. Its idle clock keeps running meanwhile, so what the SSP
+    /// records stays honest. Building them is the caller's job.
+    pub fn set_warm_indexes(&mut self, warm: std::collections::BTreeSet<(String, String)>) {
+        let unpinned = self.warm_indexes.iter().any(|index| !warm.contains(index));
+        self.warm_indexes = warm;
+        if unpinned {
+            self.release_unused_indexes();
+        }
+    }
+
+    /// See [`Self::set_warm_indexes`].
+    pub fn warm_indexes(&self) -> &std::collections::BTreeSet<(String, String)> {
+        &self.warm_indexes
     }
 
     /// See [`INDEX_IDLE_RELEASE`].
@@ -765,6 +822,15 @@ impl Circuit {
     /// [`Self::set_index_idle_release`]).
     pub fn index_idle_release(&self) -> std::time::Duration {
         self.index_idle_release
+    }
+
+    /// Whether `table`'s index `name` is built to its current definition and
+    /// complete. Unlike a build step, it leaves the index's idle clock alone.
+    pub fn index_complete(&self, table: &str, name: &str) -> bool {
+        match (self.index_def(table, name), self.store.get_collection(table)) {
+            (Some(def), Some(collection)) => collection.index_complete(def),
+            _ => false,
+        }
     }
 
     /// The mirrored definition of `table`'s index `name`, if the schema has one.
@@ -2132,6 +2198,7 @@ impl Circuit {
             missing_fields: BTreeMap::new(),
             index_defs: HashMap::new(),
             index_idle_release: index_idle_release_default(),
+            warm_indexes: Default::default(),
         };
 
         for qs in state.queries {
@@ -6467,6 +6534,28 @@ mod index_tests {
         let held = BTreeMap::from([("game".to_string(), vec!["game_database_sort".to_string(), "gone".to_string()])]);
         assert_eq!(circuit.prebuild_indexes(&held).indexes_built, 1);
         assert_eq!(circuit.prebuild_indexes(&held).indexes_built, 0);
+    }
+
+    #[test]
+    fn a_warm_index_outlives_its_grace_until_unpinned() {
+        let mut circuit = Circuit::new();
+        circuit.set_table_meta("game", meta(game_indexes()));
+        for i in 0..20 {
+            circuit.store.apply_change(&Change::create(
+                "game",
+                &format!("g{i}"),
+                json!({ "database": "game_database:d1", "sort_index": i }),
+            ));
+        }
+        let key = ("game".to_string(), "game_database_sort".to_string());
+        circuit.set_warm_indexes(std::collections::BTreeSet::from([key.clone()]));
+        assert_eq!(circuit.prebuild_indexes(&BTreeMap::from([(key.0.clone(), vec![key.1.clone()])])).indexes_built, 1);
+        circuit.set_index_idle_release(std::time::Duration::ZERO);
+        circuit.release_unused_indexes();
+        assert_eq!(circuit.built_indexes()["game"], vec![key.1.clone()], "pinned: kept past the grace");
+        assert!(circuit.held_indexes()[0].idle_ms < u64::MAX, "its idle clock runs meanwhile");
+        circuit.set_warm_indexes(Default::default());
+        assert!(circuit.built_indexes().is_empty(), "unpinned past the grace: released at once");
     }
 
     #[test]

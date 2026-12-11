@@ -116,6 +116,8 @@ pub struct Entry {
     pub surql: String,
     #[serde(rename = "whereMode", default = "WhereMode::static_default")]
     pub where_mode: WhereMode,
+    #[serde(default)]
+    pub prewarm: Option<bool>,
     /// Provenance, for the refusal reason and `/info`.
     #[serde(default)]
     pub app: String,
@@ -557,6 +559,8 @@ pub struct Compiled {
     static_keys: HashMap<String, usize>,
     any_skeletons: HashMap<String, usize>,
     entries: Vec<Entry>,
+    /// (Entry index, parsed query) for developer-selected startup candidates.
+    prewarm: Vec<(usize, OperatorPlan)>,
     pub sources: Vec<Source>,
     /// `(name, error)` for entries the converter rejected. Surfaced, never
     /// fatal: one bad entry must not take the whole allowlist down.
@@ -570,6 +574,10 @@ impl Compiled {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    pub fn prewarm_queries(&self) -> impl Iterator<Item = (&Entry, &OperatorPlan)> {
+        self.prewarm.iter().map(|(idx, plan)| (&self.entries[*idx], plan))
     }
 }
 
@@ -604,6 +612,9 @@ pub fn compile(entries: Vec<Entry>, sources: Vec<Source>, links: &LinkMap) -> Co
                 // is then the full shape and must match as static.
                 out.static_keys.entry(skeleton.digest()).or_insert(idx);
             }
+        }
+        if entry.prewarm == Some(true) {
+            out.prewarm.push((idx, plan));
         }
         out.entries.push(entry);
     }
@@ -691,6 +702,7 @@ mod tests {
             name: name.into(),
             surql: surql.into(),
             where_mode,
+            prewarm: None,
             app: "web".into(),
             version: "1.0.0".into(),
         }

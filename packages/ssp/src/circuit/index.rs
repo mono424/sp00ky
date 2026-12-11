@@ -166,6 +166,16 @@ fn entry_heap(key: &IndexKey, row: &RowKey) -> usize {
 }
 
 impl OrderedIndex {
+    /// Budget a cold build before touching any rows. Includes the entry, the
+    /// pending row key, and room for row IDs and heap-backed field values.
+    pub(crate) fn estimated_build_bytes(rows: usize, fields: usize) -> usize {
+        let per_row = std::mem::size_of::<(IndexKey, RowKey)>()
+            + std::mem::size_of::<SmolStr>()
+            + 64
+            + fields * 32;
+        rows.saturating_mul(per_row)
+    }
+
     pub(crate) fn new(def: IndexDef) -> Self {
         let paths = def.paths();
         Self {
@@ -330,6 +340,9 @@ impl OrderedIndex {
 pub(crate) struct IndexChoice<'a> {
     pub defs: &'a HashMap<String, Vec<IndexDef>>,
     pub params: Option<&'a Sp00kyValue>,
+    /// Discover index candidates for a query shape without caller values.
+    /// The resulting graph is never evaluated or installed.
+    pub unbound_params: bool,
 }
 
 /// A filter chain split the way the planner reads it.
@@ -397,11 +410,16 @@ impl IndexChoice<'_> {
     }
 
     fn orderable(&self, operand: &Value) -> bool {
-        self.resolve(operand)
+        (self.unbound_params && operand.get("$param").is_some())
+            || self.resolve(operand)
             .is_some_and(|v| SortableValue::is_orderable(ValueRef::from_value(&v)))
     }
 
     fn same_operand(&self, a: &Value, b: &Value) -> bool {
+        // During discovery two operands may become equal at registration.
+        if self.unbound_params && (a.get("$param").is_some() || b.get("$param").is_some()) {
+            return true;
+        }
         match (self.resolve(a), self.resolve(b)) {
             (Some(a), Some(b)) => {
                 compare_values(ValueRef::from_value(&a), ValueRef::from_value(&b)) == std::cmp::Ordering::Equal

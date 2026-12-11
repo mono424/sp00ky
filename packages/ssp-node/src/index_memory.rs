@@ -61,7 +61,7 @@ pub const DEFAULT_PREBUILD_TIME: Duration = Duration::from_secs(60);
 
 /// What one SSP held when it last wrote, as stored in
 /// `_00_sync_evidence:⟨ssp_indexes:<ssp id>⟩`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SspIndexRecord {
     #[serde(default)]
     pub format: u32,
@@ -70,6 +70,10 @@ pub struct SspIndexRecord {
     pub at_ms: u64,
     #[serde(default)]
     pub indexes: Vec<HeldIndex>,
+    /// When its indexes were wanted (see [`crate::index_demand`]). Readers
+    /// before it ignore the field; records before it have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub demand: Option<crate::index_demand::DemandProfile>,
 }
 
 impl SspIndexRecord {
@@ -119,7 +123,7 @@ pub async fn write_record(db: &dyn Db, record: &SspIndexRecord) -> Result<(), Db
 /// `_00_sync_evidence` table yet) has none; a record of another format, or
 /// one that does not read, is left out.
 pub async fn read_records(db: &dyn Db) -> Result<Vec<SspIndexRecord>, DbError> {
-    let sql = format!("SELECT format, ssp_id, at_ms, indexes FROM {RECORD_RANGE};");
+    let sql = format!("SELECT format, ssp_id, at_ms, indexes, demand FROM {RECORD_RANGE};");
     let rows = match db.query(&sql, &[]).await {
         Ok(rows) => rows,
         Err(e) if e.to_string().contains("does not exist") => return Ok(Vec::new()),
@@ -142,6 +146,8 @@ pub async fn read_records(db: &dyn Db) -> Result<Vec<SspIndexRecord>, DbError> {
 pub struct IndexRecorder {
     ssp_id: String,
     last: std::sync::Mutex<Option<Written>>,
+    /// Written along with every record, when given.
+    demand: Option<std::sync::Arc<crate::index_demand::IndexDemand>>,
 }
 
 struct Written {
@@ -175,14 +181,28 @@ fn fingerprint(record: &SspIndexRecord) -> Vec<Fingerprint> {
 
 impl IndexRecorder {
     pub fn new(ssp_id: impl Into<String>) -> Self {
-        Self { ssp_id: ssp_id.into(), last: std::sync::Mutex::new(None) }
+        Self { ssp_id: ssp_id.into(), last: std::sync::Mutex::new(None), demand: None }
+    }
+
+    /// Write `demand`'s profile with every record. Its counts change with
+    /// every registration, so they do not make a record due on their own:
+    /// they go out with the next one, at most [`RECORD_REFRESH`] later.
+    pub fn with_demand(mut self, demand: std::sync::Arc<crate::index_demand::IndexDemand>) -> Self {
+        self.demand = Some(demand);
+        self
     }
 
     /// The record to write for `held` at `now_ms`, or `None` when the last
     /// one written says the same and is younger than [`RECORD_REFRESH`].
     /// `force` (a shutdown) always writes.
     pub fn due(&self, held: Vec<HeldIndex>, now_ms: u64, force: bool) -> Option<SspIndexRecord> {
-        let record = SspIndexRecord { format: RECORD_FORMAT, ssp_id: self.ssp_id.clone(), at_ms: now_ms, indexes: held };
+        let record = SspIndexRecord {
+            format: RECORD_FORMAT,
+            ssp_id: self.ssp_id.clone(),
+            at_ms: now_ms,
+            indexes: held,
+            demand: None,
+        };
         if force {
             return Some(record);
         }
@@ -209,7 +229,9 @@ impl IndexRecorder {
     /// all: only one that serves (not a standby, not retired).
     pub async fn record(&self, db: &dyn Db, processor: &RwLock<Circuit>, force: bool) -> Result<bool, DbError> {
         let held = processor.read().await.held_indexes();
-        let Some(record) = self.due(held, crate::now_epoch_ms(), force) else { return Ok(false) };
+        let now_ms = crate::now_epoch_ms();
+        let Some(mut record) = self.due(held, now_ms, force) else { return Ok(false) };
+        record.demand = self.demand.as_ref().and_then(|demand| demand.snapshot(now_ms));
         write_record(db, &record).await?;
         self.written(&record);
         Ok(true)
@@ -230,6 +252,10 @@ pub struct PrebuildLimits {
     /// The new circuit's idle grace: an index unread that long would be
     /// released at once, so it is not rebuilt.
     pub idle_grace: Duration,
+    /// With no `max_bytes`, the budget is at least this much when something
+    /// is preferred (marked queries, demand now): those may name indexes no
+    /// SSP held yet. `SPKY_SSP_INDEX_WARM_MAX_MB`.
+    pub preferred_bytes: u64,
 }
 
 impl PrebuildLimits {
@@ -242,6 +268,12 @@ impl PrebuildLimits {
             std::env::var("SPKY_SSP_INDEX_PREBUILD_MAX_MB").ok().as_deref(),
             idle_grace,
         )
+        .with_preferred_bytes(crate::index_demand::warm_max_bytes_from_env())
+    }
+
+    pub fn with_preferred_bytes(mut self, bytes: u64) -> Self {
+        self.preferred_bytes = bytes;
+        self
     }
 
     pub fn parse(secs: Option<&str>, max_mb: Option<&str>, idle_grace: Duration) -> Self {
@@ -250,7 +282,7 @@ impl PrebuildLimits {
             .map(Duration::from_secs)
             .unwrap_or(DEFAULT_PREBUILD_TIME);
         let max_bytes = max_mb.and_then(|v| v.trim().parse::<u64>().ok()).map(|mb| mb.saturating_mul(1024 * 1024));
-        Self { time, max_bytes, idle_grace }
+        Self { time, max_bytes, idle_grace, preferred_bytes: crate::index_demand::DEFAULT_WARM_MAX_BYTES }
     }
 }
 
@@ -349,7 +381,25 @@ fn slot(id: &str) -> Option<&str> {
 /// The indexes of `own` line come first, most recently read first; other
 /// SSPs' records only fill what is left of the byte budget, so with several
 /// SSPs one does not spend its budget on another's indexes and skip its own.
-pub fn select(records: &[SspIndexRecord], now_ms: u64, limits: &PrebuildLimits, own: &Lineage) -> Selection {
+pub fn select(
+    records: &[SspIndexRecord],
+    now_ms: u64,
+    limits: &PrebuildLimits,
+    own: &Lineage,
+) -> Selection {
+    select_preferring(records, now_ms, limits, own, Vec::new())
+}
+
+/// [`select`], with `preferred` indexes (marked allowlist queries, what
+/// demand wants now) given first claim on the same budget. One no SSP has
+/// recorded carries an estimate; a recorded size can only raise it.
+pub fn select_preferring(
+    records: &[SspIndexRecord],
+    now_ms: u64,
+    limits: &PrebuildLimits,
+    own: &Lineage,
+    preferred: Vec<HeldIndex>,
+) -> Selection {
     let mut merged: BTreeMap<(String, String), Wanted> = BTreeMap::new();
     let mut own_keys: std::collections::BTreeSet<(String, String)> = Default::default();
     for record in records.iter().filter(|r| r.format == RECORD_FORMAT) {
@@ -377,6 +427,21 @@ pub fn select(records: &[SspIndexRecord], now_ms: u64, limits: &PrebuildLimits, 
                 .or_insert(wanted);
         }
     }
+    let candidates = preferred;
+    let mut preferred = BTreeMap::new();
+    for candidate in candidates {
+        let key = (candidate.table.clone(), candidate.name.clone());
+        let bytes = merged.remove(&key)
+            .filter(|seen| seen.fields == candidate.fields)
+            .map_or(candidate.bytes as u64, |seen| seen.bytes.max(candidate.bytes as u64));
+        preferred.entry(key).or_insert(Wanted {
+            table: candidate.table,
+            name: candidate.name,
+            fields: candidate.fields,
+            idle: Duration::ZERO,
+            bytes,
+        });
+    }
     let (mut first, mut rest) = (Vec::new(), Vec::new());
     for (key, wanted) in merged {
         if own_keys.contains(&key) { first.push(wanted) } else { rest.push(wanted) }
@@ -385,12 +450,13 @@ pub fn select(records: &[SspIndexRecord], now_ms: u64, limits: &PrebuildLimits, 
     first.sort_by(by_recency);
     rest.sort_by(by_recency);
 
-    let byte_budget = limits
-        .max_bytes
-        .unwrap_or_else(|| records.iter().map(SspIndexRecord::bytes).max().unwrap_or(0));
+    let byte_budget = limits.max_bytes.unwrap_or_else(|| {
+        let recorded = records.iter().map(SspIndexRecord::bytes).max().unwrap_or(0);
+        if preferred.is_empty() { recorded } else { recorded.max(limits.preferred_bytes) }
+    });
     let mut selection = Selection { byte_budget, ..Default::default() };
     let mut bytes = 0u64;
-    for index in first.into_iter().chain(rest) {
+    for index in preferred.into_values().chain(first).chain(rest) {
         if index.idle >= limits.idle_grace {
             selection.skipped.push((index, SkipReason::IdlePastGrace));
         } else if bytes.saturating_add(index.bytes) > byte_budget {
@@ -574,11 +640,16 @@ mod tests {
     }
 
     fn record(ssp: &str, at_ms: u64, indexes: Vec<HeldIndex>) -> SspIndexRecord {
-        SspIndexRecord { format: RECORD_FORMAT, ssp_id: ssp.into(), at_ms, indexes }
+        SspIndexRecord { format: RECORD_FORMAT, ssp_id: ssp.into(), at_ms, indexes, demand: None }
     }
 
     fn limits(grace_secs: u64, max_bytes: Option<u64>) -> PrebuildLimits {
-        PrebuildLimits { time: DEFAULT_PREBUILD_TIME, max_bytes, idle_grace: Duration::from_secs(grace_secs) }
+        PrebuildLimits {
+            time: DEFAULT_PREBUILD_TIME,
+            max_bytes,
+            idle_grace: Duration::from_secs(grace_secs),
+            preferred_bytes: crate::index_demand::DEFAULT_WARM_MAX_BYTES,
+        }
     }
 
     fn names(list: &[Wanted]) -> Vec<String> {
@@ -665,6 +736,28 @@ mod tests {
     }
 
     #[test]
+    fn marked_queries_get_first_claim_and_share_one_budget_with_recorded_indexes() {
+        let now = 1_000_000;
+        let history = record("ssp-0", now, vec![
+            held("game", "old", 0, 60),
+            held("game", "startup", 9_999_999, 70),
+        ]);
+        let startup = held("game", "startup", 0, 50);
+        let picked = select_preferring(
+            &[history],
+            now,
+            &limits(3600, Some(100)),
+            &Lineage::new("ssp-0", None),
+            vec![startup.clone(), startup],
+        );
+        assert_eq!(names(&picked.build), vec!["game.startup"]);
+        assert_eq!(picked.build[0].bytes, 70);
+        assert_eq!(picked.skipped.len(), 1);
+        assert_eq!(picked.skipped[0].0.label(), "game.old");
+        assert_eq!(picked.skipped[0].1, SkipReason::MemoryBudget);
+    }
+
+    #[test]
     fn a_lineage_is_the_ssp_itself_the_one_it_replaces_and_its_slot() {
         let own = Lineage::new("ssp-0-gab12", Some("custom-blue".into()));
         for writer in ["ssp-0-gab12", "custom-blue", "ssp-0", "ssp-0-g99"] {
@@ -715,7 +808,12 @@ mod tests {
     #[test]
     fn limits_read_seconds_and_megabytes() {
         let grace = Duration::from_secs(3600);
-        assert_eq!(PrebuildLimits::parse(None, None, grace), PrebuildLimits { time: DEFAULT_PREBUILD_TIME, max_bytes: None, idle_grace: grace });
+        assert_eq!(PrebuildLimits::parse(None, None, grace), PrebuildLimits {
+            time: DEFAULT_PREBUILD_TIME,
+            max_bytes: None,
+            idle_grace: grace,
+            preferred_bytes: crate::index_demand::DEFAULT_WARM_MAX_BYTES,
+        });
         let set = PrebuildLimits::parse(Some(" 0 "), Some("512"), grace);
         assert_eq!((set.time, set.max_bytes), (Duration::ZERO, Some(512 * 1024 * 1024)));
         let bad = PrebuildLimits::parse(Some("1m"), Some("lots"), grace);

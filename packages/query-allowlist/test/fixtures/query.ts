@@ -41,6 +41,8 @@ export async function rRemote(db: Db, id: string): Promise<any[]> {
 
 export const NOT_A_QUERY = 42;
 
+export const allowlistPrewarm = ['qStaticTwin', 'qRowById[game]'];
+
 export const allowlistSamples = {
   qDynamicWhere: [[{ database: 'game_database:abc' }], [{ white: 'player_name:x', black: 'player_name:y' }]],
 };

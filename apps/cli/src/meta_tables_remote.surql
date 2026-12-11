@@ -818,6 +818,7 @@ DEFINE FIELD OVERWRITE entries.*.name ON TABLE _00_query_allowlist TYPE string;
 DEFINE FIELD OVERWRITE entries.*.surql ON TABLE _00_query_allowlist TYPE string;
 DEFINE FIELD OVERWRITE entries.*.whereMode ON TABLE _00_query_allowlist TYPE string
     ASSERT $value IN ['static', 'any'];
+DEFINE FIELD OVERWRITE entries.*.prewarm ON TABLE _00_query_allowlist TYPE option<bool>;
 DEFINE FIELD OVERWRITE released_at ON TABLE _00_query_allowlist TYPE datetime DEFAULT time::now();
 
 -- ==================================================

@@ -1376,6 +1376,7 @@ fn build_node(
         anonymous_live_queries: cfg.anonymous_live_queries,
         impersonation: cfg.impersonation,
         query_allowlist: Arc::new(ssp_node::allowlist_state::QueryAllowlist::new(cfg.query_allowlist)),
+        index_demand: Default::default(),
         standalone: true,
         // Declarative schedules and workflows, as on a standalone VM SSP. The
         // on-demand runtime arms each sweep for the engine's next wake, so a

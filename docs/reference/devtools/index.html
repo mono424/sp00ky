@@ -221,7 +221,9 @@ applies to <strong>every user</strong> and takes effect live.</li>
 <p>Which versions are actually running, on both sides of the connection.</p>
 <figure class="my-6">  <img src="/docs/devtools/stack.png" alt="Frontend versus backend versions, the live entities, and the end-to-end heartbeat." loading="lazy" decoding="async" class="w-full drop-shadow-2xl"> <figcaption class="mt-2 text-sm text-zinc-500">Frontend versus backend versions, the live entities, and the end-to-end heartbeat.</figcaption> </figure>
 <p>Frontend versions are baked into your bundle at build time; backend versions and
-the entity list come from <code>fn::spooky::info()</code> over the live connection. Rows
+the entity list come from <code>fn::spooky::info()</code> over the live connection, fetched
+once a panel attaches (or a <code>window.__00__.getState()</code> pull asks), never during an
+uninspected page’s boot. Rows
 that describe the same artifact on both sides are compared, so a client running
 a different build from its SSPs reads as <strong>drift</strong> instead of as two numbers you
 have to diff yourself.</p>

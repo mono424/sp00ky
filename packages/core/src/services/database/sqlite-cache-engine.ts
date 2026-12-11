@@ -890,19 +890,33 @@ export class SqliteCacheEngine implements LocalStore {
 
   /**
    * `(id, _00_rv)` of every row per table, straight off the worker: no body
-   * parse, one round trip per table. A table that does not exist yet reads as
-   * empty rather than failing the whole scan.
+   * parse. Checks `sqlite_master` once and reads all existing tables in batched
+   * `UNION ALL` queries instead of one serial worker hop per schema table.
    */
   async scanVersions(tables: string[]): Promise<Record<string, [string, number][]>> {
     const out: Record<string, [string, number][]> = {};
-    for (const table of tables) {
-      try {
-        const { rows } = await this.call<{ rows: { id: string; rv: unknown }[] }>('exec', {
-          sql: `SELECT id, json_extract(data, '$._00_rv') AS rv FROM "${table.replace(/"/g, '""')}"`,
-        });
-        out[table] = (rows ?? []).map((r) => [r.id, Number(r.rv) || 0]);
-      } catch {
-        out[table] = [];
+    for (const table of tables) out[table] = [];
+    if (tables.length === 0) return out;
+    const { rows: existingRows } = await this.call<{ rows: { name: string }[] }>('exec', {
+      sql: "SELECT name FROM sqlite_master WHERE type = 'table'",
+    });
+    const existing = new Set((existingRows ?? []).map((r) => r.name));
+    const present = [...new Set(tables)].filter((t) => existing.has(t));
+    // Stay well under SQLite's default SQLITE_MAX_COMPOUND_SELECT (500).
+    const CHUNK = 100;
+    for (let i = 0; i < present.length; i += CHUNK) {
+      const batch = present.slice(i, i + CHUNK);
+      const unionSql = batch
+        .map(
+          (t) =>
+            `SELECT '${t.replace(/'/g, "''")}' AS t, id, json_extract(data, '$._00_rv') AS rv FROM "${t.replace(/"/g, '""')}"`
+        )
+        .join(' UNION ALL ');
+      const { rows } = await this.call<{ rows: { t: string; id: string; rv: unknown }[] }>('exec', {
+        sql: unionSql,
+      });
+      for (const r of rows ?? []) {
+        out[r.t]?.push([r.id, Number(r.rv) || 0]);
       }
     }
     return out;

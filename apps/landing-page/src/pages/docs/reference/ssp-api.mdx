@@ -208,8 +208,12 @@ Register a new view (live query) with the SSP.
 written `state = 'materializing'` and its edges go to the edge flusher; the
 batch that commits those `_00_list_ref` edges also sets `state = 'ready'`, in
 the same transaction, and first deletes any edges the row already had (a full
-publish replaces, never duplicates). A view with no rows is written
-`state = 'ready'` at once. An anonymous view also gets `ownerHash` (hidden from
+publish replaces, never duplicates). A view that fits one transaction
+(at most 500 rows) is answered only once that batch has committed, or after
+200 ms at most, so the read the client sends in the same request finds it
+`ready` with its edges; a bigger view, or one queued behind a backlog, is
+answered at once and stays `materializing` until its batches land. A view with
+no rows is written `state = 'ready'` at once. An anonymous view also gets `ownerHash` (hidden from
 and frozen for every record user by its field permissions). Clients read
 `state` next to the edges: `ready` with
 `rowCount 0` is a real empty result, `materializing` is a publish in flight,

@@ -4,7 +4,13 @@ import type { QueryHash, QueryPriority, QueryTimeToLive } from '../types';
 import type { Saga } from '../kernel/saga';
 import type { RegisterResult, StatementResult } from '../kernel/effects';
 import { fx } from '../kernel/effects';
-import { AUTH_READY_MAX_ATTEMPTS, AUTH_READY_RETRY_MS, REGISTER_MAX_RETRIES, backoffMs } from '../kernel/constants';
+import {
+  AUTH_READY_MAX_ATTEMPTS,
+  AUTH_READY_RETRY_MS,
+  MATERIALIZING_REREAD_LADDER_MS,
+  REGISTER_MAX_RETRIES,
+  backoffMs,
+} from '../kernel/constants';
 import type { ClientState, QueryEntry } from '../state/client-state';
 import { emptyTelemetry } from '../state/client-state';
 import { seedLifecycle } from '../state/lifecycle';
@@ -13,10 +19,10 @@ import { desiredRegistrations, overlay, vouched } from '../state/selectors';
 import type { Overlay } from '../state/selectors';
 import { parseDuration } from '../utils/index';
 import type { SagaEnv } from './env';
-import { listRefTable } from './env';
+import { listRefTable, receivesMembership } from './env';
 import { queryHashInput, viewKeyInput } from './hash';
 import { FAILED, isResolvedBefore, parseViewRow, snapshotFromSingle } from './membership';
-import { applyMembership, applySubqueryChildren, markMembershipDirty } from './membership.saga';
+import { applyMembership, applySubqueryChildren, armMembershipRead, markMembershipDirty } from './membership.saga';
 import { paintEffect, paintKeyOf, renderRead } from './materialize';
 import * as sql from './sql';
 
@@ -278,10 +284,33 @@ export function* registerRemote(env: SagaEnv, hash: QueryHash, retry = false): S
     const outcome = yield* applyMembership(hash, snap.primary, snap.meta);
     if (outcome === 'ignored' && snap.meta.present && snap.meta.state === 'materializing') {
       yield fx.state.update(R.compose(R.markMembershipDirty([hash]), R.setMembershipReread(hash, 1)));
-      yield fx.timer.set('membership', 150, { type: 'ReadDirtyMembership' });
+      // Never later than a read already due: resetting `'membership'` on every
+      // registration of a cold-boot burst pushed the first query's read out
+      // until after the last registration finished.
+      yield* armMembershipRead(MATERIALIZING_REREAD_LADDER_MS[0]);
     }
     yield* applySubqueryChildren(hash, snap.subquery);
     yield fx.state.update(R.compose(R.applyLifecycle(hash, { type: 'remote-registered' }), R.resetRegisterAttempts(hash)));
+    // A brand-new account's (or TTL-reclaimed) `_00_list_ref_user_<id>` table
+    // only exists once the SSP has filed its first view, so the LIVE
+    // subscription opened at boot/sign-in failed with "table does not exist"
+    // and left `liveUuid` null for the whole session. Re-arm LIVE now that the
+    // table exists (a no-op when LIVE is already up).
+    const needsLive = (yield fx.state.read(
+      (s) => s.tabRole !== 'follower' && receivesMembership(env, s) && s.sync.liveUuid === null
+    )) as boolean;
+    if (needsLive) yield fx.dispatch({ type: 'LiveStart' });
+    // The poll starts at boot before any view exists, and every tick with
+    // nothing to read counts as idle: by the time the first views register it
+    // has coasted toward its cap, and a view whose edges LIVE missed waited it
+    // out. Snap it back to base, as a LIVE event does. Only when it had backed
+    // off: a `set` replaces the pending timer, so re-arming on every
+    // registration of a burst would push the poll out instead.
+    const streak = (yield fx.state.read((s) => s.sync.pollIdleStreak)) as number;
+    if (streak > 0) {
+      yield fx.state.update(R.patchSync({ pollIdleStreak: 0 }));
+      yield fx.timer.set('poll', env.pollBaseMs, { type: 'PollTick' });
+    }
     yield fx.dispatch({ type: 'SyncOutcome', ok: true });
   } catch (error) {
     const current = (yield fx.state.read((s) => s.queries.get(hash))) as QueryEntry | undefined;

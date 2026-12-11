@@ -4,7 +4,16 @@ import { runPure } from '../testing/run-pure';
 import { buildEntry, buildOutboxItem, buildState } from '../testing/build';
 import * as R from '../state/reducers';
 import { defaultEnv } from './env';
-import { applyEdgeDeltas, applyMembership, applySubqueryChildren, markMembershipDirty, readDirtyMembership, readMembership, recoverLostView } from './membership.saga';
+import {
+  applyEdgeDeltas,
+  applyMembership,
+  applySubqueryChildren,
+  armMembershipRead,
+  markMembershipDirty,
+  readDirtyMembership,
+  readMembership,
+  recoverLostView,
+} from './membership.saga';
 import type { StatementResult } from '../kernel/effects';
 
 const env = defaultEnv({ tables: [] } as any);
@@ -345,19 +354,50 @@ describe('readMembership', () => {
     const r1 = await runPure(readMembership(env, ['a']), { state: s, handlers: mat });
     expect(r1.state.membershipReread.get('a')).toBe(1);
     expect(r1.state.membershipDirty.has('a')).toBe(true);
-    expect(r1.timers.get('membership')).toEqual({ ms: 150, event: { type: 'ReadDirtyMembership' } });
-    const r2 = await runPure(readMembership(env, ['a']), { state: r1.state, handlers: mat });
-    expect(r2.timers.get('membership')!.ms).toBe(400);
-    const r3 = await runPure(readMembership(env, ['a']), { state: r2.state, handlers: mat });
-    expect(r3.timers.get('membership')!.ms).toBe(1000);
-    const r4 = await runPure(readMembership(env, ['a']), { state: r3.state, handlers: mat });
-    expect(r4.timers.size).toBe(0);
-    expect(r4.state.membershipReread.has('a')).toBe(false);
+    expect(r1.timers.get('membership')).toEqual({ ms: 50, event: { type: 'ReadDirtyMembership' } });
+    expect(r1.state.membershipDueAt).toBe(1_700_000_000_000 + 50);
+    // Each later step is the timer firing: `readDirtyMembership` releases the
+    // deadline, reads, and arms the next step.
+    const r2 = await runPure(readDirtyMembership(env), { state: r1.state, handlers: mat });
+    expect(r2.timers.get('membership')!.ms).toBe(100);
+    const r3 = await runPure(readDirtyMembership(env), { state: r2.state, handlers: mat });
+    expect(r3.timers.get('membership')!.ms).toBe(200);
+    const r4 = await runPure(readDirtyMembership(env), { state: r3.state, handlers: mat });
+    expect(r4.timers.get('membership')!.ms).toBe(400);
+    const r5 = await runPure(readDirtyMembership(env), { state: r4.state, handlers: mat });
+    expect(r5.timers.get('membership')!.ms).toBe(800);
+    const r6 = await runPure(readDirtyMembership(env), { state: r5.state, handlers: mat });
+    expect(r6.timers.get('membership')!.ms).toBe(1500);
+    const r7 = await runPure(readDirtyMembership(env), { state: r6.state, handlers: mat });
+    expect(r7.timers.size).toBe(0);
+    expect(r7.state.membershipReread.has('a')).toBe(false);
+    expect(r7.state.membershipDueAt).toBeNull();
     const landed = await runPure(readMembership(env, ['a']), {
       state: r2.state,
       handlers: { 'remote.query': () => [ok([out1('1')]), ok({ rowCount: 1, state: 'ready' }), ok([])], 'local.upsert': () => undefined },
     });
     expect(landed.state.membershipReread.has('a')).toBe(false);
+  });
+  it('arms the shortest ladder step due across several materializing views', async () => {
+    const s = R.setMembershipReread('b', 3)(
+      buildState([
+        buildEntry({ def: { hash: 'a', id: qid('a') }, lifecycle: { phase: 'cold' } }),
+        buildEntry({ def: { hash: 'b', id: qid('b') }, lifecycle: { phase: 'cold' } }),
+      ])
+    );
+    const out = await runPure(readMembership(env, ['a', 'b']), {
+      state: s,
+      handlers: {
+        'remote.query': (e: any) =>
+          e.sql.includes('$ins->')
+            ? [ok([]), ok([{ id: qid('a'), rowCount: 0, state: 'materializing' }, { id: qid('b'), rowCount: 0, state: 'materializing' }])]
+            : [ok([]), ok({ rowCount: 0, state: 'materializing' }), ok([])],
+      },
+    });
+    // 'b' is on step 3 (400 ms), 'a' on its first (50 ms): the first wins.
+    expect(out.state.membershipReread.get('a')).toBe(1);
+    expect(out.state.membershipReread.get('b')).toBe(4);
+    expect(out.timers.get('membership')).toEqual({ ms: 50, event: { type: 'ReadDirtyMembership' } });
   });
   it('skips entries that vanish between the read and the apply', async () => {
     const s = buildState([buildEntry({ def: { hash: 'a', id: qid('a') }, lifecycle: { phase: 'live' }, remoteArray: [] })]);
@@ -417,6 +457,74 @@ describe('dirty helpers', () => {
     });
     expect(stuck.state.membershipDirty.size).toBe(2);
     expect(stuck.timers.get('membership')).toEqual({ ms: 50, event: { type: 'ReadDirtyMembership' } });
+  });
+
+  it('readDirtyMembership preserves the materializing ladder timer instead of clobbering it with 50 ms', async () => {
+    const s = R.compose(R.markMembershipDirty(['a']), R.setMembershipReread('a', 2))(
+      buildState([buildEntry({ def: { hash: 'a', id: new RecordId('_00_query', 'a') }, lifecycle: { phase: 'cold' } })])
+    );
+    const out = await runPure(readDirtyMembership(env), {
+      state: s,
+      handlers: { 'remote.query': () => [ok([]), ok({ rowCount: 3, state: 'materializing' }), ok([])] },
+    });
+    // Attempt 2 -> 200 ms on the ladder; must NOT be overwritten with MEMBERSHIP_COALESCE_MS (50 ms).
+    expect(out.state.membershipReread.get('a')).toBe(3);
+    expect(out.timers.get('membership')).toEqual({ ms: 200, event: { type: 'ReadDirtyMembership' } });
+  });
+
+  it('other dirt left after the read takes the coalesce window, ahead of a longer ladder step', async () => {
+    const both = R.compose(R.markMembershipDirty(['a']), R.setMembershipReread('a', 2))(
+      buildState([
+        buildEntry({ def: { hash: 'a', id: new RecordId('_00_query', 'a') }, lifecycle: { phase: 'cold' } }),
+        buildEntry({ def: { hash: 'b', id: new RecordId('_00_query', 'b') }, lifecycle: { phase: 'live' } }),
+      ])
+    );
+    // `b` turns dirty while the read of `a` is in flight (a LIVE event mid-read).
+    const midRead = await runPure(readDirtyMembership(env), {
+      state: both,
+      handlers: {
+        'remote.query': (_e, ctx) => {
+          ctx.state = R.markMembershipDirty(['b'])(ctx.state);
+          return [ok([]), ok({ rowCount: 3, state: 'materializing' }), ok([])];
+        },
+      },
+    });
+    expect(midRead.timers.get('membership')).toEqual({ ms: 50, event: { type: 'ReadDirtyMembership' } });
+
+    // A read that leaves nothing behind and no ladder arms nothing.
+    const onlyB = R.compose(R.markMembershipDirty(['b']), R.setMembershipDueAt(1_700_000_000_000))(
+      buildState([buildEntry({ def: { hash: 'b', id: new RecordId('_00_query', 'b') }, lifecycle: { phase: 'live' } })])
+    );
+    const done = await runPure(readDirtyMembership(env), {
+      state: onlyB,
+      handlers: { 'remote.query': () => [ok([]), ok({ rowCount: 0, state: 'ready' }), ok([])], 'local.upsert': () => undefined },
+    });
+    expect(done.timers.has('membership')).toBe(false);
+    expect(done.state.membershipDueAt).toBeNull();
+  });
+});
+
+describe('armMembershipRead', () => {
+  const now = 1_700_000_000_000;
+  const at = (dueAt: number | null) => R.setMembershipDueAt(dueAt)(buildState([buildEntry({ def: { hash: 'a' } })]));
+
+  it('pulls a pending read earlier but never pushes it later', async () => {
+    // A LIVE event during a 1.5 s ladder step: the read goes out at the leading edge.
+    const sooner = await runPure(markMembershipDirty(['a']), { state: at(now + 1_500), now });
+    expect(sooner.timers.get('membership')).toEqual({ ms: 5, event: { type: 'ReadDirtyMembership' } });
+    expect(sooner.state.membershipDueAt).toBe(now + 5);
+    // A later arm leaves the earlier deadline alone.
+    const later = await runPure(armMembershipRead(800), { state: sooner.state, now });
+    expect(later.timers.has('membership')).toBe(false);
+    expect(later.state.membershipDueAt).toBe(now + 5);
+  });
+
+  it('holds off while a read runs, unless that read is long gone', async () => {
+    const running = await runPure(armMembershipRead(5), { state: at(now - 10), now });
+    expect(running.timers.has('membership')).toBe(false);
+    const stale = await runPure(armMembershipRead(5), { state: at(now - 181_000), now });
+    expect(stale.timers.get('membership')?.ms).toBe(5);
+    expect(stale.state.membershipDueAt).toBe(now + 5);
   });
 });
 

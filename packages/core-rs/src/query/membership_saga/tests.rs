@@ -711,10 +711,13 @@ async fn a_non_array_primary_statement_is_skipped_not_believed() {
 async fn materializing_views_walk_the_reread_ladder_then_stop() {
     run_local(async {
         for (attempt, delay) in [
-            (0u32, Some(150)),
-            (1, Some(400)),
-            (2, Some(1000)),
-            (3, None),
+            (0u32, Some(50)),
+            (1, Some(100)),
+            (2, Some(200)),
+            (3, Some(400)),
+            (4, Some(800)),
+            (5, Some(1500)),
+            (6, None),
         ] {
             let (rig, _) = rig_of(
                 vec![entry(
@@ -859,6 +862,118 @@ async fn read_dirty_is_a_no_op_when_clean_and_rearms_for_leftovers() {
         let dirty: Vec<String> = rig.state().membership_dirty.into_iter().collect();
         assert_eq!(dirty, ["b"]);
         assert_eq!(rig.timers.delay("membership"), Some(MEMBERSHIP_COALESCE_MS));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_live_event_during_a_long_ladder_step_pulls_the_read_in() {
+    run_local(async {
+        let now = 1_700_000_000_000;
+        let (rig, _) = rig_of(
+            vec![entry("a", QueryPhase::Live, RemotePhase::Registered, &[])],
+            |s| s.membership_due_at = Some(now + 1_500),
+        );
+        rig.run(|ctx| async move { mark_membership_dirty(&ctx, &["a".to_string()]).await })
+            .await
+            .unwrap();
+        assert_eq!(rig.timers.delay("membership"), Some(MEMBERSHIP_LEADING_MS));
+        assert_eq!(
+            rig.state().membership_due_at,
+            Some(now + MEMBERSHIP_LEADING_MS as i64)
+        );
+
+        // A later arm leaves the earlier deadline alone.
+        TimerPort::clear(&rig.timers, "membership");
+        rig.run(|ctx| async move { arm_membership_read(&ctx, 800).await })
+            .await
+            .unwrap();
+        assert!(!rig.timers.has("membership"));
+        assert_eq!(
+            rig.state().membership_due_at,
+            Some(now + MEMBERSHIP_LEADING_MS as i64)
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_arm_waits_for_a_running_read_unless_it_is_long_gone() {
+    run_local(async {
+        let now = 1_700_000_000_000;
+        let (rig, _) = rig_of(vec![], |s| s.membership_due_at = Some(now - 10));
+        rig.run(|ctx| async move { arm_membership_read(&ctx, 5).await })
+            .await
+            .unwrap();
+        assert!(!rig.timers.has("membership"));
+
+        let (rig, _) = rig_of(vec![], |s| s.membership_due_at = Some(now - 181_000));
+        rig.run(|ctx| async move { arm_membership_read(&ctx, 5).await })
+            .await
+            .unwrap();
+        assert_eq!(rig.timers.delay("membership"), Some(5));
+        assert_eq!(rig.state().membership_due_at, Some(now + 5));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn leftover_dirt_beats_a_longer_ladder_step_and_the_deadline_is_released() {
+    run_local(async {
+        // 'a' sits on ladder attempt 2 (200 ms); 'b' is dirty but unknown, so
+        // the read cannot clear it.
+        let (rig, _) = rig_of(
+            vec![entry("a", QueryPhase::Cold, RemotePhase::Registered, &[])],
+            |s| {
+                s.membership_dirty.insert("a".into());
+                s.membership_dirty.insert("b".into());
+                s.membership_reread.insert("a".into(), 2);
+                s.membership_due_at = Some(1_700_000_000_000);
+            },
+        );
+        answer(&rig, |_, _| {
+            Ok(snapshot(
+                &[],
+                json!({"rowCount": 1, "state": "materializing"}),
+                &[],
+            ))
+        });
+        let env = rig.env();
+        rig.run(|ctx| async move { read_dirty_membership(&ctx, &env).await })
+            .await
+            .unwrap();
+        assert_eq!(rig.timers.delay("membership"), Some(MEMBERSHIP_COALESCE_MS));
+
+        // Only the ladder left: its step, not the window.
+        let (rig, _) = rig_of(
+            vec![entry("a", QueryPhase::Cold, RemotePhase::Registered, &[])],
+            |s| {
+                s.membership_dirty.insert("a".into());
+                s.membership_reread.insert("a".into(), 2);
+                s.membership_due_at = Some(1_700_000_000_000);
+            },
+        );
+        answer(&rig, |_, _| {
+            Ok(snapshot(
+                &[],
+                json!({"rowCount": 1, "state": "materializing"}),
+                &[],
+            ))
+        });
+        let env = rig.env();
+        rig.run(|ctx| async move { read_dirty_membership(&ctx, &env).await })
+            .await
+            .unwrap();
+        assert_eq!(rig.timers.delay("membership"), Some(200));
+
+        // Nothing left: no timer, and no deadline holding later arms off.
+        let (rig, _) = rig_of(vec![], |s| s.membership_due_at = Some(1_700_000_000_000));
+        let env = rig.env();
+        rig.run(|ctx| async move { read_dirty_membership(&ctx, &env).await })
+            .await
+            .unwrap();
+        assert!(!rig.timers.has("membership"));
+        assert_eq!(rig.state().membership_due_at, None);
     })
     .await;
 }

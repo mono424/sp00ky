@@ -25,12 +25,14 @@ describe('boot', () => {
           e.sql.startsWith('SELECT count()') ? [[{ count: 1 }]] : e.sql === 'SELECT * FROM _00_view' ? [[{ id: '_00_view:k', ids: [['t:1', 1]] }]] : [],
       },
     });
+    // The socket handshake starts before any local work.
     expect(svc.names()).toEqual([
+      'remote.preconnect',
       'hint.read',
       'local.connect',
+      'ssp.init',
       'local.usesSurqlSchema',
       'migrator.provision',
-      'ssp.init',
       'ssp.setPermissions',
       'auth.restoreSession',
       'auth.sessionAuthId',
@@ -42,7 +44,7 @@ describe('boot', () => {
       'features.init',
       'releases.init',
     ]);
-    expect(svc.calls[1]).toEqual(['local.connect', ['u1']]);
+    expect(svc.calls[2]).toEqual(['local.connect', ['u1']]);
     expect(out.state).toMatchObject({
       bucketId: 'u1',
       userId: 'user:u1',
@@ -51,7 +53,7 @@ describe('boot', () => {
       ownerSecret: 'owner-2',
       localReady: true,
     });
-    expect(out.dispatched.map((d) => d.type)).toEqual(['WarmBlobs', 'PrimeCircuit', 'AdoptPendingWrites', 'LifecycleTick', 'StartRemote']);
+    expect(out.dispatched.map((d) => d.type)).toEqual(['StartRemote', 'WarmBlobs', 'AdoptPendingWrites', 'PrimeCircuit', 'LifecycleTick']);
     // The view index is loaded before anything can paint; the first GC waits out the boot.
     expect(out.state.views).toEqual(new Map([['k', ['t:1']]]));
     expect(out.timers.get('gc')).toEqual({ ms: 30_000, event: { type: 'GcTick' } });
@@ -133,6 +135,44 @@ describe('migrateWindowToView', () => {
 });
 
 describe('startRemote / primeCircuit / versionsPrimed / pageHide / warmBlobs', () => {
+  it('a store or SSP that cannot start fails boot, before any fallback store opens', async () => {
+    const boom = (what: string) => async () => {
+      throw new Error(what);
+    };
+    const run = (sharedTabs: boolean, overrides: Record<string, unknown>) => {
+      const svc = fakeServices({ 'hint.read': () => null, ...overrides } as never);
+      return { svc, out: runPure(boot(env, { sharedTabs }), { handlers: { service: svc.handler, 'local.query': () => [] } }) };
+    };
+    await expect(run(false, { 'local.connect': boom('no store') }).out).rejects.toThrow('no store');
+    await expect(run(false, { 'ssp.init': boom('no wasm') }).out).rejects.toThrow('no wasm');
+    const shared = run(true, { 'tabs.start': boom('no tabs'), 'ssp.init': boom('no wasm') });
+    await expect(shared.out).rejects.toThrow('no wasm');
+    expect(shared.svc.names()).not.toContain('local.connect');
+  });
+
+  it('startRemote without a socket still verifies the session, then starts the loops', async () => {
+    const svc = fakeServices({
+      'remote.connect': async () => {
+        throw new Error('offline');
+      },
+    });
+    const out = await runPure(startRemote(), { handlers: { service: svc.handler } });
+    expect(svc.names()).toEqual(['remote.connect', 'supervisor.start', 'auth.init']);
+    expect(out.emitted.filter((e) => e.type === 'log')).toHaveLength(1);
+    expect(out.dispatched.map((d) => d.type)).toEqual(['LiveStart', 'EnsureRegistered', 'PollTick', 'Drain']);
+  });
+
+  it('startRemote keeps the loops it started when the session check after a good connect fails', async () => {
+    const svc = fakeServices({
+      'auth.init': async () => {
+        throw new Error('user row unreadable');
+      },
+    });
+    const out = await runPure(startRemote(), { handlers: { service: svc.handler } });
+    expect(svc.names()).toEqual(['remote.connect', 'supervisor.start', 'auth.init']);
+    expect(out.dispatched.map((d) => d.type)).toEqual(['LiveStart', 'EnsureRegistered', 'PollTick', 'Drain']);
+    expect(out.emitted.filter((e) => e.type === 'log')).toHaveLength(1);
+  });
   it('startRemote tolerates connect and auth failures and starts the loops', async () => {
     const svc = fakeServices({
       'remote.connect': async () => {
@@ -145,9 +185,28 @@ describe('startRemote / primeCircuit / versionsPrimed / pageHide / warmBlobs', (
     const out = await runPure(startRemote(), { handlers: { service: svc.handler } });
     expect(svc.names()).toEqual(['remote.connect', 'supervisor.start', 'auth.init']);
     expect(out.emitted.filter((e) => e.type === 'log')).toHaveLength(2);
-    expect(out.dispatched.map((d) => d.type)).toEqual(['EnsureRegistered', 'LiveStart', 'PollTick', 'Drain']);
-    const ok = await runPure(startRemote(), { handlers: { service: fakeServices().handler } });
+    expect(out.dispatched.map((d) => d.type)).toEqual(['LiveStart', 'EnsureRegistered', 'PollTick', 'Drain']);
+    const events: string[] = [];
+    const okSvc = fakeServices({
+      'remote.connect': async () => {
+        events.push('remote.connect');
+      },
+      'supervisor.start': () => {
+        events.push('supervisor.start');
+      },
+      'auth.init': async () => {
+        events.push('auth.init');
+      },
+    });
+    const ok = await runPure(startRemote(), { handlers: { service: okSvc.handler } });
     expect(ok.emitted).toEqual([]);
+    expect(ok.dispatched.map((d) => d.type)).toEqual(['LiveStart', 'EnsureRegistered', 'PollTick', 'Drain']);
+    // When remote.connect succeeds, LIVE and registrations are dispatched before
+    // auth.init's user-row fetch finishes.
+    const liveIdx = ok.log.findIndex((e) => e.kind === 'dispatch' && (e as any).event.type === 'LiveStart');
+    const authIdx = ok.log.findIndex((e) => e.kind === 'service' && (e as any).name === 'auth.init');
+    expect(liveIdx).toBeGreaterThan(-1);
+    expect(liveIdx).toBeLessThan(authIdx);
   });
   it('primeCircuit passes outbox ids and always flips primed', async () => {
     const svc = fakeServices({ 'ssp.prime': async () => undefined });

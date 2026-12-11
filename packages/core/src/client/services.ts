@@ -329,6 +329,15 @@ export function createAdapters<S extends SchemaStructure>(config: Sp00kyConfig<S
     'auth.currentUser': () => (s.auth.currentUser as Record<string, unknown> | null) ?? null,
     'auth.consumeEndedImpersonation': () => s.auth.consumeEndedImpersonation(),
     'remote.connect': () => s.remote.connect(),
+    'remote.preconnect': async () => {
+      try {
+        await s.auth.primeTransportToken();
+      } catch {
+        // `auth.restoreSession` reads the token again; the socket opens then.
+      }
+      // Not awaited: `startRemote` joins this attempt, or makes its own if it failed.
+      s.remote.connect().catch(() => undefined);
+    },
     'remote.releaseViews': (ids) => {
       const sql = leaveViewsBeacon(ids, s.remote.sessionIds());
       if (sql) s.remote.beaconSql(sql);

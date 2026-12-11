@@ -5,6 +5,7 @@ import { fx } from '../kernel/effects';
 import {
   MATERIALIZING_REREAD_LADDER_MS,
   MEMBERSHIP_COALESCE_MS,
+  MEMBERSHIP_DUE_STALE_MS,
   MEMBERSHIP_LEADING_MS,
   VIEW_LOST_RETRY_BASE_MS,
   VIEW_LOST_RETRY_MAX_MS,
@@ -201,9 +202,28 @@ export function* readMembership(
   hashes: QueryHash[],
   opts: { force?: boolean } = {}
 ): Saga<{ changed: boolean; failed: boolean }> {
+  const { changed, failed, ladderDelay } = yield* readMembershipInternal(env, hashes, opts);
+  if (ladderDelay !== null) yield* armMembershipRead(ladderDelay);
+  return { changed, failed };
+}
+
+interface MembershipReadOutcome {
+  changed: boolean;
+  failed: boolean;
+  /** Shortest ladder step due across the views still `materializing`, if any. */
+  ladderDelay: number | null;
+  /** The hashes that are dirty again only because their ladder re-marked them. */
+  ladderHashes: ReadonlySet<QueryHash>;
+}
+
+function* readMembershipInternal(
+  env: SagaEnv,
+  hashes: QueryHash[],
+  opts: { force?: boolean } = {}
+): Saga<MembershipReadOutcome> {
   const state = (yield fx.state.read((s) => s)) as ClientState;
   const entries = hashes.map((h) => state.queries.get(h)).filter((e): e is QueryEntry => !!e);
-  if (entries.length === 0) return { changed: false, failed: false };
+  if (entries.length === 0) return { changed: false, failed: false, ladderDelay: null, ladderHashes: new Set() };
   const table = listRefTable(env, state);
   const now = (yield fx.now()) as number;
   const chunks = planListRefPollChunks(
@@ -281,60 +301,91 @@ export function* readMembership(
   yield fx.state.update(R.compose(R.clearMembershipDirty([...snapshots.keys()]), R.stampPolled(snapshots.keys(), now)));
 
   // A view whose edges are still in flight: re-read on a short ladder rather
-  // than waiting for a backed-off poll tick.
+  // than waiting for a backed-off poll tick. The caller arms the shortest step
+  // due across all still-materializing views.
+  let ladderDelay: number | null = null;
+  const ladderHashes = new Set<QueryHash>();
   for (const hash of stillMaterializing) {
     const attempt = (yield fx.state.read((s) => s.membershipReread.get(hash) ?? 0)) as number;
     if (attempt >= MATERIALIZING_REREAD_LADDER_MS.length) {
       yield fx.state.update(R.setMembershipReread(hash, null));
       continue;
     }
+    const delay = MATERIALIZING_REREAD_LADDER_MS[attempt];
+    ladderDelay = ladderDelay === null ? delay : Math.min(ladderDelay, delay);
+    ladderHashes.add(hash);
     yield fx.state.update(R.compose(R.setMembershipReread(hash, attempt + 1), R.markMembershipDirty([hash])));
-    yield fx.timer.set('membership', MATERIALIZING_REREAD_LADDER_MS[attempt], { type: 'ReadDirtyMembership' });
   }
   for (const hash of snapshots.keys()) {
     if (!stillMaterializing.includes(hash)) yield fx.state.update(R.setMembershipReread(hash, null));
   }
   yield fx.dispatch({ type: 'SyncOutcome', ok: !failed, error: failed ? 'membership read failed' : undefined });
-  return { changed, failed };
+  return { changed, failed, ladderDelay, ladderHashes };
+}
+
+/**
+ * Arm the batched membership read `delayMs` from now, unless one is already
+ * due sooner. Every arm goes through here, so the `'membership'` timer only
+ * ever moves earlier.
+ *
+ * `timer.set` replaces a pending timer. Arming blindly let a burst of events
+ * push the read out for as long as the burst lasted (on a busy `_00_list_ref`
+ * table the read never ran). Arming only on the dirty set's empty -> non-empty
+ * edge fixed that but let a long `materializing` ladder step (up to 1.5 s) hold
+ * up every later arm, including the LIVE event saying that view's edges had
+ * landed. Keeping the deadline in state gives both: never later, never longer
+ * than needed.
+ *
+ * While a read runs, its deadline is in the past and every arm is skipped. Each
+ * arm site leaves its hash in `membershipDirty` first, so the read's tail in
+ * {@link readDirtyMembership} picks it up: one read per window still holds.
+ */
+export function* armMembershipRead(delayMs: number): Saga<void> {
+  const dueAt = (yield fx.state.read((s) => s.membershipDueAt)) as number | null;
+  const now = (yield fx.now()) as number;
+  const target = now + delayMs;
+  if (dueAt !== null && dueAt <= target && now - dueAt < MEMBERSHIP_DUE_STALE_MS) return;
+  yield fx.state.update(R.setMembershipDueAt(target));
+  yield fx.timer.set('membership', delayMs, { type: 'ReadDirtyMembership' });
 }
 
 /**
  * LIVE handler: mark dirty and coalesce into one batched re-read.
  *
- * The window is armed ONCE per burst, when the dirty set goes from empty to
- * non-empty. `timer.set` replaces a pending timer, so re-arming on every event
- * would push the read out for as long as events keep arriving: on a busy
- * `_00_list_ref` table (registrations, an import, another tab syncing) the
- * events never stop for a whole 50 ms and the read simply never ran, leaving
- * membership frozen until a poll tick happened to cover it.
- *
  * Leading edge: when none of these queries was read within the last
  * {@link MEMBERSHIP_COALESCE_MS}, the read goes out after the short
  * {@link MEMBERSHIP_LEADING_MS} instead of waiting the whole window. A lone
  * remote edit is the common case, and the full window sat in front of every
- * one of them. Dirt arriving while that read is in flight still gets its own
- * trailing read from {@link readDirtyMembership}, so the cap of one read per
- * window holds.
+ * one of them. A burst never pushes the read out: see {@link armMembershipRead}.
  */
 export function* markMembershipDirty(hashes: QueryHash[]): Saga<void> {
-  const [armed, lastRead] = (yield fx.state.read((s) => [
-    s.membershipDirty.size > 0,
-    hashes.reduce((at, h) => Math.max(at, s.queries.get(h)?.lastPolledAt ?? 0), 0),
-  ])) as [boolean, number];
+  const lastRead = (yield fx.state.read((s) =>
+    hashes.reduce((at, h) => Math.max(at, s.queries.get(h)?.lastPolledAt ?? 0), 0)
+  )) as number;
   yield fx.state.update(R.markMembershipDirty(hashes));
-  if (armed) return;
   const now = (yield fx.now()) as number;
-  const delay = Math.max(MEMBERSHIP_LEADING_MS, lastRead + MEMBERSHIP_COALESCE_MS - now);
-  yield fx.timer.set('membership', delay, { type: 'ReadDirtyMembership' });
+  yield* armMembershipRead(Math.max(MEMBERSHIP_LEADING_MS, lastRead + MEMBERSHIP_COALESCE_MS - now));
 }
 
 export function* readDirtyMembership(env: SagaEnv): Saga<void> {
-  const dirty = (yield fx.state.read((s) => [...s.membershipDirty])) as QueryHash[];
-  if (dirty.length === 0) return;
-  yield* readMembership(env, dirty, { force: true });
+  // The timer fired, so `membershipDueAt` is in the past and holds every other
+  // arm off until the tail below. `finally`: a read that throws must not leave
+  // it behind, or nothing would arm again until it went stale.
+  let outcome: MembershipReadOutcome | null = null;
+  try {
+    const dirty = (yield fx.state.read((s) => [...s.membershipDirty])) as QueryHash[];
+    if (dirty.length === 0) return;
+    outcome = yield* readMembershipInternal(env, dirty, { force: true });
+  } finally {
+    yield fx.state.update(R.setMembershipDueAt(null));
+  }
+  const { ladderDelay, ladderHashes } = outcome;
   // Dirt that arrived while the read was in flight, or a hash the read could
-  // not answer, holds the set non-empty - and with the window armed only on the
-  // empty -> non-empty edge, nothing else would arm it again.
-  const left = (yield fx.state.read((s) => s.membershipDirty.size)) as number;
-  if (left > 0) yield fx.timer.set('membership', MEMBERSHIP_COALESCE_MS, { type: 'ReadDirtyMembership' });
+  // not answer, holds the set non-empty and gets the coalesce window. A hash
+  // dirty only because its ladder re-marked it waits for its ladder step: the
+  // window would burn the whole ladder in ~250 ms and strand a slow publish on
+  // the backed-off poll.
+  const otherDirt = (yield fx.state.read((s) => [...s.membershipDirty].some((h) => !ladderHashes.has(h)))) as boolean;
+  const delay = otherDirt ? Math.min(ladderDelay ?? MEMBERSHIP_COALESCE_MS, MEMBERSHIP_COALESCE_MS) : ladderDelay;
+  if (delay !== null) yield* armMembershipRead(delay);
 }

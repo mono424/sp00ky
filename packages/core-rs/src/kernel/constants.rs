@@ -14,7 +14,12 @@ pub const MEMBERSHIP_COALESCE_MS: u64 = 50;
 pub const MEMBERSHIP_LEADING_MS: u64 = 5;
 
 /// Re-read ladder while the server reports a view as `materializing`.
-pub const MATERIALIZING_REREAD_LADDER_MS: [u64; 3] = [150, 400, 1000];
+pub const MATERIALIZING_REREAD_LADDER_MS: [u64; 6] = [50, 100, 200, 400, 800, 1500];
+
+/// A `membership_due_at` this far in the past belongs to a read that never
+/// finished (its saga was dropped): arm a new read instead of waiting on it.
+/// Well past the longest read, a timed-out chunk plus a timed-out re-read.
+pub const MEMBERSHIP_DUE_STALE_MS: i64 = 180_000;
 
 /// How long an acked outbox item stays in the overlay when membership never
 /// names it.

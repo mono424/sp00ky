@@ -272,6 +272,11 @@ export const endRegistering =
   (s) =>
     s.registering.has(hash) ? { ...s, registering: withoutAll(s.registering, [hash]) } : s;
 
+export const setMembershipDueAt =
+  (at: number | null): Reducer =>
+  (s) =>
+    s.membershipDueAt === at ? s : { ...s, membershipDueAt: at };
+
 export const setMembershipReread =
   (hash: QueryHash, attempt: number | null): Reducer =>
   (s) => {
@@ -543,6 +548,7 @@ export const clearBucketState = (): Reducer => (s) => ({
   dirty: new Set(),
   membershipDirty: new Set(),
   membershipReread: new Map(),
+  membershipDueAt: null,
   primed: false,
 });
 

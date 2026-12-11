@@ -105,6 +105,11 @@ export class DevToolsService implements StreamUpdateReceiver {
   // `window.__00__.getState()` stays live regardless, so the panel's first paint
   // (the on-demand GET_STATE pull) still works before the push channel turns on.
   private enabled = false;
+  /** A consumer has asked for backend info: see `wantBackendInfo`. */
+  private backendWanted = false;
+  private backendFetchAt = 0;
+  private backendFetching = false;
+  private static readonly BACKEND_INFO_RETRY_MS = 30_000;
 
   // A state push serializes EVERY active query's full record set (see
   // `getActiveQueries`) and postMessage clones it again, so its cost scales with
@@ -217,6 +222,7 @@ export class DevToolsService implements StreamUpdateReceiver {
           // carry only what arrives after this point.
           this.logCursor = this.logTap?.head ?? 0;
           this.refreshLocalTables();
+          this.wantBackendInfo();
           this.notifyDevTools();
         } else if (type === 'SP00KY_DEVTOOLS_DISCONNECT') {
           this.enabled = false;
@@ -224,14 +230,14 @@ export class DevToolsService implements StreamUpdateReceiver {
       });
     }
 
-    // Subscribe to auth events. The initial fire-and-forget version fetch (below)
-    // races the remote connection; on the free plan the remote DB (SurrealDB
-    // Cloud) has no guest access, so `fn::spooky::info()` is only callable once
-    // signed in. Re-fetch when auth resolves — until the versions actually land —
-    // instead of leaving them 'unavailable' forever.
+    // On the free plan the remote DB (SurrealDB Cloud) has no guest access, so
+    // `fn::spooky::info()` is only callable once signed in. Once a consumer has
+    // asked for it, re-fetch when auth resolves (until the versions actually
+    // land) instead of leaving them 'unavailable' forever.
     this.authService.eventSystem.subscribe(AuthEventTypes.AuthStateChanged, () => {
-      if (this.authService.isAuthenticated && this.backendInfo.versions.ssp === UNAVAILABLE) {
-        void this.refreshBackendVersions();
+      if (this.backendWanted && this.authService.isAuthenticated && this.backendInfo.versions.ssp === UNAVAILABLE) {
+        this.backendFetchAt = 0;
+        this.wantBackendInfo();
       } else {
         this.notifyDevTools();
       }
@@ -242,10 +248,27 @@ export class DevToolsService implements StreamUpdateReceiver {
     // for a later bucket switch that loses OPFS).
     this.databaseService.subscribeToStorageHealth?.(() => this.notifyDevTools());
 
-    // Fire-and-forget backend version discovery; re-push state when it lands.
-    void this.refreshBackendVersions();
-
     this.logger.debug({ Category: 'sp00ky-client::DevToolsService::init' }, 'Service initialized');
+  }
+
+  /**
+   * Fetch backend stack info for a consumer that wants it (an attached panel,
+   * an explicit `getState()` pull), at most once per
+   * {@link DevToolsService.BACKEND_INFO_RETRY_MS} while it stays unavailable.
+   *
+   * Never at construction: every page of every user paid one or two
+   * `fn::spooky::info()` calls (each an HTTP call from SurrealDB to the SSP)
+   * in the middle of its boot, for a panel almost nobody had open, and they
+   * took remote slots the first registrations were waiting for.
+   */
+  private wantBackendInfo(): void {
+    this.backendWanted = true;
+    if (this.backendInfo.versions.ssp !== UNAVAILABLE || this.backendFetching) return;
+    const now = Date.now();
+    if (now - this.backendFetchAt < DevToolsService.BACKEND_INFO_RETRY_MS) return;
+    this.backendFetchAt = now;
+    this.backendFetching = true;
+    void this.refreshBackendVersions().finally(() => (this.backendFetching = false));
   }
 
   /**
@@ -571,7 +594,10 @@ export class DevToolsService implements StreamUpdateReceiver {
     // an explicit pull only, never by the push path: pushes follow every sync
     // event, and a local query per push competed with the app's own writes for
     // the single local op queue.
-    if (opts.refreshTables) this.refreshLocalTables();
+    if (opts.refreshTables) {
+      this.refreshLocalTables();
+      this.wantBackendInfo();
+    }
     return this.serializeForDevTools({
       // The event log is gone (the Logs and Mutations tabs carry what it did);
       // still sent empty because panels before canary.291 read it to tell this

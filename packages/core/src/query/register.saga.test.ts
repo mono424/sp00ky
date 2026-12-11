@@ -281,15 +281,56 @@ describe('registerRemote', () => {
     });
     expect(retry.state.queries.get('a')!.lifecycle.remote).toBe('registered');
   });
-  it('materializing answer schedules the re-read ladder', async () => {
+  it('materializing answer schedules the re-read ladder without resetting an already-armed timer', async () => {
     const out = await runPure(registerRemote(env, 'a'), {
       state: buildState([entry]),
       handlers: { 'remote.query': () => [okStmt(null), okStmt([]), okStmt({ rowCount: 3, state: 'materializing' }), okStmt([])] },
     });
     expect(out.state.membershipDirty.has('a')).toBe(true);
     expect(out.state.membershipReread.get('a')).toBe(1);
-    expect(out.timers.get('membership')).toEqual({ ms: 150, event: { type: 'ReadDirtyMembership' } });
+    expect(out.timers.get('membership')).toEqual({ ms: 50, event: { type: 'ReadDirtyMembership' } });
     expect(out.state.queries.get('a')!.lifecycle).toMatchObject({ phase: 'cold', remote: 'registered' });
+
+    // A second concurrent registration returning materializing while the timer
+    // is already armed must NOT reset it.
+    const second = buildEntry({ def: { hash: 'b', id: new RecordId('_00_query', 'b') } });
+    const s2 = R.putQuery(second)(out.state);
+    const out2 = await runPure(registerRemote(env, 'b'), {
+      state: s2,
+      handlers: { 'remote.query': () => [okStmt(null), okStmt([]), okStmt({ rowCount: 2, state: 'materializing' }), okStmt([])] },
+    });
+    expect(out2.state.membershipDirty.has('b')).toBe(true);
+    expect(out2.timers.has('membership')).toBe(false);
+
+    // One landing during a long ladder step of another view pulls the read in.
+    const s3 = R.setMembershipDueAt(1_700_000_000_000 + 1_500)(R.putQuery(second)(out.state));
+    const out3 = await runPure(registerRemote(env, 'b'), {
+      state: s3,
+      handlers: { 'remote.query': () => [okStmt(null), okStmt([]), okStmt({ rowCount: 2, state: 'materializing' }), okStmt([])] },
+    });
+    expect(out3.timers.get('membership')).toEqual({ ms: 50, event: { type: 'ReadDirtyMembership' } });
+  });
+  it('snaps a backed-off poll to base on registration, and leaves a base-cadence poll alone', async () => {
+    const backedOff = R.patchSync({ pollIdleStreak: 3 })(buildState([entry]));
+    const out = await runPure(registerRemote(env, 'a'), {
+      state: backedOff,
+      handlers: { 'remote.query': happy, 'local.upsert': () => undefined },
+    });
+    expect(out.state.sync.pollIdleStreak).toBe(0);
+    expect(out.timers.get('poll')).toEqual({ ms: env.pollBaseMs, event: { type: 'PollTick' } });
+    const base = await runPure(registerRemote(env, 'a'), {
+      state: buildState([entry]),
+      handlers: { 'remote.query': happy, 'local.upsert': () => undefined },
+    });
+    expect(base.timers.has('poll')).toBe(false);
+  });
+  it('re-arms LiveStart after registration when a signed-in session has no liveUuid yet', async () => {
+    const signedIn = R.setIdentity({ userId: 'user:alice' })(buildState([entry]));
+    const out = await runPure(registerRemote(env, 'a'), {
+      state: signedIn,
+      handlers: { 'remote.query': happy, 'local.upsert': () => undefined },
+    });
+    expect(out.dispatched).toContainEqual({ type: 'LiveStart' });
   });
   it('errors: transport failure backs off, statement errors count as failures, budget exhausts to failed', async () => {
     const boom = () => {

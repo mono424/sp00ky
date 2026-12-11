@@ -23,6 +23,13 @@ export function* setRole(env: SagaEnv, role: TabRole): Saga<void> {
     return;
   }
   yield* loadOutbox(env);
+  // An election that lands while boot is still restoring the session leaves
+  // the network to boot's `startRemote`, which follows the restore. Started
+  // here, LIVE would subscribe before the user is known: to the anonymous
+  // `_00_list_ref` on the socket boot opens early, killed and redone a moment
+  // later on the user's table.
+  const identified = (yield fx.state.read((s) => s.sessionId !== null)) as boolean;
+  if (!identified) return;
   yield fx.dispatch({ type: 'LiveStart' });
   yield fx.dispatch({ type: 'PollTick' });
   yield fx.dispatch({ type: 'EnsureRegistered' });

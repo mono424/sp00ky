@@ -177,6 +177,10 @@ pub fn end_registering(s: &mut ClientState, hash: &str) {
     s.registering.remove(hash);
 }
 
+pub fn set_membership_due_at(s: &mut ClientState, at: Option<i64>) {
+    s.membership_due_at = at;
+}
+
 pub fn set_membership_reread(s: &mut ClientState, hash: &str, attempt: Option<u32>) {
     match attempt {
         Some(a) => {
@@ -464,6 +468,7 @@ pub fn clear_bucket_state(s: &mut ClientState) {
     s.dirty.clear();
     s.membership_dirty.clear();
     s.membership_reread.clear();
+    s.membership_due_at = None;
     s.primed = false;
 }
 

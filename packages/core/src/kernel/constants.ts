@@ -23,7 +23,13 @@ export const MEMBERSHIP_COALESCE_MS = 50;
  */
 export const MEMBERSHIP_LEADING_MS = 5;
 /** Re-read ladder while the server reports a view as `materializing`. */
-export const MATERIALIZING_REREAD_LADDER_MS: readonly number[] = [150, 400, 1000];
+export const MATERIALIZING_REREAD_LADDER_MS: readonly number[] = [50, 100, 200, 400, 800, 1500];
+/**
+ * A `membershipDueAt` this far in the past belongs to a read that never
+ * finished (its saga was dropped): arm a new read instead of waiting on it.
+ * Well past the longest read, a timed-out chunk plus a timed-out re-read.
+ */
+export const MEMBERSHIP_DUE_STALE_MS = 180_000;
 /** How long an acked outbox item stays in the overlay when membership never names it. */
 export const ACK_GRACE_MS = 30_000;
 /** Ids per body-fetch statement. */
@@ -85,7 +91,10 @@ export const GC_CHUNK = 200;
 export const VIEW_RETENTION_MS = 14 * 24 * 60 * 60 * 1000;
 /** Remote adapter slot limit. */
 export const REMOTE_CONCURRENCY = 16;
-/** Max concurrent low-priority remote RPCs (preloads, polls, heartbeats) out of the remote slot budget. */
+/**
+ * Max concurrent low-priority remote RPCs (preloads, polls, heartbeats) out of
+ * the remote slot budget, leaving the rest to traffic a user waits on.
+ */
 export const REMOTE_LOW_PRIORITY_SLOTS = 2;
 /** Default grace period before `deregisterQuery` evicts an unsubscribed view. */
 export const DEREGISTER_GRACE_MS = 15_000;

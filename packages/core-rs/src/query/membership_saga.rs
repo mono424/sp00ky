@@ -10,8 +10,9 @@ use serde_json::json;
 
 use crate::error::Result;
 use crate::kernel::constants::{
-    backoff_ms_with, MATERIALIZING_REREAD_LADDER_MS, MEMBERSHIP_COALESCE_MS, MEMBERSHIP_LEADING_MS,
-    VIEW_LOST_RETRY_BASE_MS, VIEW_LOST_RETRY_MAX_MS,
+    backoff_ms_with, MATERIALIZING_REREAD_LADDER_MS, MEMBERSHIP_COALESCE_MS,
+    MEMBERSHIP_DUE_STALE_MS, MEMBERSHIP_LEADING_MS, VIEW_LOST_RETRY_BASE_MS,
+    VIEW_LOST_RETRY_MAX_MS,
 };
 use crate::kernel::events::{LogLevel, OutEvent, RuntimeEvent};
 use crate::kernel::ports::StatementResult;
@@ -296,6 +297,28 @@ pub async fn read_membership(
     hashes: &[QueryHash],
     force: bool,
 ) -> Result<MembershipRead> {
+    let outcome = read_membership_inner(ctx, env, hashes, force).await?;
+    if let Some(delay) = outcome.ladder_delay {
+        arm_membership_read(ctx, delay).await?;
+    }
+    Ok(outcome.read)
+}
+
+#[derive(Default)]
+struct MembershipReadOutcome {
+    read: MembershipRead,
+    /// Shortest ladder step due across the views still `materializing`, if any.
+    ladder_delay: Option<u64>,
+    /// The hashes that are dirty again only because their ladder re-marked them.
+    ladder_hashes: BTreeSet<QueryHash>,
+}
+
+async fn read_membership_inner(
+    ctx: &Ctx,
+    env: &SagaEnv,
+    hashes: &[QueryHash],
+    force: bool,
+) -> Result<MembershipReadOutcome> {
     let (targets, table) = ctx.read(|s| {
         let targets: Vec<(QueryHash, ReadTarget)> = hashes
             .iter()
@@ -315,7 +338,7 @@ pub async fn read_membership(
         (targets, list_ref_table(env, s))
     })?;
     if targets.is_empty() {
-        return Ok(MembershipRead::default());
+        return Ok(MembershipReadOutcome::default());
     }
     let now = ctx.now()?;
     let candidates: Vec<ListRefPollCandidate> = targets
@@ -461,18 +484,22 @@ pub async fn read_membership(
     })?;
 
     // A view whose edges are still in flight: re-read on a short ladder rather
-    // than waiting for a backed-off poll tick.
+    // than waiting for a backed-off poll tick. The caller arms the shortest step
+    // due across all still-materializing views.
+    let mut ladder_delay: Option<u64> = None;
+    let mut ladder_hashes: BTreeSet<QueryHash> = BTreeSet::new();
     for hash in &still_materializing {
         let attempt = ctx.read(|s| s.membership_reread.get(hash).copied().unwrap_or(0))?;
         let Some(&delay) = MATERIALIZING_REREAD_LADDER_MS.get(attempt as usize) else {
             ctx.update(|s| r::set_membership_reread(s, hash, None))?;
             continue;
         };
+        ladder_delay = Some(ladder_delay.map_or(delay, |m| m.min(delay)));
+        ladder_hashes.insert(hash.clone());
         ctx.update(|s| {
             r::set_membership_reread(s, hash, Some(attempt + 1));
             r::mark_membership_dirty(s, std::iter::once(hash));
         })?;
-        ctx.timer_set("membership", delay, RuntimeEvent::ReadDirtyMembership)?;
     }
     ctx.update(|s| {
         for hash in read.iter().filter(|h| !still_materializing.contains(h)) {
@@ -483,61 +510,102 @@ pub async fn read_membership(
         ok: !failed,
         error: failed.then(|| "membership read failed".to_string()),
     })?;
-    Ok(MembershipRead { changed, failed })
+    Ok(MembershipReadOutcome {
+        read: MembershipRead { changed, failed },
+        ladder_delay,
+        ladder_hashes,
+    })
+}
+
+/// Arm the batched membership read `delay_ms` from now, unless one is already
+/// due sooner. Every arm goes through here, so the `"membership"` timer only
+/// ever moves earlier.
+///
+/// A timer set replaces a pending timer. Arming blindly let a burst of events
+/// push the read out for as long as the burst lasted (on a busy `_00_list_ref`
+/// table the read never ran). Arming only on the dirty set's empty -> non-empty
+/// edge fixed that but let a long `materializing` ladder step (up to 1.5 s) hold
+/// up every later arm, including the LIVE event saying that view's edges had
+/// landed. Keeping the deadline in state gives both: never later, never longer
+/// than needed.
+///
+/// While a read runs, its deadline is in the past and every arm is skipped.
+/// Each arm site leaves its hash in `membership_dirty` first, so the read's
+/// tail in [`read_dirty_membership`] picks it up: one read per window holds.
+pub async fn arm_membership_read(ctx: &Ctx, delay_ms: u64) -> Result<()> {
+    let due_at = ctx.read(|s| s.membership_due_at)?;
+    let now = ctx.now()?;
+    let target = now + delay_ms as i64;
+    if let Some(due) = due_at {
+        if due <= target && now - due < MEMBERSHIP_DUE_STALE_MS {
+            return Ok(());
+        }
+    }
+    ctx.update(|s| r::set_membership_due_at(s, Some(target)))?;
+    ctx.timer_set("membership", delay_ms, RuntimeEvent::ReadDirtyMembership)
 }
 
 /// LIVE handler: mark dirty and coalesce into one batched re-read.
 ///
-/// The window is armed ONCE per burst, when the dirty set goes from empty to
-/// non-empty. A timer set replaces a pending timer, so re-arming on every
-/// event would push the read out for as long as events keep arriving: on a
-/// busy `_00_list_ref` table (registrations, an import, another client
-/// syncing) the events never stop for a whole 50 ms and the read simply never
-/// ran, leaving membership frozen until a poll tick happened to cover it.
-///
 /// Leading edge: when none of these queries was read within the last
 /// [`MEMBERSHIP_COALESCE_MS`], the read goes out after the short
-/// [`MEMBERSHIP_LEADING_MS`] instead of waiting the whole window. Dirt arriving
-/// while that read is in flight still gets its own trailing read from
-/// [`read_dirty_membership`], so the cap of one read per window holds.
+/// [`MEMBERSHIP_LEADING_MS`] instead of waiting the whole window. A burst never
+/// pushes the read out: see [`arm_membership_read`].
 pub async fn mark_membership_dirty(ctx: &Ctx, hashes: &[QueryHash]) -> Result<()> {
-    let (armed, last_read) = ctx.read(|s| {
-        let last = hashes
+    let last_read = ctx.read(|s| {
+        hashes
             .iter()
             .filter_map(|h| s.queries.get(h).and_then(|e| e.last_polled_at))
-            .fold(0i64, i64::max);
-        (!s.membership_dirty.is_empty(), last)
+            .fold(0i64, i64::max)
     })?;
     ctx.update(|s| r::mark_membership_dirty(s, hashes))?;
-    if armed {
-        return Ok(());
-    }
     let now = ctx.now()?;
     let wait = last_read + MEMBERSHIP_COALESCE_MS as i64 - now;
-    ctx.timer_set(
-        "membership",
-        wait.max(MEMBERSHIP_LEADING_MS as i64) as u64,
-        RuntimeEvent::ReadDirtyMembership,
-    )
+    arm_membership_read(ctx, wait.max(MEMBERSHIP_LEADING_MS as i64) as u64).await
 }
 
 pub async fn read_dirty_membership(ctx: &Ctx, env: &SagaEnv) -> Result<()> {
-    let dirty: Vec<QueryHash> = ctx.read(|s| s.membership_dirty.iter().cloned().collect())?;
-    if dirty.is_empty() {
+    // The timer fired, so `membership_due_at` is in the past and holds every
+    // other arm off until the tail below. Released whatever the read did: a
+    // read that fails must not leave it behind, or nothing would arm again
+    // until it went stale.
+    let read = async {
+        let dirty: Vec<QueryHash> = ctx.read(|s| s.membership_dirty.iter().cloned().collect())?;
+        if dirty.is_empty() {
+            return Ok(None);
+        }
+        read_membership_inner(ctx, env, &dirty, true)
+            .await
+            .map(Some)
+    }
+    .await;
+    ctx.update(|s| r::set_membership_due_at(s, None))?;
+    let Some(outcome) = read? else {
         return Ok(());
-    }
-    read_membership(ctx, env, &dirty, true).await?;
+    };
     // Dirt that arrived while the read was in flight, or a hash the read could
-    // not answer, holds the set non-empty, and with the window armed only on
-    // the empty -> non-empty edge, nothing else would arm it again.
-    if ctx.read(|s| !s.membership_dirty.is_empty())? {
-        ctx.timer_set(
-            "membership",
-            MEMBERSHIP_COALESCE_MS,
-            RuntimeEvent::ReadDirtyMembership,
-        )?;
+    // not answer, holds the set non-empty and gets the coalesce window. A hash
+    // dirty only because its ladder re-marked it waits for its ladder step: the
+    // window would burn the whole ladder in ~250 ms and strand a slow publish
+    // on the backed-off poll.
+    let other_dirt = ctx.read(|s| {
+        s.membership_dirty
+            .iter()
+            .any(|h| !outcome.ladder_hashes.contains(h))
+    })?;
+    let delay = if other_dirt {
+        Some(
+            outcome
+                .ladder_delay
+                .map_or(MEMBERSHIP_COALESCE_MS, |d| d.min(MEMBERSHIP_COALESCE_MS)),
+        )
+    } else {
+        outcome.ladder_delay
+    };
+    match delay {
+        Some(delay) => arm_membership_read(ctx, delay).await,
+        None => Ok(()),
     }
-    Ok(())
 }
 
 #[cfg(test)]

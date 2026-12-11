@@ -195,6 +195,11 @@ pub struct ClientState {
     pub dirty: BTreeSet<QueryHash>,
     /// Queries whose server membership must be re-read.
     pub membership_dirty: BTreeSet<QueryHash>,
+    /// When the pending `"membership"` timer fires (epoch ms), or `None` when
+    /// none is pending. Past while its read runs, so an arm in that window waits
+    /// for the read's own tail instead of queueing a second read. Arms only ever
+    /// pull it earlier: see `arm_membership_read`.
+    pub membership_due_at: Option<i64>,
     pub sync: SyncSlice,
 }
 
@@ -232,6 +237,7 @@ impl ClientState {
             failed_count: 0,
             dirty: BTreeSet::new(),
             membership_dirty: BTreeSet::new(),
+            membership_due_at: None,
             sync: SyncSlice {
                 health: initial_health(ConnectionState::Disconnected),
                 consecutive_failures: 0,

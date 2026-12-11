@@ -238,8 +238,21 @@ async function open(
   // Physically create the internal `_00_*` tables the client reads before any
   // write (DEFINE is a noop on this engine, so the migrator can't). Prevents
   // "no such table: _00_query" on a fresh bucket right after signup.
-  for (const t of systemTables) {
-    db!.exec({ sql: `CREATE TABLE IF NOT EXISTS "${t}" (id TEXT PRIMARY KEY, data TEXT NOT NULL)` });
+  if (systemTables.length > 0) {
+    db!.exec({ sql: 'BEGIN' });
+    try {
+      for (const t of systemTables) {
+        db!.exec({ sql: `CREATE TABLE IF NOT EXISTS "${t}" (id TEXT PRIMARY KEY, data TEXT NOT NULL)` });
+      }
+      db!.exec({ sql: 'COMMIT' });
+    } catch (e) {
+      try {
+        db!.exec({ sql: 'ROLLBACK' });
+      } catch {
+        /* ignore */
+      }
+      throw e;
+    }
   }
   // Retry (rather than instantly failing with SQLITE_BUSY=5) if a lock is held.
   // Combined with the single-flight op chain, overlap is avoided.

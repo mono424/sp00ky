@@ -22,11 +22,11 @@ use crate::query::membership::{
     is_resolved_before, parse_view_row, snapshot_from_single, Answer, MembershipOutcome,
 };
 use crate::query::membership_saga::{
-    apply_membership, apply_subquery_children, mark_membership_dirty,
+    apply_membership, apply_subquery_children, arm_membership_read, mark_membership_dirty,
 };
 use crate::query::sql;
 use crate::state::lifecycle::{seed_lifecycle, LifecycleEvent, QueryPhase, RemotePhase};
-use crate::state::reducers as r;
+use crate::state::reducers::{self as r, SyncPatch};
 use crate::state::selectors::desired_registrations;
 use crate::state::{QueryDefinition, QueryEntry, QueryTelemetry};
 use crate::types::{parse_ttl_ms, QueryHash, QueryTimeToLive};
@@ -296,11 +296,10 @@ async fn register_round(
             r::mark_membership_dirty(s, [&hash.to_string()]);
             r::set_membership_reread(s, hash, Some(1));
         })?;
-        ctx.timer_set(
-            "membership",
-            MATERIALIZING_REREAD_LADDER_MS[0],
-            RuntimeEvent::ReadDirtyMembership,
-        )?;
+        // Never later than a read already due: resetting `"membership"` on
+        // every registration of a cold-boot burst pushed the first query's read
+        // out until after the last registration finished.
+        arm_membership_read(ctx, MATERIALIZING_REREAD_LADDER_MS[0]).await?;
     }
     apply_subquery_children(ctx, hash, snap.subquery).await?;
     ctx.update(|s| {
@@ -314,6 +313,24 @@ async fn register_round(
     // now: subscribe (a no-op when LIVE is already up).
     if ctx.read(|s| receives_membership(env, s) && s.sync.live_uuid.is_none())? {
         ctx.dispatch(RuntimeEvent::LiveStart)?;
+    }
+    // The poll starts at boot before any view exists, and every tick with
+    // nothing to read counts as idle: by the time the first views register it
+    // has coasted toward its cap, and a view whose edges LIVE missed waited it
+    // out. Snap it back to base, as a LIVE event does. Only when it had backed
+    // off: a set replaces the pending timer, so re-arming on every registration
+    // of a burst would push the poll out instead.
+    if ctx.read(|s| s.sync.poll_idle_streak)? > 0 {
+        ctx.update(|s| {
+            r::patch_sync(
+                s,
+                SyncPatch {
+                    poll_idle_streak: Some(0),
+                    ..Default::default()
+                },
+            )
+        })?;
+        ctx.timer_set("poll", env.poll_base_ms, RuntimeEvent::PollTick)?;
     }
     ctx.dispatch(RuntimeEvent::SyncOutcome {
         ok: true,

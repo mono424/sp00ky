@@ -149,23 +149,43 @@ export interface FetchPlan {
   readonly versions: ReadonlyMap<string, number>;
 }
 
-/** Cross-query, deduped, chunked list of ids to pull from the server. */
+/**
+ * Cross-query, deduped, chunked list of ids to pull from the server.
+ *
+ * When any subscribed, not-yet-answered (foreground cold) query needs bodies,
+ * plan ONLY those foreground queries first: `fetchRows` loops until the whole
+ * plan is empty, so visible screens paint in one round trip instead of waiting
+ * behind large background/preloaded downloads in the same `fx.all(...)` wave.
+ */
 export function planFetch(s: ClientState, chunkSize = FETCH_CHUNK): FetchPlan {
-  const versions = new Map<string, number>();
-  const hashes: QueryHash[] = [];
-  const add = (pairs: RecordVersionArray) => {
-    for (const [id, v] of pairs) versions.set(id, Math.max(v, versions.get(id) ?? -1));
-  };
-  for (const hash of s.queries.keys()) {
-    const missing = needed(s, hash);
-    if (missing.length > 0) hashes.push(hash);
-    add(missing);
-    add(neededChildren(s, hash));
+  const foreground: QueryHash[] = [];
+  const rest: QueryHash[] = [];
+  for (const [hash, e] of s.queries) {
+    if (e.subscribers > 0 && !e.lifecycle.answered) foreground.push(hash);
+    else rest.push(hash);
   }
-  const all = [...versions.keys()];
-  const chunks: string[][] = [];
-  for (let i = 0; i < all.length; i += chunkSize) chunks.push(all.slice(i, i + chunkSize));
-  return { hashes, chunks, versions };
+  const collect = (order: QueryHash[]): FetchPlan => {
+    const versions = new Map<string, number>();
+    const hashes: QueryHash[] = [];
+    const add = (pairs: RecordVersionArray) => {
+      for (const [id, v] of pairs) versions.set(id, Math.max(v, versions.get(id) ?? -1));
+    };
+    for (const hash of order) {
+      const missing = needed(s, hash);
+      if (missing.length > 0) hashes.push(hash);
+      add(missing);
+      add(neededChildren(s, hash));
+    }
+    const all = [...versions.keys()];
+    const chunks: string[][] = [];
+    for (let i = 0; i < all.length; i += chunkSize) chunks.push(all.slice(i, i + chunkSize));
+    return { hashes, chunks, versions };
+  };
+  if (foreground.length > 0) {
+    const fg = collect(foreground);
+    if (fg.chunks.length > 0) return fg;
+  }
+  return collect(rest);
 }
 
 /**

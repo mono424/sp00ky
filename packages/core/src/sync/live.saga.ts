@@ -23,6 +23,12 @@ import { landChunk } from '../query/fetch.saga';
 export function* liveStart(env: SagaEnv): Saga<void> {
   const state = (yield fx.state.read((s) => s)) as ClientState;
   if (state.tabRole === 'follower') return;
+  // Not before boot has restored the session: the table depends on who is
+  // signed in. Boot opens the socket early, so a subscription asked for
+  // before the restore (a tab resuming leadership on reload) would land on
+  // the anonymous `_00_list_ref`, to be killed and redone a moment later.
+  // Boot's `startRemote` subscribes once the session is known.
+  if (state.sessionId === null) return;
   const table = listRefTable(env, state);
   if (state.sync.liveUuid && state.sync.liveTable === table) return;
   if (state.sync.liveUuid && state.sync.health.connection === 'connected') {

@@ -10,13 +10,29 @@ const env = defaultEnv({ tables: [] } as any);
 const ok = (result: unknown) => ({ status: 'OK', result });
 
 describe('pollTick', () => {
+  it('the first tick of a page that never connected skips the probe; the next one probes', async () => {
+    const first = await runPure(pollTick(env), { state: buildState() });
+    expect(first.log.filter((e) => e.kind === 'remote.query')).toHaveLength(0);
+    expect(first.dispatched).toEqual([]);
+    expect(first.state.sync.pollIdleStreak).toBe(1);
+    const second = await runPure(pollTick(env), {
+      state: first.state,
+      handlers: {
+        'remote.query': () => {
+          throw new Error('offline');
+        },
+      },
+    });
+    expect(second.dispatched).toEqual([{ type: 'SyncOutcome', ok: false, error: new Error('offline') }]);
+  });
   it('with no queries: probes connectivity, backs off while idle', async () => {
-    const out = await runPure(pollTick(env), { state: R.patchSync({ pollIdleStreak: 2 })(buildState()), handlers: { 'remote.query': () => [ok(true)] } });
+    const connected = R.setConnection('connected');
+    const out = await runPure(pollTick(env), { state: R.patchSync({ pollIdleStreak: 2 })(connected(buildState())), handlers: { 'remote.query': () => [ok(true)] } });
     expect(out.dispatched).toEqual([{ type: 'SyncOutcome', ok: true }]);
     expect(out.state.sync.pollIdleStreak).toBe(3);
     expect(out.timers.get('poll')).toEqual({ ms: 4000, event: { type: 'PollTick' } });
     const failed = await runPure(pollTick(env), {
-      state: buildState(),
+      state: connected(buildState()),
       handlers: {
         'remote.query': () => {
           throw new Error('offline');

@@ -500,8 +500,65 @@ async fn a_materializing_answer_schedules_the_reread_ladder() {
         let st = rig.state();
         assert!(st.membership_dirty.contains("a"));
         assert_eq!(st.membership_reread.get("a"), Some(&1));
-        assert_eq!(rig.timers.delay("membership"), Some(150));
+        assert_eq!(rig.timers.delay("membership"), Some(50));
         assert_eq!(st.queries["a"].lifecycle.phase, QueryPhase::Cold);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_materializing_answer_during_a_long_ladder_step_pulls_the_read_in() {
+    run_local(async {
+        let (rig, _) = rig_of(
+            vec![entry("a", QueryPhase::Cold, RemotePhase::Unregistered, &[])],
+            |s| s.membership_due_at = Some(1_700_000_000_000 + 1_500),
+        );
+        answer(&rig, |_, _| {
+            Ok(register_answer(
+                &[],
+                json!({"rowCount": 3, "state": "materializing"}),
+                &[],
+            ))
+        });
+        remote(&rig, "a", false).await;
+        assert_eq!(rig.timers.delay("membership"), Some(50));
+        assert_eq!(rig.state().membership_due_at, Some(1_700_000_000_000 + 50));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_registration_snaps_a_backed_off_poll_to_base() {
+    run_local(async {
+        let (rig, _) = rig_of(
+            vec![entry("a", QueryPhase::Cold, RemotePhase::Unregistered, &[])],
+            |s| s.sync.poll_idle_streak = 3,
+        );
+        answer(&rig, |_, _| {
+            Ok(register_answer(
+                &[],
+                json!({"rowCount": 0, "state": "ready"}),
+                &[],
+            ))
+        });
+        remote(&rig, "a", false).await;
+        assert_eq!(rig.state().sync.poll_idle_streak, 0);
+        assert_eq!(rig.timers.delay("poll"), Some(rig.env().poll_base_ms));
+
+        // At base cadence already: leave the pending poll alone.
+        let (rig, _) = rig_of(
+            vec![entry("a", QueryPhase::Cold, RemotePhase::Unregistered, &[])],
+            |_| {},
+        );
+        answer(&rig, |_, _| {
+            Ok(register_answer(
+                &[],
+                json!({"rowCount": 0, "state": "ready"}),
+                &[],
+            ))
+        });
+        remote(&rig, "a", false).await;
+        assert!(!rig.timers.has("poll"));
     })
     .await;
 }

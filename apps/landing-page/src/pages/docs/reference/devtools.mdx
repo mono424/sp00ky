@@ -282,7 +282,9 @@ Which versions are actually running, on both sides of the connection.
 />
 
 Frontend versions are baked into your bundle at build time; backend versions and
-the entity list come from `fn::spooky::info()` over the live connection. Rows
+the entity list come from `fn::spooky::info()` over the live connection, fetched
+once a panel attaches (or a `window.__00__.getState()` pull asks), never during an
+uninspected page's boot. Rows
 that describe the same artifact on both sides are compared, so a client running
 a different build from its SSPs reads as **drift** instead of as two numbers you
 have to diff yourself.

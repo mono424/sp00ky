@@ -32,9 +32,12 @@ export function resolveReconnectConfig(
 export type RemoteConnectionEvent = ConnectionState | 'error';
 
 /**
- * Statements the remote service keeps in flight at once. Enough for the sync
- * scheduler's `MAX_CONCURRENT_DOWN` registrations plus the list_ref poll and
- * an app's own one-shot reads, small enough to stay polite to the server.
+ * Statements the remote service keeps in flight at once. Enough for a cold
+ * boot's registrations plus the membership poll and an app's own reads, small
+ * enough to stay polite to the server: every page of every user shares the
+ * database, and a burst of 12 per page is what a CPU-capped SurrealDB cannot
+ * absorb. Priority lanes, not a bigger budget, keep foreground traffic moving
+ * while preloads run (see `REMOTE_LOW_PRIORITY_SLOTS`).
  */
 const REMOTE_MAX_CONCURRENT_QUERIES = 6;
 
@@ -78,6 +81,10 @@ export class RemoteDatabaseService extends AbstractDatabaseService {
    * returns nothing, on a page that still looks signed in.
    */
   private authToken: string | null = null;
+  /** The token currently authenticated on the live socket, if any. Cleared on
+   *  disconnect/reconnect/invalidate so `auth.init()` can skip a redundant
+   *  `authenticate()` round trip right after `doConnect()` already ran it. */
+  private authenticatedToken: string | null = null;
   /**
    * Every `session::id()` this page's sockets have had, oldest first.
    *
@@ -126,6 +133,12 @@ export class RemoteDatabaseService extends AbstractDatabaseService {
     this.maxConcurrentQueries = REMOTE_MAX_CONCURRENT_QUERIES;
     this.maxLowPriorityQueries = REMOTE_LOW_PRIORITY_SLOTS;
     this.client.subscribe('connected', () => void this.recordSessionId());
+    this.client.subscribe('disconnected', () => {
+      this.authenticatedToken = null;
+    });
+    this.client.subscribe('reconnecting', () => {
+      this.authenticatedToken = null;
+    });
   }
 
   /** See {@link sessionIdsSeen}. */
@@ -222,6 +235,13 @@ export class RemoteDatabaseService extends AbstractDatabaseService {
    */
   setAuthToken(token: string | null): void {
     this.authToken = token;
+    if (token === null) this.authenticatedToken = null;
+  }
+
+  /** True when the live socket is currently connected and has already
+   *  authenticated with `token` (e.g. during `connect()`). */
+  isAuthenticatedWith(token: string): boolean {
+    return this.authenticatedToken === token && this.getStatus() === 'connected';
   }
 
   /** The token the session is signed in with (or the configured one), for
@@ -276,9 +296,9 @@ export class RemoteDatabaseService extends AbstractDatabaseService {
   /**
    * Hold statements while a connect is in flight.
    *
-   * `connect()` opens the socket, then selects the namespace/database, then
-   * authenticates - three round trips. The SDK considers the connection ready
-   * after the first, so a query queued during the other two ran on a socket
+   * `connect()` opens the socket, then selects the namespace/database and
+   * authenticates in one more round trip. The SDK considers the connection
+   * ready after the first, so a query queued during the second ran on a socket
    * with no namespace ("Specify a namespace to use") or, worse, no identity.
    * Seen 2026-09-06 after the supervisor rebuilt a socket: a collection
    * recount failed with exactly that error. Waiting on the in-flight connect
@@ -305,6 +325,10 @@ export class RemoteDatabaseService extends AbstractDatabaseService {
    */
   async connect(): Promise<void> {
     if (this.connecting) return this.connecting;
+    // Boot opens the socket early (`remote.preconnect`) and asks again once
+    // the session is restored: a socket already up under the token it would
+    // use is kept, not rebuilt.
+    if (this.getStatus() === 'connected' && this.authenticatedToken === (this.authToken ?? this.getConfig().token ?? null)) return;
     this.connecting = this.doConnect().finally(() => {
       this.connecting = null;
     });
@@ -327,6 +351,7 @@ export class RemoteDatabaseService extends AbstractDatabaseService {
         'Connecting to remote database'
       );
       try {
+        this.authenticatedToken = null;
         // Without explicit options the SDK caps itself at 5 attempts (~62s of
         // outage) and then gives up permanently — nothing would re-open the
         // socket after that. `attempts: -1` keeps it trying; the supervisor
@@ -342,18 +367,23 @@ export class RemoteDatabaseService extends AbstractDatabaseService {
             retryDelayJitter: 0.1,
           },
         });
-        await this.client.use({
-          namespace,
-          database,
-        });
-
+        // `use` and `authenticate` go out together: one round trip instead of
+        // two, in front of every first query of a boot or a rebuilt socket.
+        // Neither depends on the other: a record token names its own namespace
+        // and database, and the session comes out the same in either order
+        // (checked 200 times each on SurrealDB 3.1 and 4.0.1). Both settle
+        // before the first failure is thrown, so neither rejects unobserved.
+        const steps: Promise<unknown>[] = [this.client.use({ namespace, database })];
         if (token) {
           this.logger.debug(
             { Category: 'sp00ky-client::RemoteDatabaseService::connect' },
             'Authenticating with token'
           );
-          await this.client.authenticate(token);
+          steps.push(this.client.authenticate(token));
         }
+        const failed = (await Promise.allSettled(steps)).find((s): s is PromiseRejectedResult => s.status === 'rejected');
+        if (failed) throw failed.reason;
+        if (token) this.authenticatedToken = token;
         this.logger.info(
           { Category: 'sp00ky-client::RemoteDatabaseService::connect' },
           'Connected to remote database'
@@ -382,10 +412,13 @@ export class RemoteDatabaseService extends AbstractDatabaseService {
   }
 
   async authenticate(token: string): Promise<any> {
-    return this.client.authenticate(token);
+    const res = await this.client.authenticate(token);
+    this.authenticatedToken = token;
+    return res;
   }
 
   async invalidate(): Promise<void> {
+    this.authenticatedToken = null;
     return this.client.invalidate();
   }
 }

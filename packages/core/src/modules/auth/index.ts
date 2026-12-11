@@ -153,8 +153,11 @@ export class AuthService<S extends SchemaStructure> {
   ) {}
 
   async init() {
-    await this.check();
+    // First: boot starts registrations, LIVE and the outbox drain as soon as
+    // the socket is up, before this check answers, and a refusal of one of
+    // them must already find the watcher.
     this.watchSession();
+    await this.check(undefined, { skipIfAuthenticated: true });
   }
 
   /**
@@ -484,6 +487,18 @@ export class AuthService<S extends SchemaStructure> {
    *
    * Returns the restored user id, or null when there is no usable token.
    */
+  /**
+   * Hand the cached token to the transport, and nothing else: no user, no
+   * listeners. Lets boot open and authenticate the socket while the local
+   * store is still opening. Announcing the session that early would start an
+   * account switch against a store that is not open yet, so that stays with
+   * {@link restoreSessionFromToken}, which follows with the same token.
+   */
+  async primeTransportToken(): Promise<void> {
+    const token = await this.persistenceClient.get<string>('sp00ky_auth_token');
+    if (token && decodeTokenClaims(token).userId) this.remote.setAuthToken(token);
+  }
+
   async restoreSessionFromToken(): Promise<string | null> {
     const token = await this.persistenceClient.get<string>('sp00ky_auth_token');
     if (!token) return null;
@@ -513,7 +528,7 @@ export class AuthService<S extends SchemaStructure> {
   /**
    * Check for existing session and validate
    */
-  async check(accessToken?: string) {
+  async check(accessToken?: string, opts?: { skipIfAuthenticated?: boolean }) {
     this.isLoading = true;
 
     let token: string | undefined;
@@ -536,9 +551,13 @@ export class AuthService<S extends SchemaStructure> {
 
       // Authenticate with the token, and record it for future connects so a
       // socket rebuilt from scratch reproduces this identity (see
-      // `RemoteDatabaseService.setAuthToken`).
+      // `RemoteDatabaseService.setAuthToken`). On boot `remote.connect()` has
+      // already authenticated the live socket with this exact token, so skip
+      // the duplicate round trip when asked.
       this.remote.setAuthToken(token);
-      await this.remote.getClient().authenticate(token);
+      if (!(opts?.skipIfAuthenticated && this.remote.isAuthenticatedWith?.(token))) {
+        await this.remote.getClient().authenticate(token);
+      }
       accepted = true;
 
       // Verify the session by fetching the full user record using $auth.id

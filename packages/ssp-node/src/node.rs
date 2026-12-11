@@ -29,6 +29,26 @@ use crate::status::SspStatus;
 
 mod ingest_batch;
 
+/// How long a cold `/view/register` waits for the edge publisher to commit its
+/// initial edges before it answers. The client reads the view back in the same
+/// request (`registerSelect`), right after this answer: without the wait that
+/// read always lost the race to the publisher and came back `materializing`,
+/// which cost a follow-up re-read. A view that fits one transaction commits in
+/// tens of milliseconds, well inside the bound. The wait holds the caller's
+/// `http::post` in SurrealDB and one of the client's remote slots, so it stays
+/// short and is skipped where it cannot pay off: see `waits_for_initial_publish`.
+const INITIAL_PUBLISH_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Whether a cold registration should wait for its initial publication. Not a
+/// view bigger than one transaction (it lands in several, slower than the
+/// bound), and not while the publication queue is short of room (the view sits
+/// behind other work and the wait would only pin the caller).
+fn waits_for_initial_publish(initial_state: &str, initial_row_count: i64, queue_has_room: bool) -> bool {
+    initial_state == "materializing"
+        && initial_row_count <= crate::edges::MAX_TX_STATEMENTS as i64
+        && queue_has_room
+}
+
 /// How long a registration holds the circuit read lock for one step of a first
 /// index build before it lets writers in; see the prewarm loop in
 /// `register_view_handler`.
@@ -2118,8 +2138,16 @@ impl SspNode {
         }
 
         stages.metadata_db_ms = metadata_start.elapsed().as_secs_f64() * 1000.0;
-        if let Some(ready) = publication_ready { ready.complete(); }
+        let published = publication_ready.map(crate::edges::PublicationReady::complete_and_track);
         self.record_registration_metrics(&data.plan.id, &data.shape, &index_uses, initial_row_count, stages, request_start).await;
+        if waits_for_initial_publish(initial_state, initial_row_count, self.edge_update_tx.has_room()) {
+            if let Some(done) = published {
+                tokio::select! {
+                    _ = done.wait() => {}
+                    _ = self.platform.scheduler.sleep(INITIAL_PUBLISH_WAIT) => {}
+                }
+            }
+        }
 
         Some(ok_json(Value::Null))
     }
@@ -3350,5 +3378,21 @@ pub async fn wipe_circuit_and_edges(
                 Err(e) => error!("Failed to enumerate edge tables on reset: {}", e),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod initial_publish_wait_tests {
+    use super::waits_for_initial_publish;
+    use crate::edges::MAX_TX_STATEMENTS;
+
+    #[test]
+    fn waits_only_for_a_one_transaction_view_with_room_in_the_queue() {
+        let one_tx = MAX_TX_STATEMENTS as i64;
+        assert!(waits_for_initial_publish("materializing", 3, true));
+        assert!(waits_for_initial_publish("materializing", one_tx, true));
+        assert!(!waits_for_initial_publish("ready", 3, true), "nothing to publish");
+        assert!(!waits_for_initial_publish("materializing", one_tx + 1, true), "several transactions");
+        assert!(!waits_for_initial_publish("materializing", 3, false), "a backed-up queue");
     }
 }

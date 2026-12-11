@@ -107,6 +107,8 @@ struct MockScheduler {
     /// Every arming with its deadline, in order.
     armed: Arc<Mutex<Vec<(TimerKind, u64)>>>,
     max_job_sleep: Option<Duration>,
+    /// Sleep for real instead of returning at once.
+    real_sleep: bool,
 }
 
 #[async_trait::async_trait]
@@ -116,7 +118,11 @@ impl Scheduler for MockScheduler {
         self.scheduled.lock().unwrap().push(kind);
     }
     async fn cancel(&self, _kind: &TimerKind) {}
-    async fn sleep(&self, _dur: Duration) {}
+    async fn sleep(&self, dur: Duration) {
+        if self.real_sleep {
+            tokio::time::sleep(dur).await;
+        }
+    }
     fn max_job_sleep(&self) -> Option<Duration> {
         self.max_job_sleep
     }
@@ -196,6 +202,8 @@ struct HarnessOpts {
     admin_password: Option<&'static str>,
     /// The scheduler's `max_job_sleep` (a Durable Object's cap).
     max_job_sleep: Option<Duration>,
+    /// The scheduler sleeps for real (default: every sleep returns at once).
+    real_sleep: bool,
 }
 
 impl Default for HarnessOpts {
@@ -214,6 +222,7 @@ impl Default for HarnessOpts {
             guests: false,
             admin_password: None,
             max_job_sleep: None,
+            real_sleep: false,
         }
     }
 }
@@ -274,6 +283,7 @@ async fn build(opts: HarnessOpts) -> Harness {
             scheduled: Arc::clone(&scheduled),
             armed: Arc::clone(&armed),
             max_job_sleep: opts.max_job_sleep,
+            real_sleep: opts.real_sleep,
         }),
         spawner: Arc::new(MockSpawner),
         telemetry: Arc::new(MockTelemetry { gauge: Arc::clone(&telemetry_gauge) }),
@@ -991,6 +1001,35 @@ async fn ingest_steps_circuit_for_registered_view() {
     // The view's window now contains the row.
     let dbg = h.node.route(authed(Method::Get, "/debug/view/v1", Value::Null)).await.unwrap();
     assert_eq!(json_of(&dbg)["cache_size"].as_u64(), Some(1), "circuit stepped: {:?}", json_of(&dbg));
+}
+
+// A cold registration answers only once its initial edges are committed, so
+// the read-back the client bundles into the same request (`registerSelect`)
+// finds the view `ready` with its edges, instead of `materializing` and a
+// follow-up re-read.
+#[tokio::test]
+async fn a_small_cold_registration_answers_after_its_edges_are_committed() {
+    // A real sleep: an instant one would end the bounded wait before the
+    // publisher had a chance to run.
+    let h = build(HarnessOpts { real_sleep: true, ..Default::default() }).await;
+    {
+        let mut c = h.node.processor.write().await;
+        c.set_permission("thread", "true");
+    }
+    let ingest = json!({ "table": "thread", "op": "CREATE", "id": "thread:1", "record": { "title": "hi" } });
+    assert_eq!(h.node.route(authed(Method::Post, "/ingest", ingest)).await.unwrap().status, 200);
+
+    let reg = json!({ "id": "v1", "surql": "SELECT * FROM thread", "clientId": "c1", "ttl": "30m", "lastActiveAt": "2024-01-01T00:00:00Z" });
+    assert_eq!(h.node.route(authed(Method::Post, "/view/register", reg)).await.unwrap().status, 200);
+
+    // Read straight after the answer, as the client's bundled read-back does.
+    let mut res = h
+        .raw_db
+        .query("SELECT VALUE state FROM _00_query")
+        .await
+        .unwrap();
+    let states: Vec<String> = res.take(0).unwrap();
+    assert_eq!(states, vec!["ready".to_string()], "the row was flipped before the answer");
 }
 
 // One query must occupy ONE circuit slot however its id was spelled.

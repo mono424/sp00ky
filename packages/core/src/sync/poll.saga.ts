@@ -13,13 +13,20 @@ import { listRefPollDelayMs } from './policy';
  * coasts up to the cap while quiet. With no queries it probes connectivity.
  */
 export function* pollTick(env: SagaEnv): Saga<void> {
-  const [hashes, streak, acked] = (yield fx.state.read((s) => [activeHashes(s), s.sync.pollIdleStreak, hasAckedWrites(s)])) as [
-    string[],
-    number,
-    boolean,
-  ];
+  const [hashes, streak, acked, booting] = (yield fx.state.read((s) => [
+    activeHashes(s),
+    s.sync.pollIdleStreak,
+    hasAckedWrites(s),
+    s.sync.health.connection !== 'connected' && !s.sync.health.everConnected,
+  ])) as [string[], number, boolean, boolean];
   let changed = false;
-  if (hashes.length === 0) {
+  if (hashes.length === 0 && booting && streak === 0) {
+    // The first tick of a page that has never had a socket (an early election
+    // at boot, before the handshake ends) has nothing to read: its probe would
+    // wait for the connect, then take a remote slot from the first
+    // registrations. Skip that one only. The next tick probes as before, so an
+    // idle page that cannot connect still turns degraded.
+  } else if (hashes.length === 0) {
     try {
       yield fx.remote.query('RETURN true', undefined, env.remoteTimeoutMs, 'low');
       yield fx.dispatch({ type: 'SyncOutcome', ok: true });

@@ -177,6 +177,13 @@ export interface ClientState {
   readonly dirty: ReadonlySet<QueryHash>;
   /** Queries whose server membership must be re-read. */
   readonly membershipDirty: ReadonlySet<QueryHash>;
+  /**
+   * When the pending `'membership'` timer fires (epoch ms), or `null` when none
+   * is pending. Past while its read runs, so an arm in that window waits for
+   * the read's own tail instead of queueing a second read. Arms only ever pull
+   * it earlier: see `armMembershipRead`.
+   */
+  readonly membershipDueAt: number | null;
   readonly sync: SyncSlice;
 }
 
@@ -221,6 +228,7 @@ export function emptyState(init: { tabId: string }): ClientState {
     failedCount: 0,
     dirty: new Set(),
     membershipDirty: new Set(),
+    membershipDueAt: null,
     sync: {
       health: initialHealth(),
       consecutiveFailures: 0,

@@ -442,6 +442,38 @@ fn work_operations(work: &PublicationWork) -> usize {
         .map(|d| d.additions.len() + d.removals.len() + d.updates.len() + d.subquery_items.len() + usize::from(d.initial))
         .sum::<usize>()
 }
+/// Signalled once a queued [`PublicationWork`] item finishes (or is dropped as
+/// obsolete/canceled). Lets a cold registration wait briefly for its initial
+/// edges to commit so the client's bundled read-back sees `state = 'ready'`
+/// without a follow-up round trip.
+#[derive(Clone)]
+pub struct PublicationDone {
+    flag: Arc<std::sync::atomic::AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+}
+impl PublicationDone {
+    fn new() -> Self {
+        Self {
+            flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            notify: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+    fn mark(&self) {
+        self.flag.store(true, std::sync::atomic::Ordering::Release);
+        self.notify.notify_waiters();
+    }
+    pub async fn wait(&self) {
+        loop {
+            let notified = self.notify.notified();
+            let mut notified = std::pin::pin!(notified);
+            notified.as_mut().enable();
+            if self.flag.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
 struct PublicationWork {
     permit: Arc<PublicationPermit>,
     deltas: Vec<ViewDelta>,
@@ -452,6 +484,7 @@ struct PublicationWork {
     source_cancel: Arc<tokio::sync::Notify>,
     cleanup: Vec<PublicationCleanup>,
     ready: Arc<std::sync::atomic::AtomicU8>,
+    done: PublicationDone,
     retry_at: Option<web_time::Instant>,
     /// Rounds in a row, on its own, in which the database refused this
     /// item's cleanup.
@@ -461,13 +494,17 @@ struct PublicationWork {
     solo: bool,
 }
 impl Drop for PublicationWork {
-    fn drop(&mut self) { self.source_cancel.notify_one(); }
+    fn drop(&mut self) {
+        self.source_cancel.notify_one();
+        self.done.mark();
+    }
 }
 /// Registration metadata must exist before its initial publication can run.
 /// A dropped handler cancels its slot and invalidates dependent queued work.
 pub struct PublicationReady {
     publisher: EdgePublisher,
     ready: Arc<std::sync::atomic::AtomicU8>,
+    done: PublicationDone,
     epochs: HashMap<String, u64>,
     generation: u64,
     complete: bool,
@@ -478,10 +515,14 @@ impl PublicationReady {
         state.generation == self.generation && self.epochs.iter().all(|(id, epoch)|
             state.epochs.get(id).copied().unwrap_or(0) == *epoch)
     }
-    pub fn complete(mut self) {
+    pub fn complete(self) {
+        let _ = self.complete_and_track();
+    }
+    pub fn complete_and_track(mut self) -> PublicationDone {
         self.complete = true;
         self.ready.store(1, std::sync::atomic::Ordering::Release);
         self.publisher.0.wake.notify_one();
+        self.done.clone()
     }
 }
 impl Drop for PublicationReady {
@@ -764,16 +805,17 @@ impl EdgePublisher {
             stats.views = views;
         }
         let generation = permit.generation;
+        let done = PublicationDone::new();
         state.queue.push_back(PublicationWork { permit: Arc::new(permit), deltas, versions: CapturedVersions(versions), epochs: epochs.clone(),
             source_ready: Arc::new(std::sync::atomic::AtomicBool::new(source.is_none())),
-            source_cancel: Arc::new(tokio::sync::Notify::new()), source, cleanup, ready: ready.clone(), retry_at: None,
+            source_cancel: Arc::new(tokio::sync::Notify::new()), source, cleanup, ready: ready.clone(), done: done.clone(), retry_at: None,
             cleanup_strikes: 0, solo: false });
         drop(state);
         self.0.wake.notify_one();
         if let Some(telemetry) = self.0.telemetry.get() {
             telemetry.histogram_ms("edge_lock_hold", capture_started.elapsed().as_secs_f64() * 1000.0);
         }
-        metadata_pending.then(|| PublicationReady { publisher: self.clone(), ready, epochs, generation, complete: false })
+        metadata_pending.then(|| PublicationReady { publisher: self.clone(), ready, done, epochs, generation, complete: false })
     }
     pub fn snapshot(&self) -> ssp_protocol::PublicationMetrics {
         let state = self.0.state.lock().unwrap();

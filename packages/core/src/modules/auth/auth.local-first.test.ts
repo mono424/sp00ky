@@ -32,6 +32,30 @@ function makeAuth(opts: { token?: string | null; query?: any; authenticate?: any
   return { auth: new AuthService({} as any, remote, persistence, silentLogger()), remote, persistence, store };
 }
 
+describe('primeTransportToken', () => {
+  it('hands a cached token to the transport and announces nothing', async () => {
+    const token = jwt({ AC: 'account', ID: 'user:abc' });
+    const { auth, remote } = makeAuth({ token });
+    const seen: (string | null)[] = [];
+    auth.subscribe((uid) => seen.push(uid), { immediate: false });
+
+    await auth.primeTransportToken();
+
+    expect(remote.setAuthToken).toHaveBeenCalledWith(token);
+    expect(auth.isAuthenticated).toBe(false);
+    expect(seen).toEqual([]);
+  });
+
+  it('leaves the transport alone without a usable token', async () => {
+    const none = makeAuth();
+    await none.auth.primeTransportToken();
+    expect(none.remote.setAuthToken).not.toHaveBeenCalled();
+    const noId = makeAuth({ token: jwt({ AC: 'account' }) });
+    await noId.auth.primeTransportToken();
+    expect(noId.remote.setAuthToken).not.toHaveBeenCalled();
+  });
+});
+
 describe('restoreSessionFromToken', () => {
   it('restores the session from the cached token with NO network', async () => {
     const { auth, remote } = makeAuth({ token: jwt({ AC: 'account', ID: 'user:abc' }) });

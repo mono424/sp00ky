@@ -625,15 +625,21 @@ describe('SqliteCacheEngine circuit snapshot + scanVersions', () => {
     expect(snap?.meta).toEqual({ formatVersion: 1, schemaHash: 'h', savedAt: 5 });
   });
 
-  it('scans (id, rv) per table and reads a missing table as empty', async () => {
+  it('scans (id, rv) per table in batched UNION ALL queries and reads a missing table as empty', async () => {
     const engine = new SqliteCacheEngine({ namespace: 'n', database: 'd' } as any, makeLogger());
+    let execCalls = 0;
     stubTransport(engine, (type: string, payload: any) => {
       if (type === 'open') return { persisted: true };
       if (type === 'exec') {
-        if (String(payload.sql).includes('"thing"')) {
-          return { rows: [{ id: 'thing:a', rv: 3 }, { id: 'thing:b', rv: null }] };
+        execCalls++;
+        const sql = String(payload.sql);
+        if (sql.includes('sqlite_master')) {
+          return { rows: [{ name: 'thing' }] };
         }
-        throw new Error('no such table');
+        if (sql.includes('"thing"')) {
+          return { rows: [{ t: 'thing', id: 'thing:a', rv: 3 }, { t: 'thing', id: 'thing:b', rv: null }] };
+        }
+        throw new Error(`unexpected sql: ${sql}`);
       }
       return {};
     });
@@ -645,5 +651,6 @@ describe('SqliteCacheEngine circuit snapshot + scanVersions', () => {
       ],
       ghost: [],
     });
+    expect(execCalls).toBe(2);
   });
 });

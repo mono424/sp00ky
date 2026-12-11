@@ -79,6 +79,19 @@ describe('needed / planFetch / settled', () => {
     expect(S.neededChildren(s, 'missing')).toEqual([]);
     expect(S.neededChildren(R.setVersions([['child:1', 2]])(s), 'b')).toEqual([]);
   });
+  it('planFetch prioritizes foreground subscribed cold queries ahead of background preloads', () => {
+    const s = buildState([
+      e('preload', { subscribers: 0, lifecycle: live, remoteArray: [['thing:1', 1], ['thing:2', 1]] }),
+      e('fg', { subscribers: 1, lifecycle: { ...live, answered: false }, remoteArray: [['thing:9', 1]] }),
+    ]);
+    const first = S.planFetch(s);
+    expect(first.hashes).toEqual(['fg']);
+    expect(first.chunks).toEqual([['thing:9']]);
+    // Once foreground bodies land, the next pass picks up the preload bodies.
+    const next = S.planFetch(R.setVersions([['thing:9', 1]])(s));
+    expect(next.hashes).toEqual(['preload']);
+    expect(next.chunks).toEqual([['thing:1', 'thing:2']]);
+  });
   it('settled requires live, complete, clean, notified', () => {
     const base = e('a', { lifecycle: { ...live, notified: true }, remoteArray: [['thing:1', 1]] });
     const s = { ...buildState([base], R.setVersions([['thing:1', 1]])), dirty: new Set<string>() };

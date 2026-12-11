@@ -10,9 +10,16 @@ import { deltaOfEdge } from '../utils/edges';
 
 const env = defaultEnv({ tables: [] } as any);
 
+// A restored session: boot sets the salt together with the user.
+const booted = () => R.setIdentity({ sessionId: 'salt-1' })(buildState());
+
 describe('liveStart', () => {
+  it('waits for boot to restore the session', async () => {
+    const out = await runPure(liveStart(env), { state: { ...buildState(), userId: 'user:abc' } });
+    expect(out.log.filter((e) => e.kind === 'remote.live')).toHaveLength(0);
+  });
   it('subscribes on the session table and records the uuid; no-op when already on it; followers never subscribe', async () => {
-    const out = await runPure(liveStart(env), { state: { ...buildState(), userId: 'user:abc' }, handlers: { 'remote.live': (e: any) => `uuid-${e.table}` } });
+    const out = await runPure(liveStart(env), { state: { ...booted(), userId: 'user:abc' }, handlers: { 'remote.live': (e: any) => `uuid-${e.table}` } });
     expect(out.state.sync).toMatchObject({ liveUuid: 'uuid-_00_list_ref_user_abc', liveTable: '_00_list_ref_user_abc' });
     const same = await runPure(liveStart(env), { state: out.state });
     expect(same.log.filter((e) => e.kind === 'remote.live')).toHaveLength(0);
@@ -20,7 +27,7 @@ describe('liveStart', () => {
     expect(follower.log.filter((e) => e.kind === 'remote.live')).toHaveLength(0);
   });
   it('kills the previous subscription when connected (ignoring kill errors), tolerates a failing subscribe', async () => {
-    const prev = R.compose(R.patchSync({ liveUuid: 'old', liveTable: '_00_list_ref' }), R.setConnection('connected'))({ ...buildState(), userId: 'user:x' });
+    const prev = R.compose(R.patchSync({ liveUuid: 'old', liveTable: '_00_list_ref' }), R.setConnection('connected'))({ ...booted(), userId: 'user:x' });
     const killed: string[] = [];
     const out = await runPure(liveStart(env), {
       state: prev,
@@ -37,7 +44,7 @@ describe('liveStart', () => {
     const clean = await runPure(liveStart(env), { state: prev, handlers: { 'remote.kill': () => undefined, 'remote.live': () => 'new2' } });
     expect(clean.state.sync.liveUuid).toBe('new2');
     expect(clean.emitted).toEqual([]);
-    const offline = R.patchSync({ liveUuid: 'old', liveTable: '_00_list_ref' })({ ...buildState(), userId: 'user:x' });
+    const offline = R.patchSync({ liveUuid: 'old', liveTable: '_00_list_ref' })({ ...booted(), userId: 'user:x' });
     const noKill = await runPure(liveStart(env), {
       state: offline,
       handlers: {

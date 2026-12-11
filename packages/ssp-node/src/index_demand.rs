@@ -1,273 +1,25 @@
-//! When each secondary index is wanted, learned from the registrations that
-//! read it, so an SSP keeps an index warm in the hours it is needed instead
-//! of building it inside the first registration after it was released.
-//!
-//! Every registration (a new view or a join) notes the indexes its graph
-//! reads in the hour of the week it arrived ([`IndexDemand::note`]), and the
-//! SSP notes how long it served in each hour of the week
-//! ([`IndexDemand::tick`]). Both decay by half every [`HALF_LIFE`], so the
-//! ratio is the recent registrations per served hour in that hour of the
-//! week: a rate that does not depend on how long the SSP has been counting.
-//!
-//! An index is warm ([`DemandProfile::warm_at`]):
-//! - always, when its rate over the whole week reaches [`WARM_RATE`];
-//! - in an hour of the week whose own rate reaches it, from [`LEAD`] before
-//!   that hour starts to its end (a nightly report, a weekday standup).
-//!
-//! The serving SSP pins what is warm now and builds what is missing a short
-//! step at a time ([`keep_warm`]); an index that leaves the warm set gets
-//! the usual idle grace from its last reader. The profile rides in the
-//! SSP's index record ([`crate::index_memory::SspIndexRecord::demand`]), so
-//! the SSP that replaces it starts from what this one learned.
+//! The SSP side of [`ssp_protocol::index_demand`]: the profile one process
+//! counts ([`IndexDemand`]: registrations from the registration path, served
+//! time from the index loop), where it starts from ([`inherited`]) and the
+//! warm keeper ([`keep_warm`]): the serving SSP pins what is warm now and
+//! builds what is missing a short step at a time; an index that leaves the
+//! warm set gets the usual idle grace from its last reader. The profile
+//! rides in the SSP's index record
+//! ([`crate::index_memory::SspIndexRecord::demand`]).
 
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
 use ssp::circuit::Circuit;
 use tokio::sync::RwLock;
 
+pub use ssp_protocol::index_demand::*;
+
 use crate::index_memory::{Lineage, PrebuildReport, Selection, SspIndexRecord, Wanted};
-
-/// Buckets of a profile: hours of the week, Monday 00:00 UTC first.
-pub const WEEK_HOURS: usize = 168;
-
-/// Counts lose half their weight this often: a habit that stopped fades out
-/// in a few weeks, a new one shows within days.
-pub const HALF_LIFE: Duration = Duration::from_secs(14 * 24 * 3600);
-
-/// Registrations per served hour that make an index warm: one every two
-/// hours on average.
-pub const WARM_RATE: f64 = 0.5;
-
-/// How long before a warm hour starts its indexes are built: on a large
-/// table a build takes seconds, and the first registration should not wait.
-pub const LEAD: Duration = Duration::from_secs(10 * 60);
-
-/// An hour of the week served for less than this (decayed) says nothing yet.
-const MIN_OBSERVED_HOURS: f64 = 0.5;
-
-/// Served hours a profile needs before its whole-week rate counts.
-const MIN_OBSERVED_WEEK_HOURS: f64 = 24.0;
 
 /// Time between two ticks counts as served only when it is this short: a
 /// gap means the SSP was down, a standby, or not ticking.
 const MAX_TICK_GAP: Duration = Duration::from_secs(5 * 60);
-
-/// An index whose decayed registrations fell below this is forgotten.
-const FORGET_BELOW: f64 = 0.01;
-
-const HOUR_MS: u64 = 3_600_000;
-
-/// The hour of the week `ms` (epoch milliseconds, UTC) falls in, Monday
-/// 00:00 = 0. 1970-01-01 was a Thursday.
-pub fn hour_of_week(ms: u64) -> usize {
-    let hours = ms / HOUR_MS;
-    let weekday = (hours / 24 + 3) % 7;
-    (weekday * 24 + hours % 24) as usize
-}
-
-/// Decayed registrations that read one index, per hour of the week.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct IndexCounts {
-    pub table: String,
-    pub name: String,
-    pub registrations: Vec<f64>,
-}
-
-/// What an SSP learned about when its indexes are wanted. Stored with its
-/// index record; see the module docs.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct DemandProfile {
-    /// Epoch milliseconds the counts are decayed to.
-    pub at_ms: u64,
-    /// Hours served in each hour of the week, decayed. Empty until the first.
-    #[serde(default)]
-    pub observed: Vec<f64>,
-    /// Sorted by (table, name).
-    #[serde(default)]
-    pub indexes: Vec<IndexCounts>,
-}
-
-/// Why an index is warm.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Warmth {
-    /// Its rate over the whole week reaches [`WARM_RATE`].
-    Always,
-    /// Only in its busy hours: this many of the week's.
-    Periodic { hours: usize },
-}
-
-/// One index [`DemandProfile::warm_at`] wants built now.
-#[derive(Debug, Clone, PartialEq)]
-pub struct WarmIndex {
-    pub table: String,
-    pub name: String,
-    /// Registrations per served hour now (or in the hour [`LEAD`] ahead).
-    pub rate: f64,
-    pub warmth: Warmth,
-}
-
-impl WarmIndex {
-    pub fn label(&self) -> String {
-        let why = match self.warmth {
-            Warmth::Always => "always".to_string(),
-            Warmth::Periodic { hours } => format!("periodic {hours}h/week"),
-        };
-        format!("{}.{} ({why}, {:.1}/h)", self.table, self.name, self.rate)
-    }
-}
-
-impl DemandProfile {
-    /// Whether it holds nothing learned yet.
-    pub fn is_empty(&self) -> bool {
-        self.indexes.is_empty() && self.observed.iter().all(|h| *h == 0.0)
-    }
-
-    /// Hours served over the whole week, decayed.
-    pub fn observed_hours(&self) -> f64 {
-        self.observed.iter().sum()
-    }
-
-    /// Drop what does not read as a profile (a bucket list of another
-    /// length): a record from a later layout is ignored, not misread.
-    fn sanitized(mut self) -> Self {
-        if self.observed.len() != WEEK_HOURS {
-            self.observed = vec![0.0; WEEK_HOURS];
-        }
-        self.indexes.retain(|counts| counts.registrations.len() == WEEK_HOURS);
-        self.indexes.sort_by(|a, b| (&a.table, &a.name).cmp(&(&b.table, &b.name)));
-        self.indexes.dedup_by(|a, b| a.table == b.table && a.name == b.name);
-        self
-    }
-
-    /// Age every count to `now_ms`. Never goes back in time.
-    fn decay_to(&mut self, now_ms: u64) {
-        if self.observed.len() != WEEK_HOURS {
-            self.observed = vec![0.0; WEEK_HOURS];
-        }
-        if self.at_ms == 0 {
-            self.at_ms = now_ms;
-            return;
-        }
-        if now_ms <= self.at_ms {
-            return;
-        }
-        let factor = 0.5f64.powf((now_ms - self.at_ms) as f64 / HALF_LIFE.as_millis() as f64);
-        self.at_ms = now_ms;
-        for hour in &mut self.observed {
-            *hour *= factor;
-        }
-        for counts in &mut self.indexes {
-            for hour in &mut counts.registrations {
-                *hour *= factor;
-            }
-        }
-        self.indexes.retain(|counts| counts.registrations.iter().sum::<f64>() >= FORGET_BELOW);
-    }
-
-    /// Count `[from_ms, to_ms)` as served.
-    pub fn observe(&mut self, from_ms: u64, to_ms: u64) {
-        self.decay_to(to_ms);
-        let mut at = from_ms;
-        while at < to_ms {
-            let hour_end = (at / HOUR_MS + 1) * HOUR_MS;
-            let until = hour_end.min(to_ms);
-            self.observed[hour_of_week(at)] += (until - at) as f64 / HOUR_MS as f64;
-            at = until;
-        }
-    }
-
-    /// Count one registration at `now_ms` that reads `uses` (table, index).
-    pub fn note<'a>(&mut self, uses: impl IntoIterator<Item = &'a (String, String)>, now_ms: u64) {
-        self.decay_to(now_ms);
-        let hour = hour_of_week(now_ms);
-        let uses: BTreeSet<&(String, String)> = uses.into_iter().collect();
-        for (table, name) in uses {
-            let at = match self.indexes.binary_search_by(|c| (c.table.as_str(), c.name.as_str()).cmp(&(table, name))) {
-                Ok(at) => at,
-                Err(at) => {
-                    self.indexes.insert(at, IndexCounts {
-                        table: table.clone(),
-                        name: name.clone(),
-                        registrations: vec![0.0; WEEK_HOURS],
-                    });
-                    at
-                }
-            };
-            self.indexes[at].registrations[hour] += 1.0;
-        }
-    }
-
-    /// Add `other` to this one, both aged to the later of the two.
-    pub fn absorb(&mut self, other: DemandProfile) {
-        let mut other = other.sanitized();
-        let at = self.at_ms.max(other.at_ms);
-        self.decay_to(at);
-        other.decay_to(at);
-        for (mine, theirs) in self.observed.iter_mut().zip(&other.observed) {
-            *mine += theirs;
-        }
-        for counts in other.indexes {
-            match self.indexes.binary_search_by(|c| (&c.table, &c.name).cmp(&(&counts.table, &counts.name))) {
-                Ok(at) => {
-                    for (mine, theirs) in self.indexes[at].registrations.iter_mut().zip(&counts.registrations) {
-                        *mine += theirs;
-                    }
-                }
-                Err(at) => self.indexes.insert(at, counts),
-            }
-        }
-    }
-
-    fn hour_rate(&self, counts: &IndexCounts, hour: usize) -> Option<f64> {
-        let observed = *self.observed.get(hour)?;
-        (observed >= MIN_OBSERVED_HOURS).then(|| counts.registrations[hour] / observed)
-    }
-
-    fn week_rate(&self, counts: &IndexCounts) -> Option<f64> {
-        let observed = self.observed_hours();
-        (observed >= MIN_OBSERVED_WEEK_HOURS).then(|| counts.registrations.iter().sum::<f64>() / observed)
-    }
-
-    /// The indexes wanted at `now_ms` (see the module docs), busiest first.
-    pub fn warm_at(&self, now_ms: u64) -> Vec<WarmIndex> {
-        if self.observed.len() != WEEK_HOURS {
-            return Vec::new();
-        }
-        let hours = [hour_of_week(now_ms), hour_of_week(now_ms + LEAD.as_millis() as u64)];
-        let mut warm: Vec<WarmIndex> = self
-            .indexes
-            .iter()
-            .filter_map(|counts| {
-                let now = hours.iter().filter_map(|h| self.hour_rate(counts, *h)).fold(0.0, f64::max);
-                let week = self.week_rate(counts).unwrap_or(0.0);
-                let warmth = if week >= WARM_RATE {
-                    Warmth::Always
-                } else if now >= WARM_RATE {
-                    let hours = (0..WEEK_HOURS).filter(|h| self.hour_rate(counts, *h).is_some_and(|r| r >= WARM_RATE)).count();
-                    Warmth::Periodic { hours }
-                } else {
-                    return None;
-                };
-                Some(WarmIndex { table: counts.table.clone(), name: counts.name.clone(), rate: now.max(week), warmth })
-            })
-            .collect();
-        warm.sort_by(|a, b| b.rate.total_cmp(&a.rate).then_with(|| (&a.table, &a.name).cmp(&(&b.table, &b.name))));
-        warm
-    }
-
-    /// Rounded for storage: three decimals is a thousandth of a registration.
-    fn rounded(mut self) -> Self {
-        let round = |v: &mut f64| *v = (*v * 1000.0).round() / 1000.0;
-        self.observed.iter_mut().for_each(round);
-        for counts in &mut self.indexes {
-            counts.registrations.iter_mut().for_each(round);
-        }
-        self
-    }
-}
 
 /// The profile to start from: the newest one this SSP's own line wrote
 /// (itself, the SSP it replaces, its slot), else the one that served the
@@ -472,82 +224,9 @@ mod tests {
 
     /// Monday 2026-12-07 00:00 UTC.
     const MONDAY: u64 = 1_796_601_600_000;
-    const WEEK_MS: u64 = 7 * 24 * HOUR_MS;
 
     fn uses(names: &[&str]) -> Vec<(String, String)> {
         names.iter().map(|n| ("game".to_string(), n.to_string())).collect()
-    }
-
-    fn warm_names(profile: &DemandProfile, at: u64) -> Vec<String> {
-        profile.warm_at(at).into_iter().map(|w| w.name).collect()
-    }
-
-    #[test]
-    fn hours_of_the_week_start_monday_utc() {
-        assert_eq!(hour_of_week(MONDAY), 0);
-        assert_eq!(hour_of_week(MONDAY + 3 * HOUR_MS + 59 * 60_000), 3);
-        assert_eq!(hour_of_week(MONDAY + WEEK_MS - 1), WEEK_HOURS - 1);
-        assert_eq!(hour_of_week(MONDAY + WEEK_MS), 0);
-        // 1970-01-01 00:00 was a Thursday.
-        assert_eq!(hour_of_week(0), 3 * 24);
-    }
-
-    #[test]
-    fn a_busy_index_is_always_warm_a_nightly_one_only_around_its_hour() {
-        let mut profile = DemandProfile { at_ms: MONDAY, ..Default::default() };
-        for day in 0..21 {
-            let midnight = MONDAY + day * 24 * HOUR_MS;
-            profile.observe(midnight, midnight + 24 * HOUR_MS);
-            // The home list: a registration every hour, every day.
-            for hour in 0..24 {
-                profile.note(&uses(&["home"]), midnight + hour * HOUR_MS + 30 * 60_000);
-            }
-            // A 03:00 report, every day.
-            profile.note(&uses(&["report"]), midnight + 3 * HOUR_MS + 2 * 60_000);
-            // Opened every third day, at a different hour each time.
-            if day % 3 == 0 {
-                profile.note(&uses(&["rare"]), midnight + (day % 24) * HOUR_MS);
-            }
-        }
-        let thursday = MONDAY + 3 * WEEK_MS + 3 * 24 * HOUR_MS;
-        let set = |names: Vec<String>| names.into_iter().collect::<BTreeSet<_>>();
-        assert_eq!(warm_names(&profile, thursday + 12 * HOUR_MS), vec!["home"]);
-        assert_eq!(
-            set(warm_names(&profile, thursday + 2 * HOUR_MS + 55 * 60_000)),
-            set(vec!["home".into(), "report".into()]),
-            "built ahead of 03:00",
-        );
-        let at_three = profile.warm_at(thursday + 3 * HOUR_MS + 30 * 60_000);
-        let report = at_three.iter().find(|w| w.name == "report").expect("warm during its hour");
-        assert_eq!(report.warmth, Warmth::Periodic { hours: 7 });
-        assert_eq!(at_three.iter().find(|w| w.name == "home").unwrap().warmth, Warmth::Always);
-        assert_eq!(warm_names(&profile, thursday + 4 * HOUR_MS + 30 * 60_000), vec!["home"], "cold after");
-        assert!((0..WEEK_HOURS as u64).all(|h| !warm_names(&profile, MONDAY + 3 * WEEK_MS + h * HOUR_MS).contains(&"rare".to_string())));
-    }
-
-    #[test]
-    fn an_hour_not_served_yet_says_nothing() {
-        let mut profile = DemandProfile::default();
-        profile.at_ms = MONDAY;
-        profile.observe(MONDAY, MONDAY + 2 * HOUR_MS);
-        profile.note(&uses(&["a"]), MONDAY + 3 * HOUR_MS);
-        assert!(profile.warm_at(MONDAY + 3 * HOUR_MS).is_empty(), "03:00 was never served");
-        profile.note(&uses(&["a"]), MONDAY + HOUR_MS);
-        assert_eq!(warm_names(&profile, MONDAY + HOUR_MS), vec!["a"]);
-        assert!(profile.warm_at(MONDAY + 30 * 60_000).is_empty(), "00:00 served, no demand; 10 min lead does not reach 01:00");
-        assert_eq!(warm_names(&profile, MONDAY + 55 * 60_000), vec!["a"], "within the lead of 01:00");
-    }
-
-    #[test]
-    fn counts_halve_every_half_life_and_fade_out() {
-        let mut profile = DemandProfile::default();
-        profile.note(&uses(&["a"]), MONDAY);
-        profile.note(&uses(&["a", "a"]), MONDAY);
-        assert_eq!(profile.indexes[0].registrations[0], 2.0, "one per registration, not per use");
-        profile.decay_to(MONDAY + HALF_LIFE.as_millis() as u64);
-        assert!((profile.indexes[0].registrations[0] - 1.0).abs() < 1e-9);
-        profile.decay_to(MONDAY + 10 * HALF_LIFE.as_millis() as u64);
-        assert!(profile.indexes.is_empty(), "forgotten");
     }
 
     #[test]
@@ -595,14 +274,5 @@ mod tests {
         let now = demand.snapshot(MONDAY).unwrap();
         assert!((now.observed_hours() - 20.0).abs() < 1e-3);
         assert_eq!(now.indexes.len(), 1, "kept what it counted itself");
-    }
-
-    #[test]
-    fn a_profile_of_another_layout_is_ignored() {
-        let mut odd = DemandProfile { at_ms: MONDAY, observed: vec![1.0; 24], indexes: Vec::new() };
-        odd.indexes.push(IndexCounts { table: "t".into(), name: "i".into(), registrations: vec![1.0; 24] });
-        let mut profile = DemandProfile::default();
-        profile.absorb(odd);
-        assert!(profile.is_empty());
     }
 }

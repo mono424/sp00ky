@@ -7591,3 +7591,196 @@ a.bt-box:hover .bt-go { color: var(--accent-strong) !important; }
 .sk-t { display: inline-block; width: 100%; height: 0.72em; vertical-align: top; margin-top: 0.22em; border-radius: 3px !important; }
 .sk-b { display: block; width: 100%; height: 120px; border-radius: 4px !important; }
 .sk-w + .sk-w { margin-left: 0.6em; }
+
+/* ---- warm-up: when each index is wanted (routes/Warmup) ------------ */
+
+/* pinned: kept built because demand wants it now */
+.fx-sq.pin {
+  background: var(--accent-strong);
+}
+
+.wu-name {
+  font: 500 12px var(--mono);
+  letter-spacing: 0.01em;
+  text-transform: none;
+  color: var(--ink);
+}
+
+.wu-table {
+  color: var(--ink-faint);
+}
+
+/* a row per day, a column per hour */
+.wu-grid {
+  display: grid;
+  grid-template-columns: 34px repeat(24, minmax(0, 1fr));
+  gap: 3px;
+  align-items: center;
+}
+
+.wu-hour {
+  padding-bottom: 2px;
+  font-size: 9.5px;
+  letter-spacing: 0.04em;
+  color: var(--ink-ghost);
+}
+
+.wu-day {
+  font-size: 9.5px;
+}
+
+.wu-c {
+  display: block;
+  height: 18px;
+  background: rgba(255, 255, 255, calc(0.04 + var(--t, 0) * 0.16));
+}
+
+.wu-c.warm {
+  background: rgba(156, 165, 211, calc(0.32 + var(--t, 0) * 0.68));
+}
+
+/* an hour the SSP has not served long enough to say anything about */
+.wu-c.none {
+  background: repeating-linear-gradient(135deg, rgba(255, 255, 255, 0.07) 0 1px, transparent 1px 4px);
+}
+
+.wu-c.now {
+  outline: 1px solid var(--accent-strong);
+  outline-offset: 1px;
+}
+
+.wu-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 22px;
+  margin-top: 18px;
+}
+
+.wu-key {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.wu-key .wu-c {
+  width: 11px;
+  height: 11px;
+}
+
+.wu-key .wu-c + .wu-c {
+  margin-left: -3px;
+}
+
+.wu-key .wu-c.now {
+  background: transparent;
+}
+
+.wu-facts {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 12px 18px;
+  align-items: baseline;
+  margin: 0;
+}
+
+.wu-facts dd {
+  min-width: 0;
+  margin: 0;
+  font: 12px var(--mono);
+  color: var(--ink-dim);
+}
+
+.wu-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.wu-fields {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.wu-list .wu-c-warm {
+  width: 120px;
+}
+
+.wu-list .wu-c-week {
+  width: 360px;
+}
+
+.wu-list .wu-c-rate {
+  width: 84px;
+}
+
+.wu-list .wu-c-state {
+  width: 150px;
+}
+
+.wu-list .wu-c-size {
+  width: 84px;
+}
+
+.wu-list tr.pick {
+  cursor: pointer;
+}
+
+.wu-list tr.pick:hover td {
+  background: var(--bg-hover);
+}
+
+.wu-list tr.on td {
+  background: rgba(156, 165, 211, 0.06);
+}
+
+.wu-list tr.on td:first-child {
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+/* an index's week in a line, a bar an hour */
+.wu-strip {
+  display: block;
+  width: 100%;
+  height: 14px;
+}
+
+.wu-strip rect.none {
+  fill: rgba(255, 255, 255, 0.06);
+}
+
+.wu-strip rect.zero {
+  fill: rgba(255, 255, 255, 0.1);
+}
+
+.wu-strip rect.some {
+  fill: rgba(255, 255, 255, 0.34);
+}
+
+.wu-strip rect.warm {
+  fill: var(--accent);
+}
+
+.wu-strip rect.now {
+  fill: none;
+  stroke: var(--accent-strong);
+  stroke-width: 0.8;
+}
+
+@media (max-width: 860px) {
+  .wu-list .wu-c-week,
+  .wu-list .wu-week-h,
+  .wu-list .wu-week-c {
+    display: none;
+  }
+  .wu-grid {
+    grid-template-columns: 28px repeat(24, minmax(0, 1fr));
+    gap: 2px;
+  }
+  .wu-c {
+    height: 12px;
+  }
+  .wu-hour {
+    font-size: 8px;
+  }
+}

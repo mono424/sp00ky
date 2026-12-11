@@ -7,6 +7,7 @@ import { Shell } from './components/Shell';
 import { readStash, writeStash } from './lib/stash';
 import { Overview } from './routes/Overview';
 import { Ssps } from './routes/Ssps';
+import { Warmup } from './routes/Warmup';
 import { Backends, BackendDetailView } from './routes/Backends';
 import { Runs, RunsOpen, RunsRedirect, RunsPage } from './routes/Runs';
 import { Backups } from './routes/Backups';
@@ -171,6 +172,7 @@ export function ProjectApp(props: {
           <Route path="/backups" component={() => <Backups overview={overview()} refresh={poll} />} />
           <Route path="/views" component={Views} />
           <Route path="/views/:key" component={ViewDetail} />
+          <Route path="/warmup" component={Warmup} />
           <Route path="/logs" component={() => <Logs overview={overview()} />} />
           <Route path="/resources" component={Resources} />
           <Route path="/incidents" component={Incidents} />

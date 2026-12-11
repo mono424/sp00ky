@@ -254,6 +254,10 @@ pub struct HeldIndex {
     /// Approximate heap bytes (an upper bound, see `OrderedIndex::bytes`).
     #[serde(default)]
     pub bytes: usize,
+    /// Kept past its idle grace because demand wants it now
+    /// ([`Circuit::set_warm_indexes`]).
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 /// What [`Circuit::prebuild_held_index`] did with one index.
@@ -667,7 +671,7 @@ impl Circuit {
         let fields = self.index_def(table, name)?.fields.clone();
         let rows = self.store.get_collection(table)?.rows.len();
         let bytes = super::index::OrderedIndex::estimated_build_bytes(rows, fields.len());
-        Some(HeldIndex { table: table.into(), name: name.into(), fields, idle_ms: 0, rows, bytes })
+        Some(HeldIndex { table: table.into(), name: name.into(), fields, idle_ms: 0, rows, bytes, pinned: false })
     }
 
     /// Build only the mirrored indexes this plan will actually use. Hosts may
@@ -850,9 +854,10 @@ impl Circuit {
         for (table, coll) in &self.store.collections {
             for state in coll.index_states(now) {
                 let used = in_use.contains(&(table.clone(), state.def.name.clone()));
+                let name = state.def.name;
                 held.push(HeldIndex {
                     table: table.clone(),
-                    name: state.def.name,
+                    name: name.clone(),
                     fields: state.def.fields,
                     idle_ms: if used {
                         0
@@ -861,6 +866,7 @@ impl Circuit {
                     },
                     rows: state.rows,
                     bytes: state.bytes,
+                    pinned: self.warm_indexes.contains(&(table.clone(), name.clone())),
                 });
             }
         }

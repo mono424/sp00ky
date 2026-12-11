@@ -599,6 +599,22 @@ view key and the user. A rate needs two samples, so a view registered less than
 one presence interval ago has none yet, and the rate is measured over that
 interval (`15s` by default).
 
+### Index warm-up
+
+**Warm-up** (under Sync) shows which secondary indexes each SSP keeps built and
+when, from the record every serving SSP keeps in `_00_sync_evidence` (see
+[demand warming](/docs/reference/ssp-api#demand-warming)). The top row counts the
+indexes pinned now (and their memory), those warm all week, those warm in their
+busy hours, and how many served hours the counts come from. Below it, one index's
+week as a grid in your local time, a row a day and a column an hour: brighter is
+more registrations per served hour, the accent marks the hours the SSP keeps it
+warm, a hatched cell is an hour the SSP has not served long enough to say, and
+the outlined cell is now. Every index the SSP knows or holds is listed under it
+with its week in one line, its peak rate, whether it is pinned, in use, idle or
+not held, and its size; click one to open its grid. With several SSPs a switch
+in the top bar picks one; an SSP that stopped writing is marked gone. An SSP
+before 1.0.0-beta.16 records no demand, so its indexes read "no demand yet".
+
 ## Live updates and caching
 
 The dashboard keeps one WebSocket open to `GET /admin/api/v2/live` instead of
@@ -696,6 +712,7 @@ and port with no path lands on the dashboard.
 | `GET /admin/api/overview`                   | Scheduler, SSP and backend entities plus totals, and the presence rollup                                                                                                                                                                                             |
 | `GET /admin/api/presence`                   | Live users, sessions and views, the sample ring behind the charts, the heaviest users and the per-SSP split. Served from the sampler's memory                                                                                                                        |
 | `GET /admin/api/views`                      | Registered live queries. `?limit=`, `?user=`, `?ssp=`, `?sort=`, `?slow_ms=`, `?q=`, `?shared=`, `?large=`, `?hot=`, `?include_expired=`. Every row carries `update_rate` (per second, `null` until sampled twice), `update_rate_peak`, `update_rate_peak_at_ms` and `hot`                                                                                                                                                 |
+| `GET /admin/api/indexes`                    | Each SSP's index record: the indexes it holds (size, idle age carried to now, `pinned`) and its demand summarised per index (`rates` and `warm_hours` per hour of the week, Monday 00:00 UTC first; `warmth`, `warm_now`, `week_rate`). Serving SSPs first; `live` is false for a record older than 20 minutes |
 | `GET /admin/api/views/:key`                 | One view: SurrealQL, params, subscribers, percentiles, its SSP's memory attribution, and the other sessions running the identical query                                                                                                                              |
 | `GET /admin/api/backends`                   | Backend list                                                                                                                                                                                                                                                         |
 | `GET /admin/api/backends/:name`             | One backend with probe history and masked env                                                                                                                                                                                                                        |

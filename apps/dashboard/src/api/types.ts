@@ -1103,3 +1103,58 @@ export interface CloudStats {
   bucket_volume: CloudBucketVolume | null;
   server_time: string;
 }
+
+/* ------------------------------------------------------------------ */
+/* Index warm-up (`GET /indexes`)                                       */
+/* ------------------------------------------------------------------ */
+
+/** Why an index is warm: all week, or in this many hours of it. */
+export type Warmth = { kind: 'always' } | { kind: 'periodic'; hours: number };
+
+/** An index an SSP holds, as its last record said, its idle age carried to now. */
+export interface HeldIndexRow {
+  table: string;
+  name: string;
+  fields: string[];
+  rows: number;
+  bytes: number;
+  /** Kept past its idle grace because demand wants it now. */
+  pinned: boolean;
+  /** 0: a view read it when the record was written. */
+  idle_ms: number;
+}
+
+/** When one index is wanted. Hour arrays are 168 long, Monday 00:00 UTC first. */
+export interface IndexDemandRow {
+  table: string;
+  name: string;
+  /** Decayed registrations that read it, all week. */
+  registrations: number;
+  /** Registrations per served hour over the week; null until a day is served. */
+  week_rate: number | null;
+  /** Registrations per served hour; null for an hour not served long enough. */
+  rates: (number | null)[];
+  warm_hours: boolean[];
+  warmth: Warmth | null;
+  warm_now: boolean;
+}
+
+export interface SspIndexes {
+  ssp_id: string;
+  at_ms: number;
+  age_ms: number;
+  /** Written recently: the SSP serves. */
+  live: boolean;
+  indexes: HeldIndexRow[];
+  demand: { observed_hours: number; observed: number[]; indexes: IndexDemandRow[] } | null;
+}
+
+export interface IndexesPayload {
+  now_ms: number;
+  /** The hour of the week now, UTC, Monday 00:00 = 0. */
+  hour_of_week: number;
+  warm_rate: number;
+  lead_ms: number;
+  half_life_ms: number;
+  ssps: SspIndexes[];
+}

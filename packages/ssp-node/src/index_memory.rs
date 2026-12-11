@@ -164,6 +164,8 @@ struct Fingerprint {
     fields: Vec<String>,
     /// The minute it went idle; `None` while in use.
     idle_since_minute: Option<u64>,
+    /// Pinned by demand: the console shows it, so a change writes promptly.
+    pinned: bool,
 }
 
 fn fingerprint(record: &SspIndexRecord) -> Vec<Fingerprint> {
@@ -175,6 +177,7 @@ fn fingerprint(record: &SspIndexRecord) -> Vec<Fingerprint> {
             name: index.name.clone(),
             fields: index.fields.clone(),
             idle_since_minute: (index.idle_ms > 0).then(|| record.at_ms.saturating_sub(index.idle_ms) / 60_000),
+            pinned: index.pinned,
         })
         .collect()
 }
@@ -636,7 +639,7 @@ mod tests {
     use super::*;
 
     fn held(table: &str, name: &str, idle_ms: u64, bytes: usize) -> HeldIndex {
-        HeldIndex { table: table.into(), name: name.into(), fields: vec!["f".into()], idle_ms, rows: 10, bytes }
+        HeldIndex { table: table.into(), name: name.into(), fields: vec!["f".into()], idle_ms, rows: 10, bytes, pinned: false }
     }
 
     fn record(ssp: &str, at_ms: u64, indexes: Vec<HeldIndex>) -> SspIndexRecord {

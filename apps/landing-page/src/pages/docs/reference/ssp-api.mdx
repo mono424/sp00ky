@@ -1048,9 +1048,10 @@ SSP counts the hours it served in each. Both halve every 14 days, so
 their ratio is the recent registrations per served hour. An index is warm
 in every hour when that rate over the whole week is at least 0.5 (one
 registration every two hours), and otherwise in each hour of the week
-whose own rate is at least 0.5, from 10 minutes before that hour to its
-end: a daily 03:00 report is built at 02:50, then gets the usual grace
-from its last reader. An hour the
+whose own rate is at least 0.5 and that saw it more than once (decayed
+registrations above one, so a one-off is not a habit), from 10 minutes
+before that hour to its end: a daily 03:00 report is built at 02:50, then
+gets the usual grace from its last reader. An hour the
 SSP never served says nothing yet. Once a minute the serving SSP pins the
 warm indexes, busiest first within `SPKY_SSP_INDEX_WARM_MAX_MB`, and
 builds the missing ones 25 ms at a time in the background. A pinned index
@@ -1061,7 +1062,9 @@ line's newest record, else the record that served the most hours. A
 standby counts nothing. `Keeping indexes warm` logs each change of the
 pinned set (`warm` lists each index as `always` or `periodic <n>h/week`
 with its rate, `over_budget` what did not fit), `Built indexes ahead of
-demand` each build.
+demand` each build. The record marks each pinned index (`pinned`), and
+the console's [Warm-up](/docs/reference/admin-dashboard#index-warm-up)
+tab draws all of it from `GET /admin/api/indexes`.
 
 ### Memory Management
 

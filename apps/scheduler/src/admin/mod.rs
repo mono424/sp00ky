@@ -29,6 +29,7 @@ pub mod data;
 pub mod grant;
 pub mod jobs;
 pub mod incidents;
+pub mod indexes;
 pub mod live;
 pub mod logs;
 pub mod mcp;
@@ -369,6 +370,7 @@ pub fn create_admin_router(state: AdminState) -> Router {
         .route("/logout", post(logout_handler))
         .route("/overview", get(overview::overview))
         .route("/presence", get(presence::presence))
+        .route("/indexes", get(indexes::list))
         .route("/incidents", get(incidents::list))
         .route("/incidents/:id", get(incidents::detail))
         .route("/views", get(presence::list_views))

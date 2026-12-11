@@ -1436,6 +1436,98 @@ const DATA_ROUTES = {
   'POST /data/query': { results: [{ rows: DATA_USERS.map((u) => u.row), total: DATA_USERS.length, truncated: false }], limit_added: 1000 },
 };
 
+/* ------------------------------------------------------------------ */
+/* Index warm-up (`GET /indexes`)                                       */
+/* ------------------------------------------------------------------ */
+
+/**
+ * One SSP three weeks into learning, at NOW (Thursday 09:41 UTC): the games
+ * list busy all day, insights all week at a lower rate, a Thursday morning
+ * broadcast that is warm right now, weekday evening lectures, a 03:00
+ * report, and two indexes nothing keeps warm. The SSP it replaced (beta.15)
+ * recorded no demand.
+ */
+const INDEXES = (() => {
+  const WEEK = 168;
+  const hourOfWeek = (ms) => {
+    const hours = Math.floor(ms / 3_600_000);
+    return (((Math.floor(hours / 24) + 3) % 7) * 24 + (hours % 24));
+  };
+  const observed = Array.from({ length: WEEK }, (_, h) => (h === 26 || h === 27 ? 0.4 : 2.62));
+  const round = (v) => Math.round(v * 1000) / 1000;
+  const index = (table, name, rateOf, warmth) => {
+    const rates = observed.map((o, h) => (o < 0.5 ? null : round(Math.max(0, rateOf(h)))));
+    const registrations = round(rates.reduce((a, r, h) => a + (r ?? 0) * observed[h], 0));
+    const week = round(registrations / observed.reduce((a, o) => a + o, 0));
+    const warm_hours = rates.map((r) => warmth === 'always' || (r != null && r >= 0.5));
+    const hours = warm_hours.filter(Boolean).length;
+    const now = hourOfWeek(NOW);
+    const lead = hourOfWeek(NOW + 10 * 60_000);
+    return {
+      table,
+      name,
+      registrations,
+      week_rate: week,
+      rates,
+      warm_hours,
+      warmth: warmth === 'always' ? { kind: 'always' } : hours > 0 ? { kind: 'periodic', hours } : null,
+      warm_now: warmth === 'always' || (hours > 0 && (warm_hours[now] || warm_hours[lead])),
+    };
+  };
+  const day = (h) => Math.floor(h / 24);
+  const hod = (h) => h % 24;
+  const weekday = (h) => day(h) < 5;
+  // a smooth day: low at night UTC, peaks mid-afternoon and evening
+  const curve = (h) => Math.max(0, Math.sin(((hod(h) - 5) / 24) * Math.PI * 2 - 0.4) + 0.35);
+  const demand = [
+    index('game', 'game_owner_date', (h) => 2 + 16 * curve(h) * (weekday(h) ? 1 : 0.75), 'always'),
+    index('game_insight', 'game_insight_owner', (h) => 0.2 + 2.6 * curve(h), 'always'),
+    index('broadcast', 'broadcast_live', (h) => (day(h) === 3 && hod(h) >= 8 && hod(h) < 12 ? 4.2 - (hod(h) - 8) * 0.6 : 0)),
+    index('puzzle_lecture', 'puzzle_lecture_chapter_sort', (h) => (weekday(h) && hod(h) >= 17 && hod(h) < 22 ? 1.1 + (hod(h) === 19 ? 0.8 : 0) : hod(h) === 16 ? 0.2 : 0)),
+    index('report', 'report_day', (h) => (hod(h) === 3 ? 1 : 0)),
+    index('database_players', 'database_players_database', (h) => ((h * 7) % 11 === 0 ? 0.38 : 0)),
+    index('collection_share', 'collection_share_by_collection', (h) => (h % 29 === 0 ? 0.3 : 0)),
+  ];
+  const order = (a, b) => Number(b.warm_now) - Number(a.warm_now) || b.registrations - a.registrations;
+  const held = (table, name, fields, rows, mb, pinned, idleMin) => ({
+    table, name, fields, rows, bytes: Math.round(mb * 1024 * 1024), pinned, idle_ms: Math.round(idleMin * 60_000),
+  });
+  return {
+    now_ms: NOW,
+    hour_of_week: hourOfWeek(NOW),
+    warm_rate: 0.5,
+    lead_ms: 600_000,
+    half_life_ms: 14 * 86_400_000,
+    ssps: [
+      {
+        ssp_id: 'ssp-0-g7c21d4',
+        at_ms: NOW - 52_000,
+        age_ms: 52_000,
+        live: true,
+        indexes: [
+          held('broadcast', 'broadcast_live', ['status', 'started_at'], 12_406, 2.1, true, 6),
+          held('game', 'game_owner_date', ['owner', 'date'], 761_204, 132, true, 0),
+          held('game', 'game_white', ['white', 'date'], 750_912, 128, false, 41),
+          held('game_insight', 'game_insight_owner', ['owner'], 214_880, 38, true, 0),
+          held('puzzle_lecture', 'puzzle_lecture_chapter_sort', ['chapter', 'sort'], 91_330, 16, false, 128),
+        ],
+        demand: { observed_hours: round(observed.reduce((a, o) => a + o, 0)), observed, indexes: demand.sort(order) },
+      },
+      {
+        ssp_id: 'ssp-0-g16fa67',
+        at_ms: NOW - 3 * 3_600_000,
+        age_ms: 3 * 3_600_000,
+        live: false,
+        indexes: [
+          held('game', 'game_owner_date', ['owner', 'date'], 760_990, 132, false, 0),
+          held('game_insight', 'game_insight_owner', ['owner'], 214_700, 38, false, 0),
+        ],
+        demand: null,
+      },
+    ],
+  };
+})();
+
 export const ROUTES = {
   ...DATA_ROUTES,
   'GET /config': CONFIG,
@@ -1443,6 +1535,7 @@ export const ROUTES = {
   'GET /overview': OVERVIEW,
   'GET /presence': PRESENCE_FULL,
   'GET /views': VIEWS,
+  'GET /indexes': INDEXES,
   'GET /views/907461255': VIEW_DETAIL,
   'GET /schedules': SCHEDULES,
   'GET /jobs': JOBS,

@@ -35,6 +35,7 @@ const NAV_PATHS: Record<string, string> = {
   '/ssps': 'M4 3h16v7H4z M4 14h16v7H4z M7 6.5h1 M7 17.5h1 M16 6.5h1 M16 17.5h1',
   '/backends': 'M4 6c0-4 16-4 16 0s-16 4-16 0v12c0 4 16 4 16 0V6 M4 12c0 4 16 4 16 0',
   '/views': 'M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z M9 12a3 3 0 1 0 6 0 3 3 0 1 0-6 0',
+  '/warmup': 'M12 3c.8 3.4 5.5 5.6 5.5 10.5a5.5 5.5 0 0 1-11 0c0-2.8 1.6-4.6 2.9-5.8.2 1.7 1 2.9 2.2 3.4-.5-2.6-.4-5.5.4-8.1z',
   '/runs': 'M3 3h6v6H3z M15 15h6v6h-6z M6 9v9h9 M9 6h9v9',
   '/schedules': 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z M12 7v5l3 2',
   '/workflows': 'M6 3a3 3 0 1 0 0 6 3 3 0 0 0 0-6z M18 15a3 3 0 1 0 0 6 3 3 0 0 0 0-6z M9 6h7.5a3 3 0 0 1 0 6h-9a3 3 0 0 0 0 6H15',
@@ -83,6 +84,7 @@ const RAIL_ICONS: Record<string, { f: string; s?: string }> = {
   '/ssps': { f: 'M4.5 3h15A1.5 1.5 0 0 1 21 4.5v5a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 9.5v-5A1.5 1.5 0 0 1 4.5 3z M4.5 13h15a1.5 1.5 0 0 1 1.5 1.5v5a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 19.5v-5A1.5 1.5 0 0 1 4.5 13z M6 6.1v1.8h4V6.1z M6 16.1v1.8h4v-1.8z M16 6.1v1.8h2V6.1z M16 16.1v1.8h2v-1.8z' },
   '/backends': { f: 'M11.5 2.6a1.2 1.2 0 0 1 1 0l8.6 4.3c.7.4.7 1.4 0 1.8l-8.6 4.3a1.2 1.2 0 0 1-1 0L2.9 8.7c-.7-.4-.7-1.4 0-1.8z M4.6 11.3l6.9 3.5c.3.2.7.2 1 0l6.9-3.5 1.7.9c.7.4.7 1.4 0 1.8l-8.6 4.3a1.2 1.2 0 0 1-1 0L2.9 14c-.7-.4-.7-1.4 0-1.8z M4.6 16.4l6.9 3.5c.3.2.7.2 1 0l6.9-3.5 1.7.9c.7.4.7 1.4 0 1.8l-8.6 4.3a1.2 1.2 0 0 1-1 0l-8.6-4.3c-.7-.4-.7-1.4 0-1.8z' },
   '/views': { f: 'M12 4.5c5.6 0 9.6 5.2 10 7.5-.4 2.3-4.4 7.5-10 7.5S2.4 14.3 2 12c.4-2.3 4.4-7.5 10-7.5z M12 8.3a3.7 3.7 0 1 0 0 7.4 3.7 3.7 0 0 0 0-7.4z M12 10.2a1.8 1.8 0 1 1 0 3.6 1.8 1.8 0 0 1 0-3.6z' },
+  '/warmup': { f: 'M12.6 2.3c.9 3.4 5.9 5.8 5.9 11a6.5 6.5 0 0 1-13 0c0-3.1 1.8-5.1 3.2-6.4.3-.3.8-.1.8.3.1 1.6.9 2.8 2 3.3-.5-2.6-.4-5.5.4-8a.4.4 0 0 1 .7-.2z M12 14.2c-1 .9-1.8 1.8-1.8 3a1.8 1.8 0 0 0 3.6 0c0-1.2-.8-2.1-1.8-3z' },
   '/workflows': { f: 'M6 2.5a3.2 3.2 0 1 1 0 6.4 3.2 3.2 0 0 1 0-6.4z M18 15.1a3.2 3.2 0 1 1 0 6.4 3.2 3.2 0 0 1 0-6.4z', s: 'M9.5 5.7h7a3.15 3.15 0 0 1 0 6.3h-9a3.15 3.15 0 0 0 0 6.3h5' },
   '/runs': { f: 'M12 2a10 10 0 1 1 0 20 10 10 0 0 1 0-20z M9.8 7.6v8.8l7-4.4z' },
   '/schedules': { f: 'M7 2.5h1.8V4.5h6.4V2.5H17v2h1.5A2.5 2.5 0 0 1 21 7v11.5a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 18.5V7a2.5 2.5 0 0 1 2.5-2.5H7z M5 9.5v9a.5.5 0 0 0 .5.5h13a.5.5 0 0 0 .5-.5v-9z M7.5 12h3v3h-3z' },
@@ -219,6 +221,8 @@ export function projectNav(console: boolean, overview?: Overview, limited = fals
       // views are registered".
       count: o?.presence?.ready ? formatCount(o.presence.totals.views) : undefined,
     },
+    // Which indexes the SSPs keep built, and when (from their own records).
+    { href: '/warmup', label: 'Warm-up', group: 'Sync' },
     { href: '/schedules', label: 'Schedules', group: 'Automation' },
     { href: '/workflows', label: 'Workflows', group: 'Automation' },
     {
@@ -462,7 +466,7 @@ export function Shell(props: {
 
   // Pages only a scheduler can fill: an SSP serving the API alone has no
   // presence sampler, incident log, log ring or backups.
-  const clusterOnly = new Set(['/views', '/backups', '/incidents', '/logs']);
+  const clusterOnly = new Set(['/views', '/warmup', '/backups', '/incidents', '/logs']);
   const links = (): NavLink[] => {
     if (props.nav) return props.nav.links;
     const limited = !!cx?.limited();

@@ -8,6 +8,7 @@ pub mod admin_session;
 #[cfg(feature = "console-grant")]
 pub mod console_grant;
 pub mod impersonation;
+pub mod index_demand;
 pub mod range_hash;
 pub mod schema;
 pub mod snapshot_hash;

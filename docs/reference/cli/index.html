@@ -511,6 +511,11 @@ install the one it names (<code>npm i -g @spooky-sync/cli@&lt;version&gt;</code>
 CLI by its path, and check with <code>spky --version</code>. <code>--allow-schema-downgrade</code> (or
 <code>SPKY_ALLOW_SCHEMA_DOWNGRADE=1</code>) lets a deliberate rollback through. Against a database on this
 machine (<code>localhost</code>, and anything <code>spky dev</code> applies) it only warns.</p>
+<p>Two release lines of one version (<code>1.0.0-beta.16</code> and <code>1.0.0-canary.2</code>) are cut from the same
+<code>main</code> in turn, so their names do not say which is newer. A released <code>spky</code> records the time of
+its release commit next to its version (<code>cli_commit_time</code> in <code>_00_schema_state</code>), and between
+two lines that time decides. A schema recorded without one (a local build, or a CLI before
+1.0.0-beta.17) cannot be ordered against another line: the push goes ahead with a warning.</p>
 <p>Raise <code>SPKY_DB_HTTP_TIMEOUT_SECS</code> when a large migration exceeds the 120 second per-request
 deadline. <a href="/docs/schema/migrations">Migrations</a></p>
 <h2 id="flags-worth-memorising">Flags worth memorising</h2>

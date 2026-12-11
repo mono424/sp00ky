@@ -6,6 +6,10 @@
 scheduler and its SSPs, the end-to-end sync latency, the status of your
 backends, live logs, and workflow runs as they happen.</p>
 <figure class="my-6">  <img src="/docs/admin/overview.png" alt="The overview: sync latency, SSPs, backends, presence and the outbox queue." loading="lazy" decoding="async" class="w-full drop-shadow-2xl"> <figcaption class="mt-2 text-sm text-zinc-500">The overview: sync latency, SSPs, backends, presence and the outbox queue.</figcaption> </figure>
+<p>The sidebar is the one the Sp00ky Cloud console uses: Overview, Incidents and
+Logs first, then the Sync, Automation and Data groups, each of which folds.
+<code>⌘K</code> jumps to any page and <code>⌘B</code> folds the sidebar to its
+icons. Its foot is the operator signed in, with the Access page and signing out.</p>
 <h2 id="incident-history">Incident history</h2>
 <p>The <strong>Incidents</strong> navigation item keeps automatic lag, heartbeat failures,
 bootstrap integrity failures, removal/re-registration, recovery, and operator
@@ -530,8 +534,10 @@ more registrations per served hour, the accent marks the hours the SSP keeps it
 warm, a hatched cell is an hour the SSP has not served long enough to say, and
 the outlined cell is now. Every index the SSP knows or holds is listed under it
 with its week in one line, its peak rate, whether it is pinned, in use, idle or
-not held, and its size; click one to open its grid. With several SSPs a switch
-in the top bar picks one; an SSP that stopped writing is marked gone. An SSP
+not held, and its size; click one to open its grid. The serving SSPs are tabs
+in the top bar; every deploy starts a new SSP, and the ones that stopped writing
+wait in the “Retired” select beside them. On a phone both sit under the page’s
+menu, and each index reads as two lines. An SSP
 before 1.0.0-beta.16 records no demand, so its indexes read “no demand yet”.</p>
 <h2 id="live-updates-and-caching">Live updates and caching</h2>
 <p>The dashboard keeps one WebSocket open to <code>GET /admin/api/v2/live</code> instead of

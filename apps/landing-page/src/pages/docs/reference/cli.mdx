@@ -229,6 +229,12 @@ CLI by its path, and check with `spky --version`. `--allow-schema-downgrade` (or
 `SPKY_ALLOW_SCHEMA_DOWNGRADE=1`) lets a deliberate rollback through. Against a database on this
 machine (`localhost`, and anything `spky dev` applies) it only warns.
 
+Two release lines of one version (`1.0.0-beta.16` and `1.0.0-canary.2`) are cut from the same
+`main` in turn, so their names do not say which is newer. A released `spky` records the time of
+its release commit next to its version (`cli_commit_time` in `_00_schema_state`), and between
+two lines that time decides. A schema recorded without one (a local build, or a CLI before
+1.0.0-beta.17) cannot be ordered against another line: the push goes ahead with a warning.
+
 Raise `SPKY_DB_HTTP_TIMEOUT_SECS` when a large migration exceeds the 120 second per-request
 deadline. [Migrations](/docs/schema/migrations)
 

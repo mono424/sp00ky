@@ -1071,7 +1071,8 @@ fn read_stored_schema_hash(client: &dyn MigrationDB, id: &str) -> Option<String>
 const SCHEMA_STATE_DDL: &str = "DEFINE TABLE IF NOT EXISTS _00_schema_state SCHEMAFULL PERMISSIONS NONE; \
 DEFINE FIELD IF NOT EXISTS hash ON TABLE _00_schema_state TYPE string; \
 DEFINE FIELD IF NOT EXISTS updated_at ON TABLE _00_schema_state TYPE datetime VALUE time::now(); \
-DEFINE FIELD IF NOT EXISTS cli_version ON TABLE _00_schema_state TYPE option<string>; ";
+DEFINE FIELD IF NOT EXISTS cli_version ON TABLE _00_schema_state TYPE option<string>; \
+DEFINE FIELD IF NOT EXISTS cli_commit_time ON TABLE _00_schema_state TYPE option<int>; ";
 
 /// Record the applied schema hash for `id` in `_00_schema_state` (best-effort:
 /// a failure here only costs a redundant re-apply next time, so it warns rather
@@ -1085,8 +1086,10 @@ fn record_schema_hash(client: &dyn MigrationDB, id: &str, hash: &str) {
     // compatibility level 4 (created on SurrealDB 4) refuses without MIGRATE
     // EXISTING ROWS. Every first `migrate apply` on a fresh 4.x database
     // failed there. IF NOT EXISTS leaves an existing definition alone.
+    let commit_time = cli_commit_time().map_or_else(|| "NONE".to_string(), |t| t.to_string());
     let q = format!(
-        "{SCHEMA_STATE_DDL}UPSERT _00_schema_state:{id} SET hash = '{hash}', cli_version = '{CLI_VERSION}', updated_at = time::now();",
+        "{SCHEMA_STATE_DDL}UPSERT _00_schema_state:{id} SET hash = '{hash}', cli_version = '{CLI_VERSION}', \
+         cli_commit_time = {commit_time}, updated_at = time::now();",
         id = id,
         hash = hash
     );
@@ -1103,20 +1106,39 @@ pub(crate) const CLI_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// older CLI wrote has none; an older CLI's later `UPSERT ... SET hash,
 /// updated_at` leaves a newer CLI's value in place (checked on 3.3.5 and
 /// 4.0.1), so it keeps naming the newest CLI that pushed.
-fn read_stored_cli_version(client: &dyn MigrationDB) -> Option<String> {
+/// Unix seconds of the commit a CLI release was built from, which CI passes as
+/// `SPKY_CLI_COMMIT_TIME`; `None` for a local build.
+fn cli_commit_time() -> Option<u64> {
+    option_env!("SPKY_CLI_COMMIT_TIME").and_then(|t| t.trim().parse().ok())
+}
+
+/// The CLI that recorded a schema: its version and, for a CI build, the time of
+/// its release commit.
+#[derive(Debug, Clone, PartialEq)]
+struct CliStamp {
+    version: String,
+    commit_time: Option<u64>,
+}
+
+impl CliStamp {
+    fn this() -> Self {
+        Self { version: CLI_VERSION.to_string(), commit_time: cli_commit_time() }
+    }
+}
+
+fn read_stored_cli_version(client: &dyn MigrationDB) -> Option<CliStamp> {
     let responses = client
-        .execute("SELECT cli_version FROM _00_schema_state:internal;")
+        .execute("SELECT cli_version, cli_commit_time FROM _00_schema_state:internal;")
         .ok()?;
     responses
         .into_iter()
         .filter(|r| r.status == "OK")
         .find_map(|r| {
-            r.result?
-                .as_array()?
-                .first()?
-                .get("cli_version")?
-                .as_str()
-                .map(str::to_string)
+            let row = r.result?.as_array()?.first()?.clone();
+            Some(CliStamp {
+                version: row.get("cli_version")?.as_str()?.to_string(),
+                commit_time: row.get("cli_commit_time").and_then(|t| t.as_u64()),
+            })
         })
 }
 
@@ -1166,10 +1188,32 @@ fn parse_version(s: &str) -> Option<Version> {
     Some(Version { core, release: pre.is_empty(), pre })
 }
 
-/// Whether `stored` is a newer version than `this`; `None` when either does
-/// not parse.
-fn is_newer(stored: &str, this: &str) -> Option<bool> {
-    Some(parse_version(stored)? > parse_version(this)?)
+/// The release line of a pre-release (`beta` of `1.0.0-beta.4`); `None` for a
+/// release.
+fn channel(version: &Version) -> Option<&str> {
+    match version.pre.first() {
+        Some(PreRelease::Alpha(name)) => Some(name),
+        _ => None,
+    }
+}
+
+/// Whether `stored` is a newer CLI than `this`. Two release lines of one
+/// version (`1.0.0-beta.N`, `1.0.0-canary.M`) are cut from one main in turn,
+/// so semver, which ranks every beta below every canary by name, cannot order
+/// them: their release commits' times do. `None` when a version does not parse,
+/// or the lines differ and a time is missing.
+fn is_newer(stored: &CliStamp, this: &CliStamp) -> Option<bool> {
+    let (s, t) = (parse_version(&stored.version)?, parse_version(&this.version)?);
+    if s.core == t.core && channel(&s) != channel(&t) && !(s.release || t.release) {
+        return Some(stored.commit_time? > this.commit_time?);
+    }
+    Some(s > t)
+}
+
+/// Both versions parse, so a `None` from [`is_newer`] means the two release
+/// lines could not be ordered (no commit time recorded), not garbage.
+fn unordered(stored: &CliStamp, this: &CliStamp) -> bool {
+    parse_version(&stored.version).is_some() && parse_version(&this.version).is_some()
 }
 
 /// What to do before pushing the internal schema over one a CLI of version
@@ -1181,13 +1225,22 @@ enum DowngradeCheck {
     Refuse(String),
 }
 
-fn schema_downgrade_check(stored: Option<&str>, this: &str, local: bool, allowed: bool) -> DowngradeCheck {
+fn schema_downgrade_check(stored: Option<&CliStamp>, this: &CliStamp, local: bool, allowed: bool) -> DowngradeCheck {
     let Some(stored) = stored else {
         return DowngradeCheck::Allow;
     };
-    if is_newer(stored, this) != Some(true) {
-        return DowngradeCheck::Allow;
+    match is_newer(stored, this) {
+        Some(true) => {}
+        None if unordered(stored, this) => {
+            return DowngradeCheck::Warn(format!(
+                "the internal Sp00ky schema on this database was pushed by spky {}, another release line \
+                 than this spky {}, and without both release times there is no telling which is newer: pushing",
+                stored.version, this.version
+            ));
+        }
+        _ => return DowngradeCheck::Allow,
     }
+    let (stored, this) = (stored.version.as_str(), this.version.as_str());
     let what = format!(
         "the internal Sp00ky schema on this database was pushed by spky {stored}, and this is spky {this}: \
          pushing would replace its generated events, functions and indexes with older ones"
@@ -1238,7 +1291,7 @@ fn schema_downgrade_allowed() -> bool {
 pub fn guard_schema_downgrade(client: &dyn MigrationDB, url: &str, dev: bool) -> Result<()> {
     let stored = read_stored_cli_version(client);
     let local = dev || is_local_url(url);
-    match schema_downgrade_check(stored.as_deref(), CLI_VERSION, local, schema_downgrade_allowed()) {
+    match schema_downgrade_check(stored.as_ref(), &CliStamp::this(), local, schema_downgrade_allowed()) {
         DowngradeCheck::Allow => Ok(()),
         DowngradeCheck::Warn(msg) => {
             ui::warn(msg);
@@ -1856,7 +1909,7 @@ mod tests {
                 anyhow::bail!("Mock execute failure");
             }
             self.executed_queries.borrow_mut().push(query.to_string());
-            if query.starts_with("SELECT cli_version FROM _00_schema_state:internal") {
+            if query.starts_with("SELECT cli_version, cli_commit_time FROM _00_schema_state:internal") {
                 let result = match self.stored_cli_version.borrow().as_ref() {
                     Some(v) => serde_json::json!([{ "cli_version": v }]),
                     None => serde_json::json!([]),
@@ -2836,7 +2889,7 @@ mod tests {
 
     #[test]
     fn versions_order_by_semver_precedence() {
-        let newer = |a: &str, b: &str| is_newer(a, b).unwrap();
+        let newer = |a: &str, b: &str| is_newer(&stamp(a), &stamp(b)).unwrap();
         // the old canary line is older than every 1.0.0 pre-release
         assert!(newer("1.0.0-beta.4", "0.0.1-canary.385"));
         assert!(!newer("0.0.1-canary.385", "1.0.0-beta.4"));
@@ -2847,21 +2900,47 @@ mod tests {
         // a release outranks its pre-releases; identifiers compare in order
         assert!(newer("1.0.0", "1.0.0-beta.9"));
         assert!(newer("1.0.0-beta.1", "1.0.0-beta"));
-        assert!(newer("1.0.0-beta.1", "1.0.0-alpha.9"));
         assert!(newer("1.0.1", "1.0.0"));
+        assert!(newer("1.0.1-canary.1", "1.0.0-beta.9"), "another core orders by semver");
         // equal is not newer; build metadata and a leading v are ignored
         assert!(!newer("1.0.0-beta.4", "1.0.0-beta.4"));
         assert!(!newer("v1.0.0-beta.4+abc", "1.0.0-beta.4"));
         // what does not parse is not compared
         for bad in ["", "garbage", "1.0", "1.0.0-", "1.0.0-beta..1", "1.x.0"] {
-            assert_eq!(is_newer(bad, "1.0.0"), None, "{bad:?}");
+            assert_eq!(is_newer(&stamp(bad), &stamp("1.0.0")), None, "{bad:?}");
         }
+    }
+
+    fn stamp(version: &str) -> CliStamp {
+        CliStamp { version: version.into(), commit_time: None }
+    }
+
+    fn stamped(version: &str, commit_time: u64) -> CliStamp {
+        CliStamp { version: version.into(), commit_time: Some(commit_time) }
+    }
+
+    // beta.16 (released after canary.2) pushing over canary.2 was refused on
+    // WhitePawn, 2026-12-11: by name every beta ranks below every canary.
+    #[test]
+    fn two_release_lines_of_one_version_order_by_release_time() {
+        assert_eq!(is_newer(&stamped("1.0.0-canary.2", 100), &stamped("1.0.0-beta.16", 200)), Some(false));
+        assert_eq!(is_newer(&stamped("1.0.0-beta.16", 200), &stamped("1.0.0-canary.1", 100)), Some(true));
+        assert_eq!(is_newer(&stamp("1.0.0-canary.2"), &stamped("1.0.0-beta.16", 200)), None);
+        // one line still orders by number, times or not
+        assert_eq!(is_newer(&stamped("1.0.0-beta.16", 1), &stamped("1.0.0-beta.15", 2)), Some(true));
+        let beta = stamped("1.0.0-beta.16", 200);
+        assert_eq!(schema_downgrade_check(Some(&stamped("1.0.0-canary.2", 100)), &beta, false, false), DowngradeCheck::Allow);
+        let stale = schema_downgrade_check(Some(&beta), &stamped("1.0.0-canary.1", 100), false, false);
+        assert!(matches!(stale, DowngradeCheck::Refuse(_)), "{stale:?}");
+        let unknown = schema_downgrade_check(Some(&stamp("1.0.0-canary.2")), &beta, false, false);
+        let DowngradeCheck::Warn(msg) = &unknown else { panic!("{unknown:?}") };
+        assert!(msg.contains("another release line"), "{msg}");
     }
 
     #[test]
     fn a_schema_from_a_newer_cli_is_refused_unless_local_or_allowed() {
-        let this = "0.0.1-canary.385";
-        let refused = schema_downgrade_check(Some("1.0.0-beta.4"), this, false, false);
+        let this = &stamp("0.0.1-canary.385");
+        let refused = schema_downgrade_check(Some(&stamp("1.0.0-beta.4")), this, false, false);
         let DowngradeCheck::Refuse(msg) = &refused else { panic!("{refused:?}") };
         for part in [
             "pushed by spky 1.0.0-beta.4",
@@ -2872,13 +2951,17 @@ mod tests {
         ] {
             assert!(msg.contains(part), "{part:?} missing from: {msg}");
         }
-        assert!(matches!(schema_downgrade_check(Some("1.0.0-beta.4"), this, true, false), DowngradeCheck::Warn(_)));
-        assert!(matches!(schema_downgrade_check(Some("1.0.0-beta.4"), this, false, true), DowngradeCheck::Warn(_)));
+        assert!(matches!(schema_downgrade_check(Some(&stamp("1.0.0-beta.4")), this, true, false), DowngradeCheck::Warn(_)));
+        assert!(matches!(schema_downgrade_check(Some(&stamp("1.0.0-beta.4")), this, false, true), DowngradeCheck::Warn(_)));
         // same, older, missing or unparsable: push as before
         for stored in [Some("0.0.1-canary.385"), Some("0.0.1-canary.12"), None, Some("garbage")] {
-            assert_eq!(schema_downgrade_check(stored, this, false, false), DowngradeCheck::Allow, "{stored:?}");
+            let stored = stored.map(stamp);
+            assert_eq!(schema_downgrade_check(stored.as_ref(), this, false, false), DowngradeCheck::Allow, "{stored:?}");
         }
-        assert_eq!(schema_downgrade_check(Some("1.0.0-beta.4"), "1.0.0-beta.5", false, false), DowngradeCheck::Allow);
+        assert_eq!(
+            schema_downgrade_check(Some(&stamp("1.0.0-beta.4")), &stamp("1.0.0-beta.5"), false, false),
+            DowngradeCheck::Allow
+        );
     }
 
     #[test]
@@ -2909,7 +2992,7 @@ mod tests {
         assert!(err.to_string().contains("pushed by spky 999.0.0"), "{err}");
         assert_eq!(
             mock.executed_queries.borrow().as_slice(),
-            ["SELECT cli_version FROM _00_schema_state:internal;"],
+            ["SELECT cli_version, cli_commit_time FROM _00_schema_state:internal;"],
             "nothing but the read before refusing"
         );
         guard_schema_downgrade(&mock, "http://localhost:8000", false).unwrap();
@@ -2922,6 +3005,9 @@ mod tests {
         let q = mock.executed_queries.borrow().join("\n");
         assert!(q.contains(&format!("cli_version = '{CLI_VERSION}'")), "{q}");
         assert!(q.contains("DEFINE FIELD IF NOT EXISTS cli_version ON TABLE _00_schema_state TYPE option<string>"), "{q}");
+        assert!(q.contains("DEFINE FIELD IF NOT EXISTS cli_commit_time ON TABLE _00_schema_state TYPE option<int>"), "{q}");
+        // A local build has no release time: NONE, which the field allows.
+        assert!(q.contains("cli_commit_time = NONE"), "{q}");
     }
 
     /// A live index whose build failed is defined again (the planner never

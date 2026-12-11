@@ -837,6 +837,9 @@ DEFINE FIELD OVERWRITE updated_at ON TABLE _00_schema_state TYPE datetime VALUE 
 -- The CLI version that recorded the row (`spky migrate` refuses to push over a
 -- schema a newer CLI recorded). option<>: rows and CLIs from before it.
 DEFINE FIELD OVERWRITE cli_version ON TABLE _00_schema_state TYPE option<string>;
+-- Unix seconds of that CLI's release commit (CI builds only): two release
+-- lines of one version (beta, canary) are ordered by it, not by name.
+DEFINE FIELD OVERWRITE cli_commit_time ON TABLE _00_schema_state TYPE option<int>;
 
 -- ==================================================
 -- SPOOKY HEARTBEAT (e2e sync-pipeline probe)

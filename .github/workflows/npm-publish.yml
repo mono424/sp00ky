@@ -321,6 +321,15 @@ jobs:
       - name: Cache Rust
         uses: Swatinem/rust-cache@v2
 
+      # The CLI records its release commit's time with the schema it pushes;
+      # `spky migrate` orders two release lines of one version (beta, canary)
+      # by it. cross runs the build in a container: pass it through.
+      - name: Stamp the release time
+        shell: bash
+        run: |
+          echo "SPKY_CLI_COMMIT_TIME=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+          echo "CROSS_BUILD_ENV_PASSTHROUGH=SPKY_CLI_COMMIT_TIME" >> "$GITHUB_ENV"
+
       - name: Install cross (Linux ARM64)
         if: matrix.cross
         run: cargo install cross --git https://github.com/cross-rs/cross

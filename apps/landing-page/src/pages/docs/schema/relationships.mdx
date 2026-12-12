@@ -53,8 +53,9 @@ permission clause. Create edges with `RELATE`.
 
 ## The `@parent` descriptor
 
-When a `record<...>` field always points at the acting user, mark it `-- @parent`. Sp00ky fills it
-from the auth context on write, so client code can never spoof it.
+When a `record<...>` field points at the record's parent or owner, mark it `-- @parent`. The app
+sets it in the `db.create` that makes the record (an owner field takes the signed-in user's id),
+and the table's `PERMISSIONS` make sure it cannot be spoofed: `FOR create WHERE author = $auth.id`.
 
 <CodeBlock code={parentCode} lang="sql" />
 

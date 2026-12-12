@@ -388,7 +388,7 @@ impl CodeGenerator {
 
                                 // Per-column JSDoc — explains semantics that aren't obvious
                                 // from the runtime flags alone (CRDT requires useCrdtField,
-                                // @parent fields are auto-populated, etc.).
+                                // @parent fields are set by the app on create, etc.).
                                 for line in self.column_jsdoc_lines(
                                     &clean_col_name,
                                     col_type,
@@ -698,7 +698,7 @@ impl CodeGenerator {
         }
         if is_parent {
             lines.push("         *".to_string());
-            lines.push("         * `@parent` — auto-populated server-side from the auth context. Do not write from client code.".to_string());
+            lines.push("         * `@parent`: the record's parent or owner. Set it in the `db.create` that makes the record (an owner field takes the signed-in user's id), and check it in the table's PERMISSIONS (`author = $auth.id`): nothing fills it in for you.".to_string());
         }
         if is_opaque {
             lines.push("         *".to_string());

@@ -2710,17 +2710,105 @@ fn cloudflare_job_config(config: &backend::Sp00kyConfig) -> serde_json::Value {
     serde_json::json!(entries)
 }
 
-pub fn deploy(
+/// What `spky deploy --json` reports in its last line.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct DeployReport {
+    pub slug: Option<String>,
+    pub app_url: Option<String>,
+    pub db_url: Option<String>,
+    pub deployment_id: Option<String>,
+    pub status: Option<String>,
+}
+
+impl DeployReport {
+    /// Take the app and database URLs from a deployment status response:
+    /// `urls.app` / `urls.db` (Cloudflare projects), else the frontend's own
+    /// entry and `urls.surrealdb` (VM projects).
+    pub fn record_urls(&mut self, status: &serde_json::Value, frontend: Option<&str>) {
+        let urls = &status["urls"];
+        let get = |k: &str| urls[k].as_str().filter(|s| !s.is_empty()).map(str::to_string);
+        if let Some(app) = get("app").or_else(|| frontend.and_then(get)) {
+            self.app_url = Some(app);
+        }
+        if let Some(db) = get("db").or_else(|| get("surrealdb")) {
+            self.db_url = Some(db);
+        }
+        if let Some(st) = status["deployment"]["status"].as_str() {
+            self.status = Some(st.to_string());
+        }
+        if self.deployment_id.is_none() {
+            self.deployment_id = id_string(&status["deployment"]["id"]);
+        }
+    }
+
+    /// The `--json` line: `{slug, app_url?, db_url?, deployment_id, status,
+    /// duration_ms}`, plus `error` when the deploy failed.
+    pub fn to_json(&self, duration_ms: u128, error: Option<&str>) -> serde_json::Value {
+        let mut v = serde_json::json!({
+            "slug": self.slug,
+            "deployment_id": self.deployment_id,
+            "status": if error.is_some() {
+                "failed".to_string()
+            } else {
+                self.status.clone().unwrap_or_else(|| "running".to_string())
+            },
+            "duration_ms": duration_ms as u64,
+        });
+        if let Some(u) = &self.app_url {
+            v["app_url"] = serde_json::json!(u);
+        }
+        if let Some(u) = &self.db_url {
+            v["db_url"] = serde_json::json!(u);
+        }
+        if let Some(e) = error {
+            v["error"] = serde_json::json!(e);
+        }
+        v
+    }
+}
+
+fn id_string(v: &serde_json::Value) -> Option<String> {
+    v.as_str()
+        .map(str::to_string)
+        .or_else(|| v.as_u64().map(|n| n.to_string()))
+}
+
+/// `spky deploy`; with `json`, also one machine-readable line on stdout at
+/// the end, success or not, so an agent never has to scrape the log.
+pub fn deploy_reporting(
     upgrade: bool,
     clean: bool,
     only: Vec<String>,
     cache_bust: bool,
     mandatory: bool,
+    json: bool,
+) -> Result<()> {
+    let started = std::time::Instant::now();
+    let mut report = DeployReport::default();
+    let result = deploy(upgrade, clean, only, cache_bust, mandatory, &mut report);
+    if json {
+        let err = result.as_ref().err().map(|e| format!("{e:#}"));
+        println!(
+            "{}",
+            report.to_json(started.elapsed().as_millis(), err.as_deref())
+        );
+    }
+    result
+}
+
+fn deploy(
+    upgrade: bool,
+    clean: bool,
+    only: Vec<String>,
+    cache_bust: bool,
+    mandatory: bool,
+    report: &mut DeployReport,
 ) -> Result<()> {
     // Guided flow: ensure login → project → billing before expensive work
     let creds = ensure_login()?;
     let mut client = CloudClient::new(&creds);
     let (slug, project) = ensure_project(&mut client)?;
+    report.slug = Some(slug.clone());
     let pid = project_id(&project);
     let mut platform = project
         .get("platform")
@@ -3939,6 +4027,7 @@ pub fn deploy(
 
     let deployment: serde_json::Value = resp.into_json().context("Failed to parse response")?;
     let version = deployment["version"].as_u64().unwrap_or(0);
+    report.deployment_id = id_string(&deployment["id"]).or_else(|| Some(version.to_string()));
 
     println!(
         "  Deployment v{} created. Waiting for provisioning...",
@@ -4080,6 +4169,7 @@ pub fn deploy(
                     {
                         if let Ok(status) = status_resp.into_json::<serde_json::Value>() {
                             print_deployment_details(&status);
+                            report.record_urls(&status, config.frontend().map(|(n, _)| n));
 
                             // Data-plane gate: the Phase-1 function apply ran
                             // before the scheduler existed, so confirm now that
@@ -4200,6 +4290,7 @@ pub fn deploy(
             if let Ok(status_resp) = client.get(&format!("/v1/projects/{}/deployment", pid)) {
                 if let Ok(status) = status_resp.into_json::<serde_json::Value>() {
                     print_deployment_details(&status);
+                    report.record_urls(&status, config.frontend().map(|(n, _)| n));
                 }
             }
         }
@@ -4229,6 +4320,12 @@ pub fn deploy(
     if !schema_failures.is_empty() {
         schema_failures.report("Deploy");
         bail!("deploy completed but the internal schema did not apply");
+    }
+
+    // The one line a person (or agent) needs: where the app is.
+    if let Some(app) = &report.app_url {
+        println!();
+        println!("  App: {}", app);
     }
 
     Ok(())
@@ -4438,6 +4535,50 @@ mod version_skew_tests {
             Some("wss://demo-spky-relay.spky.cloud/room")
         );
         assert_eq!(derive_relay_ws_endpoint("http://localhost:8080", "demo"), None);
+    }
+
+    #[test]
+    fn deploy_report_reads_app_and_db_urls() {
+        let mut r = DeployReport {
+            slug: Some("demo".into()),
+            deployment_id: Some("dep_1".into()),
+            ..Default::default()
+        };
+        // Cloudflare: the control plane names the app and database URLs.
+        r.record_urls(
+            &serde_json::json!({
+                "deployment": {"status": "running", "version": 3},
+                "urls": {"app": "https://demo.sp00ky.app", "db": "wss://demo.db.sp00ky.app"}
+            }),
+            Some("web"),
+        );
+        assert_eq!(r.app_url.as_deref(), Some("https://demo.sp00ky.app"));
+        assert_eq!(r.db_url.as_deref(), Some("wss://demo.db.sp00ky.app"));
+        let v = r.to_json(1234, None);
+        assert_eq!(v["slug"], "demo");
+        assert_eq!(v["deployment_id"], "dep_1");
+        assert_eq!(v["status"], "running");
+        assert_eq!(v["duration_ms"], 1234);
+        assert!(v.get("error").is_none());
+
+        // VM: the frontend's own entry and urls.surrealdb.
+        let mut r = DeployReport::default();
+        r.record_urls(
+            &serde_json::json!({
+                "deployment": {"status": "running", "id": 7},
+                "urls": {"web": "https://demo-web.sp00ky.cloud", "surrealdb": "https://demo-db.sp00ky.cloud"}
+            }),
+            Some("web"),
+        );
+        assert_eq!(r.app_url.as_deref(), Some("https://demo-web.sp00ky.cloud"));
+        assert_eq!(r.db_url.as_deref(), Some("https://demo-db.sp00ky.cloud"));
+        assert_eq!(r.deployment_id.as_deref(), Some("7"));
+
+        // Not known yet: omitted, not null; a failure says so.
+        let v = DeployReport::default().to_json(5, Some("boom"));
+        assert!(v.get("app_url").is_none() && v.get("db_url").is_none());
+        assert_eq!(v["status"], "failed");
+        assert_eq!(v["error"], "boom");
     }
 
     #[test]

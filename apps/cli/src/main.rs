@@ -240,6 +240,11 @@ enum Commands {
         /// offered a notification. Broken-build kill-switch.
         #[arg(long)]
         mandatory: bool,
+        /// End with one machine-readable line on stdout:
+        /// `{"slug", "app_url", "db_url", "deployment_id", "status", "duration_ms"}`
+        /// (`status` is `failed`, with an `error`, when the deploy fails).
+        #[arg(long)]
+        json: bool,
     },
     /// Announce an app release to running clients without deploying: updates
     /// the app's `_00_app_release` row (same write `spky deploy` does for
@@ -3468,6 +3473,7 @@ fn main() -> Result<()> {
             allow_schema_downgrade,
             cache_bust,
             mandatory,
+            json,
         }) => {
             if force_schema {
                 std::env::set_var("SPKY_FORCE_SCHEMA", "1");
@@ -3475,7 +3481,7 @@ fn main() -> Result<()> {
             if allow_schema_downgrade {
                 std::env::set_var("SPKY_ALLOW_SCHEMA_DOWNGRADE", "1");
             }
-            cloud::deploy(upgrade, clean, only, cache_bust, mandatory)
+            cloud::deploy_reporting(upgrade, clean, only, cache_bust, mandatory, json)
         }
         Some(Commands::Release {
             app,
@@ -4304,5 +4310,12 @@ mod init_cli_tests {
     fn check_json_parses() {
         let a = Args::try_parse_from(["spky", "check", "--json"]).unwrap();
         assert!(matches!(a.command, Some(Commands::Check { json: true })));
+    }
+
+    #[test]
+    fn deploy_json_parses() {
+        let a = Args::try_parse_from(["spky", "deploy", "--json", "--yes"]).unwrap();
+        assert!(matches!(a.command, Some(Commands::Deploy { json: true, .. })));
+        assert!(a.yes);
     }
 }

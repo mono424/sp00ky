@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=https://sp00ky.cloud/schema/sp00ky.schema.json
 mode: singlenode # "singlenode", "cluster", or "surrealism"
 schema: {{SCHEMA_DIR}}
-buckets: []{{CLIENT_TYPES_SECTION}}
+buckets: []{{CLIENT_TYPES_SECTION}}{{APPS_SECTION}}
 
 # --- Optional configuration (uncomment as needed) ---
 #
@@ -32,20 +32,6 @@ buckets: []{{CLIENT_TYPES_SECTION}}
 # migrationEngine: legacy         # "legacy" (default) or "surrealkit"
 #
 # apps:
-#   web:
-#     type: frontend
-#     dev:
-#       type: npm
-#       script: dev:app
-#     deploy:
-#       dockerfile: ./apps/app/Dockerfile
-#       context: ../
-#       port: 80
-#     env:
-#       dev: '.env.local'
-#       cloud:
-#         vault:
-#           - 'VITE_DB_ENDPOINT'
 #   api:
 #     type: backend
 #     spec: ./api/openapi.yml

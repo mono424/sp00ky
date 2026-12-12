@@ -54,7 +54,6 @@ use anyhow::{Context, Result};
 use backend::{BackendProcessor, DeployMode, Sp00kyConfig, DEFAULT_CONFIG_PATH};
 use clap::{Args as ClapArgs, Parser as ClapParser, Subcommand};
 use codegen::{CodeGenerator, OutputFormat};
-use create::create_project;
 use json_schema::JsonSchemaGenerator;
 use parser::SchemaParser;
 use std::fs;
@@ -93,8 +92,9 @@ struct Args {
 enum Commands {
     /// Print version information
     Version,
-    /// Scaffold a new Sp00ky project in the current directory
-    Init,
+    /// Scaffold a new Sp00ky project: `spky init my-app` (add `--agent` when
+    /// an AI coding agent runs it: no prompts, Markdown next steps)
+    Init(create::InitArgs),
     /// Database migration management
     Migrate {
         #[command(subcommand)]
@@ -3389,7 +3389,7 @@ fn main() -> Result<()> {
 
     match args.command {
         // ── Develop ──────────────────────────────────────────────────────
-        Some(Commands::Init) => create_project(),
+        Some(Commands::Init(init)) => create::run(init),
         Some(Commands::Dev {
             skip_migrations,
             apply_migrations,
@@ -3421,13 +3421,12 @@ fn main() -> Result<()> {
             let resolved_config = config.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH));
             handle_lint(&resolved_config)
         }
-        Some(Commands::Doctor { json }) => {
-            let project_dir = args.path.as_deref().unwrap_or_else(|| Path::new("."));
-            doctor::run(json, project_dir, false)
-        }
+        // `--path` already moved the process there (above), so the project
+        // is the current directory: joining `--path` again would double it.
+        Some(Commands::Doctor { json }) => doctor::run(json, Path::new("."), false),
         Some(Commands::Verify { fix }) => verify::run(fix),
         Some(Commands::Agents { action }) => {
-            let project_dir = args.path.as_deref().unwrap_or_else(|| Path::new("."));
+            let project_dir = Path::new(".");
             match action {
                 AgentsCommands::Init { force, out } => {
                     agents::init(force, out.as_deref(), project_dir)
@@ -4235,5 +4234,57 @@ mod client_schema_value_strip_tests {
         assert!(!out.contains("audit_log"), "got:\n{out}");
         assert!(!out.contains("@nosync"), "orphan comment must be gone:\n{out}");
         assert!(out.contains("DEFINE TABLE game"), "got:\n{out}");
+    }
+}
+
+#[cfg(test)]
+mod init_cli_tests {
+    use super::{Args, Commands};
+    use crate::create::{CodegenFormat, ProjectKind, SchemaTemplate, Template};
+    use crate::package_manager::PackageManager;
+    use clap::Parser;
+
+    fn init(argv: &[&str]) -> (crate::create::InitArgs, bool) {
+        let args = Args::try_parse_from(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+        match args.command {
+            Some(Commands::Init(i)) => (i, args.yes),
+            other => panic!("expected init, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bare_init_still_parses_for_the_guided_flow() {
+        let (a, yes) = init(&["spky", "init"]);
+        assert!(a.name.is_none() && a.template.is_none() && !a.agent && !yes);
+    }
+
+    #[test]
+    fn every_init_flag_parses() {
+        let (a, yes) = init(&[
+            "spky", "init", "demo", "--template", "react", "--schema", "example", "--kind", "full",
+            "--codegen", "ts", "--pm", "bun", "--no-git", "--no-install", "--agent", "-y",
+        ]);
+        assert_eq!(a.name.as_deref(), Some("demo"));
+        assert_eq!(a.template, Some(Template::React));
+        assert_eq!(a.schema, Some(SchemaTemplate::Example));
+        assert_eq!(a.kind, Some(ProjectKind::Full));
+        assert_eq!(a.codegen, Some(CodegenFormat::TypeScript));
+        assert_eq!(a.pm, Some(PackageManager::Bun));
+        assert!(a.no_git && a.no_install && a.agent && yes);
+
+        let (a, _) = init(&["spky", "init", "s", "--kind", "schema", "--codegen", "dart"]);
+        assert_eq!(a.kind, Some(ProjectKind::Schema));
+        assert_eq!(a.codegen, Some(CodegenFormat::Dart));
+        let (a, _) = init(&["spky", "init", "s", "--codegen", "typescript", "--pm", "pnpm"]);
+        assert_eq!(a.codegen, Some(CodegenFormat::TypeScript));
+        assert_eq!(a.pm, Some(PackageManager::Pnpm));
+    }
+
+    #[test]
+    fn unknown_values_are_rejected_by_name() {
+        let err = Args::try_parse_from(["spky", "init", "x", "--template", "vue"]).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("solid") && msg.contains("react"), "{msg}");
+        assert!(Args::try_parse_from(["spky", "init", "x", "--pm", "yarn"]).is_err());
     }
 }

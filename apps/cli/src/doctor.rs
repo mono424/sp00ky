@@ -146,7 +146,7 @@ fn check_config(config_path: &Path) -> std::result::Result<(Sp00kyConfig, Check)
     if !config_path.exists() {
         return Err(Check::fail(
             "config",
-            "spky create  # scaffold sp00ky.yml",
+            "npx spky init <name>  # scaffold a project with sp00ky.yml",
             format!("{} not found", config_path.display()),
         ));
     }

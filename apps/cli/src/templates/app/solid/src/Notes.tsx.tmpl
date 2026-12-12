@@ -1,0 +1,77 @@
+import { createSignal, For, Show } from 'solid-js';
+import { useDb, useQuery } from '@spooky-sync/client-solid';
+import type { schema } from './schema.gen';
+import { useAuth } from './auth';
+
+// The two patterns most screens need: a live list and an optimistic write.
+export function Notes() {
+  const db = useDb<typeof schema>();
+  const auth = useAuth();
+  const [text, setText] = createSignal('');
+
+  // Live query: re-renders whenever a matching row changes, on this device
+  // or on any other. Always end the builder with `.build()`.
+  const notes = useQuery(() =>
+    db.query('{{LIST_TABLE}}').orderBy('created_at', 'desc').limit(50).build()
+  );
+
+  // Optimistic write: the row lands in the local cache, and on screen, at
+  // once; the sync engine sends it to the server in the background. Ids are
+  // full `table:key` strings.
+  const add = async (e: Event) => {
+    e.preventDefault();
+    const value = text().trim();
+    const me = auth.userId();
+    if (!value || !me) return;
+    setText('');
+    await db.create('{{LIST_TABLE}}:' + crypto.randomUUID().replace(/-/g, ''), {
+      {{CREATE_FIELDS}}
+    });
+  };
+
+  return (
+    <div class="bg-zinc-900 border border-white/[0.06] rounded-xl p-6">
+      <form onSubmit={add} class="flex gap-2 mb-6">
+        <input
+          value={text()}
+          onInput={(e) => setText(e.currentTarget.value)}
+          placeholder="Write something..."
+          class="flex-1 bg-zinc-950 border border-white/[0.06] rounded-lg px-3 py-2 text-white placeholder-zinc-500 focus:outline-none focus:border-zinc-600"
+        />
+        <button
+          type="submit"
+          class="bg-white text-zinc-900 font-medium px-4 rounded-lg hover:bg-zinc-200 transition-colors"
+        >
+          Add
+        </button>
+      </form>
+
+      <Show
+        when={(notes.data() ?? []).length > 0}
+        fallback={
+          <p class="text-zinc-500 text-sm">
+            {notes.isLoading() ? 'Loading...' : 'Nothing yet. Add the first one.'}
+          </p>
+        }
+      >
+        <ul class="space-y-2">
+          <For each={notes.data() ?? []}>
+            {(note) => (
+              <li class="flex items-center justify-between bg-zinc-950 border border-white/[0.06] rounded-lg px-3 py-2">
+                <span class="text-zinc-200 text-sm">{note.{{LIST_FIELD}}}</span>
+                <Show when={String(note.author) === auth.userId()}>
+                  <button
+                    onClick={() => db.delete('{{LIST_TABLE}}', note.id)}
+                    class="text-xs text-zinc-500 hover:text-red-400 transition-colors"
+                  >
+                    Delete
+                  </button>
+                </Show>
+              </li>
+            )}
+          </For>
+        </ul>
+      </Show>
+    </div>
+  );
+}

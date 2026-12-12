@@ -5,6 +5,7 @@ mod annotations;
 mod backend;
 mod bucket;
 mod channel_schema;
+mod check;
 mod cloud;
 mod codegen;
 mod create;
@@ -150,6 +151,16 @@ enum Commands {
     /// migration state. Designed as the agent feedback loop after a schema
     /// edit. Use `--json` for an LLM-readable structured contract.
     Doctor {
+        /// Emit results as JSON instead of human-readable text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check the project the way an agent should after every change: schema
+    /// parses, generated types are current (regenerated when stale), the app
+    /// typechecks, and the schema has no unrecorded migration (with Docker).
+    /// Exits non-zero on any failure; `--json` prints
+    /// `{"ok", "checks": [{"name", "status", "message", "hint", "file", "line"}]}`.
+    Check {
         /// Emit results as JSON instead of human-readable text.
         #[arg(long)]
         json: bool,
@@ -3424,6 +3435,7 @@ fn main() -> Result<()> {
         // `--path` already moved the process there (above), so the project
         // is the current directory: joining `--path` again would double it.
         Some(Commands::Doctor { json }) => doctor::run(json, Path::new("."), false),
+        Some(Commands::Check { json }) => check::run(json, Path::new(".")),
         Some(Commands::Verify { fix }) => verify::run(fix),
         Some(Commands::Agents { action }) => {
             let project_dir = Path::new(".");
@@ -4286,5 +4298,11 @@ mod init_cli_tests {
         let msg = err.to_string();
         assert!(msg.contains("solid") && msg.contains("react"), "{msg}");
         assert!(Args::try_parse_from(["spky", "init", "x", "--pm", "yarn"]).is_err());
+    }
+
+    #[test]
+    fn check_json_parses() {
+        let a = Args::try_parse_from(["spky", "check", "--json"]).unwrap();
+        assert!(matches!(a.command, Some(Commands::Check { json: true })));
     }
 }

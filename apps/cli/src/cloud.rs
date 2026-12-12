@@ -927,9 +927,10 @@ fn ensure_billing_active(
 /// Open Stripe checkout and poll until payment completes.
 fn wait_for_billing(client: &mut CloudClient, slug: &str) -> Result<()> {
     // The plan follows the project's hosting: a pay-as-you-go (Cloudflare)
-    // project pays for that plan, monthly; a VM project pays for Pro, or picks
-    // between Starter and Pro if it is already on Starter, which takes no new
-    // projects for now. Crossing between the two is refused by the API.
+    // project pays for that plan, monthly; a VM project pays for Pro. Starter
+    // is closed (the API answers `plan_closed`), so even a project created on
+    // it checks out as Pro. Crossing between the two hostings is refused by
+    // the API.
     let current_plan = fetch_project(client, slug)?
         .and_then(|p| p["plan"].as_str().map(|s| s.to_string()))
         .unwrap_or_else(|| "payg".to_string());
@@ -941,21 +942,7 @@ fn wait_for_billing(client: &mut CloudClient, slug: &str) -> Result<()> {
         );
     }
     let payg = current_plan == "payg";
-    let plan = if payg {
-        "payg"
-    } else if current_plan != "starter" {
-        "pro"
-    } else if is_interactive() {
-        let selection = inquire::Select::new("Select a plan:", vec!["Starter", "Pro"])
-            .prompt()
-            .context("Failed to select plan")?;
-        match selection {
-            "Pro" => "pro",
-            _ => "starter",
-        }
-    } else {
-        "starter"
-    };
+    let plan = if payg { "payg" } else { "pro" };
 
     // Billing interval selection (pay as you go bills monthly)
     let interval = if payg {
@@ -989,8 +976,14 @@ fn wait_for_billing(client: &mut CloudClient, slug: &str) -> Result<()> {
         .as_str()
         .context("No checkout URL in response")?;
 
-    println!("  Opening Stripe checkout...");
-    let _ = open::that(url);
+    // Always print the link: an agent driving the CLI cannot see a browser
+    // tab it opened, and a headless machine has no browser to open. The user
+    // needs the URL to pay.
+    println!("  Checkout: {}", url);
+    println!("  Open that link to pay; the project activates as soon as Stripe confirms.");
+    if std::io::stdout().is_terminal() {
+        let _ = open::that(url);
+    }
     println!("  Waiting for payment to complete... (press Ctrl+C to cancel)");
 
     // Poll project status every 3 seconds, timeout after 10 minutes
@@ -7481,7 +7474,7 @@ pub fn billing(action: Option<CloudBillingCommands>) -> Result<()> {
             match current_plan {
                 "payg" => {
                     println!("  Pay as you go is the only plan for Cloudflare projects.");
-                    println!("  Moving to VM hosting (Pro) needs a new project: `spky project create --plan starter`.");
+                    println!("  Moving to VM hosting (Pro) needs a new project: `spky project create --plan pro`.");
                     return Ok(());
                 }
                 "free" => {
@@ -7492,20 +7485,11 @@ pub fn billing(action: Option<CloudBillingCommands>) -> Result<()> {
                 _ => {}
             }
 
-            // Plan selection (VM plans). Starter takes no new projects for now,
-            // so only a project already on it is offered it.
-            let plans = if current_plan == "starter" {
-                vec!["Starter", "Pro"]
-            } else {
-                vec!["Pro"]
-            };
-            let plan_selection = inquire::Select::new("Select a plan:", plans)
-                .prompt()
-                .context("Failed to select plan")?;
-            let new_plan = match plan_selection {
-                "Pro" => "pro",
-                _ => "starter",
-            };
+            // Plan selection (VM plans). Starter is closed (the API refuses it
+            // with `plan_closed`, even for a project already on it), so Pro is
+            // the one VM plan to move to.
+            let new_plan = "pro";
+            println!("  Plan: Pro (VMs)");
 
             // Billing interval selection
             let intervals = vec!["Monthly", "Yearly"];
@@ -7560,6 +7544,18 @@ pub fn billing(action: Option<CloudBillingCommands>) -> Result<()> {
         None => {
             let slug = resolve_project_slug()?;
 
+            // A project still waiting for its first payment needs a checkout,
+            // not the portal: the tenant may already be a Stripe customer
+            // (another project), and the portal cannot start a subscription,
+            // so a second project would never activate.
+            let pending = fetch_project(&mut client, &slug)?
+                .map(|p| p["status"].as_str() == Some("pending_payment"))
+                .unwrap_or(false);
+            if pending {
+                println!("Starting checkout for '{}'...", slug);
+                return wait_for_billing(&mut client, &slug);
+            }
+
             // Try portal first, fall back to checkout if no billing account yet
             match client.post("/v1/billing/portal", &serde_json::json!({})) {
                 Ok(resp) => {
@@ -7568,8 +7564,10 @@ pub fn billing(action: Option<CloudBillingCommands>) -> Result<()> {
                     let url = data["url"]
                         .as_str()
                         .context("No billing portal URL in response")?;
-                    println!("Opening billing portal...");
-                    open::that(url).context("Failed to open browser")?;
+                    println!("Billing portal: {}", url);
+                    if std::io::stdout().is_terminal() {
+                        let _ = open::that(url);
+                    }
                 }
                 Err(_) => {
                     // No billing account — start checkout and wait for payment

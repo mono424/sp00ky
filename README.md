@@ -35,7 +35,17 @@
 
 ## Quick Start
 
-### Install
+### New project
+
+```bash
+npx -y @spooky-sync/cli@latest init my-app                    # Solid (default)
+npx -y @spooky-sync/cli@latest init my-app --template react   # React
+```
+
+From an AI coding agent, add `--agent`: it never prompts and ends with next steps written for the
+agent. See the [quickstart](https://sp00ky.cloud/docs/quickstart).
+
+### Install into an existing app
 
 ```bash
 pnpm add @spooky-sync/client-solid

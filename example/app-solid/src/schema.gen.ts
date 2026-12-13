@@ -57,8 +57,6 @@ export const schema = {
          * `thread` — string
          *
          * Record ID. Pass the full `'<table>:<id>'` string when reading or writing.
-         *
-         * `@parent` — auto-populated server-side from the auth context. Do not write from client code.
          */
         thread: { type: 'string' as const, recordId: true, optional: false },
       },
@@ -155,8 +153,6 @@ export const schema = {
          * `author` — string
          *
          * Record ID. Pass the full `'<table>:<id>'` string when reading or writing.
-         *
-         * `@parent` — auto-populated server-side from the auth context. Do not write from client code.
          */
         author: { type: 'string' as const, recordId: true, optional: false },
         /**
@@ -483,7 +479,6 @@ DEFINE FIELD title_suggestion ON TABLE thread TYPE option<string>;
 DEFINE FIELD content_suggestion ON TABLE thread TYPE option<string>;
 
 DEFINE FIELD author ON TABLE thread TYPE option<record<user>>;
- -- @parent
 
 DEFINE FIELD created_at ON TABLE thread TYPE option<datetime>;
 
@@ -499,7 +494,6 @@ DEFINE TABLE comment SCHEMAFULL
 PERMISSIONS FOR select, create, update, delete WHERE true;
 
 DEFINE FIELD thread ON TABLE comment TYPE option<record<thread>>;
- -- @parent
 
 DEFINE FIELD content ON TABLE comment TYPE option<string> ASSERT $value != NONE AND string::len($value) > 0;
 

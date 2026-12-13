@@ -37,7 +37,7 @@ The rules, checked by `spky generate`:
   tables never fan out.
 - An `@ephemeral` field must be optional (`TYPE option<...>`): the database never gets a value
   for it.
-- `@ephemeral` cannot be combined with `@crdt`, `@opaque`, `@nosync`, `@parent` or `@cursor`, and
+- `@ephemeral` cannot be combined with `@crdt`, `@opaque`, `@nosync` or `@cursor`, and
   you cannot filter or order on it (the query builder throws).
 - A `@channel` table cannot be `@nosync`.
 

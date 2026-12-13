@@ -614,7 +614,7 @@ DEFINE FIELD title_suggestion ON TABLE thread TYPE option<string>;
 
 DEFINE FIELD content_suggestion ON TABLE thread TYPE option<string>;
 
-DEFINE FIELD author ON TABLE thread TYPE option<record<user>>; -- @parent
+DEFINE FIELD author ON TABLE thread TYPE option<record<user>>;
 
 DEFINE FIELD created_at ON TABLE thread TYPE option<datetime>
     VALUE time::now();
@@ -630,7 +630,7 @@ DEFINE FIELD published ON TABLE thread TYPE option<bool> VALUE \$value OR false;
 DEFINE TABLE comment SCHEMAFULL
 PERMISSIONS FOR select, create, update, delete WHERE true;
 
-DEFINE FIELD thread ON TABLE comment TYPE option<record<thread>>; -- @parent
+DEFINE FIELD thread ON TABLE comment TYPE option<record<thread>>;
 
 DEFINE FIELD content ON TABLE comment TYPE option<string>
     ASSERT \$value != NONE AND string::len(\$value) > 0;

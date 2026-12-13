@@ -12,8 +12,9 @@ import CardGrid from '../../components/ui/CardGrid.astro';
 import LinkCard from '../../components/ui/LinkCard.astro';
 
 <Note>
-  Starting fresh? [`spky init`](/docs/quickstart) scaffolds the project, installs everything and
-  generates types in one go. This page is for adding Sp00ky to an existing codebase.
+  Starting fresh? [`npx -y @spooky-sync/cli@latest init my-app`](/docs/quickstart) scaffolds a
+  Solid or React project (`--template react`), installs everything and generates types in one go;
+  add `--agent` when a coding agent runs it. This page is for adding Sp00ky to an existing codebase.
 </Note>
 
 **Requirements:** Node.js 22.12 or newer (the workspace pins `>=22.21.1`), and Docker for the local
@@ -59,9 +60,11 @@ default.
   <Step title="Verify">
     <CodeBlock code={doctorCode} lang="bash" />
 
-    `spky doctor` checks that `sp00ky.yml` parses, the schema source exists, generated types are
-    current, and the migrations directory is in place. Each failed check prints the command that
-    fixes it. Re-run it after every schema edit. It's the fastest feedback loop there is.
+    `spky check` confirms that `sp00ky.yml` is valid, the schema parses, the generated types are
+    current (it regenerates stale ones), the app typechecks and, with Docker running, that every
+    schema change is recorded in a migration. Each failed check prints what fixes it, and `--json`
+    gives the same report to a script or an agent. Re-run it after every schema edit. `spky doctor`
+    is the broader health report (Docker, outbox schemas, redacted keys).
   </Step>
 </Steps>
 
@@ -98,7 +101,7 @@ export const cliCode = `pnpm add -D @spooky-sync/cli`;
 
 export const sdkCode = `pnpm add @spooky-sync/core @spooky-sync/client-solid`;
 
-export const devCode = `spky dev`;
+export const devCode = `npx spky dev`;
 
 export const composeCode = `services:
   surrealdb:
@@ -110,7 +113,7 @@ export const composeCode = `services:
       - ./data:/data
 
   ssp:
-    image: ghcr.io/sp00ky-org/ssp-server:latest
+    image: mono424/spooky-ssp:latest
     environment:
       - SPKY_DB_URL=http://surrealdb:8000
       - SPKY_DB_USER=root
@@ -122,4 +125,4 @@ export const composeCode = `services:
 
 export const composeUpCode = `docker compose up -d`;
 
-export const doctorCode = `spky doctor`;
+export const doctorCode = `npx spky check`;

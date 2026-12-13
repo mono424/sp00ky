@@ -1,0 +1,12 @@
+/// <reference types="vite/client" />
+
+interface ImportMetaEnv {
+  /** SurrealDB endpoint the app syncs with; `spky deploy` sets it. */
+  readonly VITE_DB_ENDPOINT?: string;
+  readonly VITE_DB_NS?: string;
+  readonly VITE_DB_DB?: string;
+}
+
+interface ImportMeta {
+  readonly env: ImportMetaEnv;
+}

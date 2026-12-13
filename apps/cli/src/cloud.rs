@@ -927,9 +927,10 @@ fn ensure_billing_active(
 /// Open Stripe checkout and poll until payment completes.
 fn wait_for_billing(client: &mut CloudClient, slug: &str) -> Result<()> {
     // The plan follows the project's hosting: a pay-as-you-go (Cloudflare)
-    // project pays for that plan, monthly; a VM project pays for Pro, or picks
-    // between Starter and Pro if it is already on Starter, which takes no new
-    // projects for now. Crossing between the two is refused by the API.
+    // project pays for that plan, monthly; a VM project pays for Pro. Starter
+    // is closed (the API answers `plan_closed`), so even a project created on
+    // it checks out as Pro. Crossing between the two hostings is refused by
+    // the API.
     let current_plan = fetch_project(client, slug)?
         .and_then(|p| p["plan"].as_str().map(|s| s.to_string()))
         .unwrap_or_else(|| "payg".to_string());
@@ -941,21 +942,7 @@ fn wait_for_billing(client: &mut CloudClient, slug: &str) -> Result<()> {
         );
     }
     let payg = current_plan == "payg";
-    let plan = if payg {
-        "payg"
-    } else if current_plan != "starter" {
-        "pro"
-    } else if is_interactive() {
-        let selection = inquire::Select::new("Select a plan:", vec!["Starter", "Pro"])
-            .prompt()
-            .context("Failed to select plan")?;
-        match selection {
-            "Pro" => "pro",
-            _ => "starter",
-        }
-    } else {
-        "starter"
-    };
+    let plan = if payg { "payg" } else { "pro" };
 
     // Billing interval selection (pay as you go bills monthly)
     let interval = if payg {
@@ -989,8 +976,14 @@ fn wait_for_billing(client: &mut CloudClient, slug: &str) -> Result<()> {
         .as_str()
         .context("No checkout URL in response")?;
 
-    println!("  Opening Stripe checkout...");
-    let _ = open::that(url);
+    // Always print the link: an agent driving the CLI cannot see a browser
+    // tab it opened, and a headless machine has no browser to open. The user
+    // needs the URL to pay.
+    println!("  Checkout: {}", url);
+    println!("  Open that link to pay; the project activates as soon as Stripe confirms.");
+    if std::io::stdout().is_terminal() {
+        let _ = open::that(url);
+    }
     println!("  Waiting for payment to complete... (press Ctrl+C to cancel)");
 
     // Poll project status every 3 seconds, timeout after 10 minutes
@@ -2717,17 +2710,105 @@ fn cloudflare_job_config(config: &backend::Sp00kyConfig) -> serde_json::Value {
     serde_json::json!(entries)
 }
 
-pub fn deploy(
+/// What `spky deploy --json` reports in its last line.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct DeployReport {
+    pub slug: Option<String>,
+    pub app_url: Option<String>,
+    pub db_url: Option<String>,
+    pub deployment_id: Option<String>,
+    pub status: Option<String>,
+}
+
+impl DeployReport {
+    /// Take the app and database URLs from a deployment status response:
+    /// `urls.app` / `urls.db` (Cloudflare projects), else the frontend's own
+    /// entry and `urls.surrealdb` (VM projects).
+    pub fn record_urls(&mut self, status: &serde_json::Value, frontend: Option<&str>) {
+        let urls = &status["urls"];
+        let get = |k: &str| urls[k].as_str().filter(|s| !s.is_empty()).map(str::to_string);
+        if let Some(app) = get("app").or_else(|| frontend.and_then(get)) {
+            self.app_url = Some(app);
+        }
+        if let Some(db) = get("db").or_else(|| get("surrealdb")) {
+            self.db_url = Some(db);
+        }
+        if let Some(st) = status["deployment"]["status"].as_str() {
+            self.status = Some(st.to_string());
+        }
+        if self.deployment_id.is_none() {
+            self.deployment_id = id_string(&status["deployment"]["id"]);
+        }
+    }
+
+    /// The `--json` line: `{slug, app_url?, db_url?, deployment_id, status,
+    /// duration_ms}`, plus `error` when the deploy failed.
+    pub fn to_json(&self, duration_ms: u128, error: Option<&str>) -> serde_json::Value {
+        let mut v = serde_json::json!({
+            "slug": self.slug,
+            "deployment_id": self.deployment_id,
+            "status": if error.is_some() {
+                "failed".to_string()
+            } else {
+                self.status.clone().unwrap_or_else(|| "running".to_string())
+            },
+            "duration_ms": duration_ms as u64,
+        });
+        if let Some(u) = &self.app_url {
+            v["app_url"] = serde_json::json!(u);
+        }
+        if let Some(u) = &self.db_url {
+            v["db_url"] = serde_json::json!(u);
+        }
+        if let Some(e) = error {
+            v["error"] = serde_json::json!(e);
+        }
+        v
+    }
+}
+
+fn id_string(v: &serde_json::Value) -> Option<String> {
+    v.as_str()
+        .map(str::to_string)
+        .or_else(|| v.as_u64().map(|n| n.to_string()))
+}
+
+/// `spky deploy`; with `json`, also one machine-readable line on stdout at
+/// the end, success or not, so an agent never has to scrape the log.
+pub fn deploy_reporting(
     upgrade: bool,
     clean: bool,
     only: Vec<String>,
     cache_bust: bool,
     mandatory: bool,
+    json: bool,
+) -> Result<()> {
+    let started = std::time::Instant::now();
+    let mut report = DeployReport::default();
+    let result = deploy(upgrade, clean, only, cache_bust, mandatory, &mut report);
+    if json {
+        let err = result.as_ref().err().map(|e| format!("{e:#}"));
+        println!(
+            "{}",
+            report.to_json(started.elapsed().as_millis(), err.as_deref())
+        );
+    }
+    result
+}
+
+fn deploy(
+    upgrade: bool,
+    clean: bool,
+    only: Vec<String>,
+    cache_bust: bool,
+    mandatory: bool,
+    report: &mut DeployReport,
 ) -> Result<()> {
     // Guided flow: ensure login → project → billing before expensive work
     let creds = ensure_login()?;
     let mut client = CloudClient::new(&creds);
     let (slug, project) = ensure_project(&mut client)?;
+    report.slug = Some(slug.clone());
     let pid = project_id(&project);
     let mut platform = project
         .get("platform")
@@ -3946,6 +4027,7 @@ pub fn deploy(
 
     let deployment: serde_json::Value = resp.into_json().context("Failed to parse response")?;
     let version = deployment["version"].as_u64().unwrap_or(0);
+    report.deployment_id = id_string(&deployment["id"]).or_else(|| Some(version.to_string()));
 
     println!(
         "  Deployment v{} created. Waiting for provisioning...",
@@ -4087,6 +4169,7 @@ pub fn deploy(
                     {
                         if let Ok(status) = status_resp.into_json::<serde_json::Value>() {
                             print_deployment_details(&status);
+                            report.record_urls(&status, config.frontend().map(|(n, _)| n));
 
                             // Data-plane gate: the Phase-1 function apply ran
                             // before the scheduler existed, so confirm now that
@@ -4207,6 +4290,7 @@ pub fn deploy(
             if let Ok(status_resp) = client.get(&format!("/v1/projects/{}/deployment", pid)) {
                 if let Ok(status) = status_resp.into_json::<serde_json::Value>() {
                     print_deployment_details(&status);
+                    report.record_urls(&status, config.frontend().map(|(n, _)| n));
                 }
             }
         }
@@ -4236,6 +4320,12 @@ pub fn deploy(
     if !schema_failures.is_empty() {
         schema_failures.report("Deploy");
         bail!("deploy completed but the internal schema did not apply");
+    }
+
+    // The one line a person (or agent) needs: where the app is.
+    if let Some(app) = &report.app_url {
+        println!();
+        println!("  App: {}", app);
     }
 
     Ok(())
@@ -4445,6 +4535,50 @@ mod version_skew_tests {
             Some("wss://demo-spky-relay.spky.cloud/room")
         );
         assert_eq!(derive_relay_ws_endpoint("http://localhost:8080", "demo"), None);
+    }
+
+    #[test]
+    fn deploy_report_reads_app_and_db_urls() {
+        let mut r = DeployReport {
+            slug: Some("demo".into()),
+            deployment_id: Some("dep_1".into()),
+            ..Default::default()
+        };
+        // Cloudflare: the control plane names the app and database URLs.
+        r.record_urls(
+            &serde_json::json!({
+                "deployment": {"status": "running", "version": 3},
+                "urls": {"app": "https://demo.sp00ky.app", "db": "wss://demo.db.sp00ky.app"}
+            }),
+            Some("web"),
+        );
+        assert_eq!(r.app_url.as_deref(), Some("https://demo.sp00ky.app"));
+        assert_eq!(r.db_url.as_deref(), Some("wss://demo.db.sp00ky.app"));
+        let v = r.to_json(1234, None);
+        assert_eq!(v["slug"], "demo");
+        assert_eq!(v["deployment_id"], "dep_1");
+        assert_eq!(v["status"], "running");
+        assert_eq!(v["duration_ms"], 1234);
+        assert!(v.get("error").is_none());
+
+        // VM: the frontend's own entry and urls.surrealdb.
+        let mut r = DeployReport::default();
+        r.record_urls(
+            &serde_json::json!({
+                "deployment": {"status": "running", "id": 7},
+                "urls": {"web": "https://demo-web.sp00ky.cloud", "surrealdb": "https://demo-db.sp00ky.cloud"}
+            }),
+            Some("web"),
+        );
+        assert_eq!(r.app_url.as_deref(), Some("https://demo-web.sp00ky.cloud"));
+        assert_eq!(r.db_url.as_deref(), Some("https://demo-db.sp00ky.cloud"));
+        assert_eq!(r.deployment_id.as_deref(), Some("7"));
+
+        // Not known yet: omitted, not null; a failure says so.
+        let v = DeployReport::default().to_json(5, Some("boom"));
+        assert!(v.get("app_url").is_none() && v.get("db_url").is_none());
+        assert_eq!(v["status"], "failed");
+        assert_eq!(v["error"], "boom");
     }
 
     #[test]
@@ -7481,7 +7615,7 @@ pub fn billing(action: Option<CloudBillingCommands>) -> Result<()> {
             match current_plan {
                 "payg" => {
                     println!("  Pay as you go is the only plan for Cloudflare projects.");
-                    println!("  Moving to VM hosting (Pro) needs a new project: `spky project create --plan starter`.");
+                    println!("  Moving to VM hosting (Pro) needs a new project: `spky project create --plan pro`.");
                     return Ok(());
                 }
                 "free" => {
@@ -7492,20 +7626,11 @@ pub fn billing(action: Option<CloudBillingCommands>) -> Result<()> {
                 _ => {}
             }
 
-            // Plan selection (VM plans). Starter takes no new projects for now,
-            // so only a project already on it is offered it.
-            let plans = if current_plan == "starter" {
-                vec!["Starter", "Pro"]
-            } else {
-                vec!["Pro"]
-            };
-            let plan_selection = inquire::Select::new("Select a plan:", plans)
-                .prompt()
-                .context("Failed to select plan")?;
-            let new_plan = match plan_selection {
-                "Pro" => "pro",
-                _ => "starter",
-            };
+            // Plan selection (VM plans). Starter is closed (the API refuses it
+            // with `plan_closed`, even for a project already on it), so Pro is
+            // the one VM plan to move to.
+            let new_plan = "pro";
+            println!("  Plan: Pro (VMs)");
 
             // Billing interval selection
             let intervals = vec!["Monthly", "Yearly"];
@@ -7560,6 +7685,18 @@ pub fn billing(action: Option<CloudBillingCommands>) -> Result<()> {
         None => {
             let slug = resolve_project_slug()?;
 
+            // A project still waiting for its first payment needs a checkout,
+            // not the portal: the tenant may already be a Stripe customer
+            // (another project), and the portal cannot start a subscription,
+            // so a second project would never activate.
+            let pending = fetch_project(&mut client, &slug)?
+                .map(|p| p["status"].as_str() == Some("pending_payment"))
+                .unwrap_or(false);
+            if pending {
+                println!("Starting checkout for '{}'...", slug);
+                return wait_for_billing(&mut client, &slug);
+            }
+
             // Try portal first, fall back to checkout if no billing account yet
             match client.post("/v1/billing/portal", &serde_json::json!({})) {
                 Ok(resp) => {
@@ -7568,8 +7705,10 @@ pub fn billing(action: Option<CloudBillingCommands>) -> Result<()> {
                     let url = data["url"]
                         .as_str()
                         .context("No billing portal URL in response")?;
-                    println!("Opening billing portal...");
-                    open::that(url).context("Failed to open browser")?;
+                    println!("Billing portal: {}", url);
+                    if std::io::stdout().is_terminal() {
+                        let _ = open::that(url);
+                    }
                 }
                 Err(_) => {
                     // No billing account — start checkout and wait for payment

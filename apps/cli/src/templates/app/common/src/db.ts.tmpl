@@ -1,0 +1,19 @@
+import type { SyncedDbConfig } from '{{CLIENT_PKG}}';
+import { schema, SURQL_SCHEMA } from './schema.gen';
+
+// Where the app syncs. `spky dev` serves SurrealDB on ws://localhost:8666/rpc
+// in namespace/database main/main; `spky deploy` builds the app with
+// VITE_DB_ENDPOINT, VITE_DB_NS and VITE_DB_DB set to the deployed database,
+// so this one file works locally and in production.
+export const dbConfig: SyncedDbConfig<typeof schema> = {
+  schema,
+  schemaSurql: SURQL_SCHEMA,
+  persistenceClient: 'localstorage',
+  logLevel: import.meta.env.DEV ? 'debug' : 'warn',
+  database: {
+    namespace: import.meta.env.VITE_DB_NS ?? 'main',
+    database: import.meta.env.VITE_DB_DB ?? 'main',
+    endpoint: import.meta.env.VITE_DB_ENDPOINT ?? 'ws://localhost:8666/rpc',
+    store: 'memory',
+  },
+};

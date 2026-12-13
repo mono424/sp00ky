@@ -143,7 +143,7 @@ DEFINE FIELD body ON thread TYPE option<string>;
 
 DEFINE TABLE comment SCHEMAFULL PERMISSIONS FOR select WHERE true;
 DEFINE FIELD body ON comment TYPE string;
-DEFINE FIELD thread ON comment TYPE record<thread>; -- @parent
+DEFINE FIELD thread ON comment TYPE record<thread>;
 DEFINE FIELD author ON comment TYPE record<user>;
 DEFINE FIELD created_at ON comment TYPE datetime
   DEFAULT time::now()
@@ -290,7 +290,6 @@ pub struct Comment {
     /// The record id, `table:key`.
     pub id: String,
     pub body: String,
-    /// Parent link: the row this one belongs to.
     pub thread: String,
     pub author: String,
     pub created_at: ::spooky_core::typed::Datetime,

@@ -293,7 +293,7 @@ impl SchemaParser {
                          over channels: add `-- @channel` above `DEFINE TABLE {table_name}`."
                     );
                 }
-                for other in ["crdt", "opaque", "nosync", "parent", "cursor"] {
+                for other in ["crdt", "opaque", "nosync", "cursor"] {
                     if crate::annotations::has_annotation(&field.annotations, other) {
                         anyhow::bail!(
                             "Field '{table_name}.{field_name}' cannot be both `-- @ephemeral` \

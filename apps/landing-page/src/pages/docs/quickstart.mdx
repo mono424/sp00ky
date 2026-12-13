@@ -1,7 +1,7 @@
 ---
 layout: ../../layouts/DocsLayout.astro
 title: Quickstart
-description: From an empty directory to a live, offline-capable app syncing across two browser tabs. About five minutes.
+description: From an empty directory to a live, offline-capable app syncing across two browser tabs, in Solid or React. About five minutes.
 ---
 
 import CodeBlock from '../../components/ui/CodeBlock.astro';
@@ -11,30 +11,54 @@ import Note from '../../components/ui/Note.astro';
 import CardGrid from '../../components/ui/CardGrid.astro';
 import LinkCard from '../../components/ui/LinkCard.astro';
 
-You'll need **Node.js 22.12+** and a running **Docker** daemon. Nothing else: the CLI brings up
-SurrealDB and the sync engine itself.
+You'll need **Node.js 22.12+**. Running the stack on your machine (`spky dev`) and recording
+migrations also need a running **Docker** daemon; scaffolding, `spky check` and building do not.
+
+## With an AI coding agent
+
+Paste this into Claude Code, Cursor or Codex, in an empty folder:
+
+<CodeBlock code={agentPrompt} lang="text" />
+
+`init --agent` never asks a question. It scaffolds the project, installs it, generates the types and
+ends with Markdown next steps written for the agent: where the schema is, the rules that matter, and
+the `spky check --json` loop to run until everything is green. The project's `AGENTS.md` (which
+`CLAUDE.md` imports) carries the same guide for later sessions.
+
+## By hand
 
 <Steps>
   <Step title="Scaffold a project">
     <CodeBlock code={initCode} lang="bash" />
 
-    `spky init` asks four questions. For this walkthrough answer:
+    This writes the project, installs dependencies with the package manager that ran it (`npx`
+    means npm, `pnpm dlx` pnpm, `bunx` bun), generates types and, when Docker is running, creates
+    the first migration. Pick the app's framework with `--template solid` (the default) or
+    `--template react`; everything outside `apps/app` is the same for both.
 
-    | Prompt | Answer |
-    | --- | --- |
-    | Project name | `spooky-demo` |
-    | Project kind | **Full project (Schema + App)** |
-    | Schema template | **Example (User + Threads + Comments)** |
-    | Package manager | whatever you use |
+    | Flag | Values | Default |
+    | --- | --- | --- |
+    | `--template` | `solid`, `react` | `solid` |
+    | `--schema` | `empty`, `minimal` (users, sign-in, a notes table), `example` (threads and comments) | `minimal` |
+    | `--kind` | `full` (schema and app), `schema` (the schema package alone) | `full` |
+    | `--pm` | `npm`, `pnpm`, `bun` | the one that ran `spky`, else npm |
+    | `--no-install`, `--no-git` | skip installing / the git repository | |
 
-    It writes the project, installs dependencies, generates types and creates the first migration.
+    Run `spky init` at a terminal with no name and it asks for each choice instead.
+  </Step>
+
+  <Step title="Find your way around">
+    <CodeBlock code={treeCode} lang="text" />
+
+    `spky` is a dependency of the project, not a global command: run it as `npx spky`.
   </Step>
 
   <Step title="Start the stack">
     <CodeBlock code={devCode} lang="bash" />
 
-    SurrealDB comes up on `:8666`, the SSP on `:8667`, and your app's dev server starts alongside
-    them. Leave this running. It's your whole backend.
+    SurrealDB comes up on `:8666`, the SSP on `:8667`, and the app's dev server (the `web` app in
+    `sp00ky.yml`) on [localhost:3000](http://localhost:3000). Leave this running. It's your whole
+    backend.
 
     <Note>
       Ports 8666 and 8667 need to be free. If one is taken, `spky dev` tells you which process has
@@ -43,38 +67,56 @@ SurrealDB and the sync engine itself.
   </Step>
 
   <Step title="Look at the schema">
-    Open `schema/src/schema.surql`. This file is the source of truth for everything: your types,
-    your sync rules, your permissions.
+    Open `packages/schema/src/schema.surql`. This file is the source of truth for everything: your
+    tables, your sign-in, your permissions. The starter `note` table:
 
-    <CodeBlock fileName="schema/src/schema.surql" code={schemaCode} lang="sql" />
+    <CodeBlock fileName="packages/schema/src/schema.surql" code={schemaCode} lang="sql" />
 
-    Nothing here is Sp00ky-specific. It's plain SurrealQL.
+    Nothing here is Sp00ky-specific. It's plain SurrealQL. The `PERMISSIONS` clause is the access
+    rule: the app talks to the database directly, there is no API server in between.
   </Step>
 
-  <Step title="Render a live list">
-    Drop this into a component. `useQuery` takes the query and keeps it current.
+  <Step title="Read the live list">
+    Sign up in the app, and you land on `apps/app/src/Notes.tsx`: a live query and an optimistic
+    write. In the Solid template:
 
-    <CodeBlock fileName="src/Threads.tsx" code={queryCode} lang="tsx" />
+    <CodeBlock fileName="apps/app/src/Notes.tsx (solid)" code={solidCode} lang="tsx" />
 
-    `thread.author.username` is typed, and it came back in the same query as the thread. That's
-    what `.related()` does.
-  </Step>
+    And in the React one, where hooks return plain values:
 
-  <Step title="Write something">
-    <CodeBlock fileName="src/NewThread.tsx" code={mutationCode} lang="tsx" />
+    <CodeBlock fileName="apps/app/src/Notes.tsx (react)" code={reactCode} lang="tsx" />
 
     The new row appears in the list before the server has confirmed it. No refetch, no cache
-    invalidation, no loading state to manage.
+    invalidation, no loading state to manage. The app sets `author` itself, and the schema's
+    `author = $auth.id` rule makes sure it can only be the signed-in user.
   </Step>
 
   <Step title="Watch it sync">
-    Open the app in **two browser tabs** side by side. Create a thread in one.
+    Open the app in **two browser tabs** side by side, signed in. Add a note in one.
 
     It appears in the other immediately. Now open DevTools in the second tab, switch the network to
-    **Offline**, and create a thread there: it still shows up locally. Go back online and it syncs
-    up on its own.
+    **Offline**, and add a note there: it still shows up locally. Go back online and it syncs up on
+    its own.
 
     That's the whole model. You didn't write a WebSocket handler, a queue, or a retry.
+  </Step>
+
+  <Step title="Change the schema">
+    Add a field or a table to `schema.surql`, then:
+
+    <CodeBlock code={loopCode} lang="bash" />
+
+    `spky check` regenerates stale types, typechecks the app and, with Docker, tells you when the
+    schema has a change no migration records. It exits non-zero until everything passes; `--json`
+    gives the same report to a script or an agent.
+  </Step>
+
+  <Step title="Deploy">
+    <CodeBlock code={deployCode} lang="bash" />
+
+    The scaffold already declares how: `spky deploy` builds `apps/app` with the deployed database
+    in `VITE_DB_ENDPOINT`, `VITE_DB_NS` and `VITE_DB_DB` (which `src/db.ts` reads) and hosts the
+    static build. [Deploying](/docs/cloud/deploying) covers projects, plans and domains.
   </Step>
 </Steps>
 
@@ -114,52 +156,75 @@ exactly which of its queries changed. [How it works](/docs/how-it-works) has the
   />
 </CardGrid>
 
-export const initCode = `npx @spooky-sync/cli init`;
+export const agentPrompt = 'Build a realtime <idea> with sp00ky and deploy it. Start with `npx -y @spooky-sync/cli@latest init my-app --agent` and follow what it prints.';
+
+export const initCode = `npx -y @spooky-sync/cli@latest init spooky-demo
+# or, with React:
+npx -y @spooky-sync/cli@latest init spooky-demo --template react`;
+
+export const treeCode = `spooky-demo/
+├── packages/schema/src/schema.surql   # the schema: tables, sign-in, permissions
+├── apps/app/                          # the app (Vite + Tailwind)
+│   └── src/
+│       ├── db.ts                      # client config: dbConfig
+│       ├── schema.gen.ts              # generated by spky generate, never edit
+│       ├── App.tsx                    # sign-in, then the notes screen
+│       ├── auth.tsx                   # sign in / sign up / sign out
+│       └── Notes.tsx                  # a live list and an optimistic write
+├── sp00ky.yml                         # schema path, the web app, deploy settings
+├── AGENTS.md                          # project guide for coding agents
+└── CLAUDE.md                          # imports AGENTS.md`;
 
 export const devCode = `cd spooky-demo
-spky dev`;
+npx spky dev`;
 
-export const schemaCode = `DEFINE TABLE thread SCHEMAFULL
+export const schemaCode = `DEFINE TABLE note SCHEMAFULL
 PERMISSIONS
-  FOR select, create WHERE true
-  FOR update, delete WHERE author = $auth.id;
+  FOR select FULL
+  FOR create, update, delete WHERE $access = "account" AND author = $auth.id;
 
-DEFINE FIELD title      ON TABLE thread TYPE string;
-DEFINE FIELD author     ON TABLE thread TYPE record<user>; -- @parent
-DEFINE FIELD created_at ON TABLE thread TYPE datetime VALUE time::now();`;
+DEFINE FIELD text ON TABLE note TYPE string
+ASSERT string::len($value) > 0 AND string::len($value) <= 500;
 
-export const queryCode = `import { useQuery } from '@spooky-sync/client-solid';
-import { For } from 'solid-js';
-import { db } from './db';
+DEFINE FIELD author ON TABLE note TYPE record<user>;
 
-export function Threads() {
-  const threads = useQuery(db, () =>
-    db.query('thread')
-      .related('author')
-      .orderBy('created_at', 'desc')
-      .limit(20)
-      .build()
-  );
+DEFINE FIELD created_at ON TABLE note TYPE datetime DEFAULT time::now();`;
 
-  return (
-    <For each={threads.data() || []}>
-      {(thread) => (
-        <article>
-          <h2>{thread.title}</h2>
-          <span>{thread.author.username}</span>
-        </article>
-      )}
-    </For>
-  );
-}`;
+export const solidCode = `const db = useDb<typeof schema>();
+const auth = useAuth();
 
-export const mutationCode = `import { Uuid } from 'surrealdb';
-import { db } from './db';
+// Live query: re-renders whenever a matching row changes, on this device
+// or on any other. Always end the builder with .build().
+const notes = useQuery(() =>
+  db.query('note').orderBy('created_at', 'desc').limit(50).build()
+);
 
-async function createThread(title: string) {
-  // db.create takes a fully-qualified record id, not a table name
-  const id = \`thread:\${Uuid.v4().toString().replace(/-/g, '')}\`;
+// Optimistic write: the row lands in the local cache, and on screen, at
+// once; the sync engine sends it to the server in the background.
+await db.create('note:' + crypto.randomUUID().replace(/-/g, ''), {
+  text: value,
+  author: me,
+});
 
-  await db.create(id, { title });
-  // 'author' is filled in from the auth context. The field is marked @parent
-}`;
+// <For each={notes.data() ?? []}>{(note) => <li>{note.text}</li>}</For>`;
+
+export const reactCode = `const db = useDb<typeof schema>();
+const auth = useAuth();
+
+const notes = useQuery(
+  db.query('note').orderBy('created_at', 'desc').limit(50).build()
+);
+
+await db.create('note:' + crypto.randomUUID().replace(/-/g, ''), {
+  text: value,
+  author: me,
+});
+
+// {notes.data.map((note) => <li key={String(note.id)}>{note.text}</li>)}`;
+
+export const loopCode = `npx spky generate                  # types for the app
+npx spky check                     # schema, types, typecheck, migrations
+npx spky migrate create add_tags   # record the change (needs Docker)`;
+
+export const deployCode = `npx spky login
+npx spky deploy`;

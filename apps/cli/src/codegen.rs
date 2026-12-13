@@ -380,7 +380,6 @@ impl CodeGenerator {
                                     .and_then(|v| v.as_str())
                                     .filter(|s| !s.is_empty());
                                 let has_cursor = col_def.get("x-cursor").is_some();
-                                let is_parent = col_def.get("x-parent").is_some();
                                 let is_opaque = col_def.get("x-opaque").is_some();
                                 let is_ephemeral = col_def.get("x-ephemeral").is_some();
 
@@ -388,7 +387,7 @@ impl CodeGenerator {
 
                                 // Per-column JSDoc — explains semantics that aren't obvious
                                 // from the runtime flags alone (CRDT requires useCrdtField,
-                                // @parent fields are auto-populated, etc.).
+                                // opaque fields can't be filtered, etc.).
                                 for line in self.column_jsdoc_lines(
                                     &clean_col_name,
                                     col_type,
@@ -396,7 +395,6 @@ impl CodeGenerator {
                                     is_record_id,
                                     is_datetime,
                                     crdt_variant,
-                                    is_parent,
                                     is_opaque,
                                 ) {
                                     tables_lines.push(line);
@@ -663,12 +661,11 @@ impl CodeGenerator {
         is_record_id: bool,
         is_datetime: bool,
         crdt_variant: Option<&str>,
-        is_parent: bool,
         is_opaque: bool,
     ) -> Vec<String> {
         // Skip JSDoc for plain columns to keep generated files compact —
         // only emit when there's something semantically interesting to say.
-        if !is_record_id && !is_datetime && crdt_variant.is_none() && !is_parent && !is_opaque {
+        if !is_record_id && !is_datetime && crdt_variant.is_none() && !is_opaque {
             return Vec::new();
         }
 
@@ -695,10 +692,6 @@ impl CodeGenerator {
             ));
             lines.push("         * the server-written plain text of the document (readable and filterable,".to_string());
             lines.push("         * set by the client only in the create that makes the record).".to_string());
-        }
-        if is_parent {
-            lines.push("         *".to_string());
-            lines.push("         * `@parent` — auto-populated server-side from the auth context. Do not write from client code.".to_string());
         }
         if is_opaque {
             lines.push("         *".to_string());

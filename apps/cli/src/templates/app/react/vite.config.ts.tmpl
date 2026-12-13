@@ -1,0 +1,28 @@
+import { defineConfig } from 'vite';
+import react from '@vitejs/plugin-react';
+import wasm from 'vite-plugin-wasm';
+
+export default defineConfig({
+  plugins: [react(), wasm()],
+  server: {
+    port: 3000,
+  },
+  optimizeDeps: {
+    // Served as is: pre-bundled, these look for their .wasm files and
+    // workers in the wrong folder.
+    exclude: [
+      '@spooky-sync/client-react',
+      '@spooky-sync/core',
+      '@spooky-sync/ssp-wasm',
+      '@surrealdb/wasm',
+      '@surrealdb/wasm-native',
+      '@sqlite.org/sqlite-wasm',
+    ],
+    // The excluded core's CommonJS dependencies, pre-bundled for it.
+    include: ['@spooky-sync/core > pino', '@spooky-sync/core > fast-json-patch'],
+  },
+  // The client uses top-level await.
+  build: {
+    target: 'esnext',
+  },
+});

@@ -9,8 +9,30 @@ pub struct FieldAnnotation {
 
 /// Known annotation names. Unknown annotations produce a warning.
 const KNOWN_ANNOTATIONS: &[&str] = &[
-    "crdt", "cursor", "parent", "nosync", "opaque", "channel", "ephemeral",
+    "crdt", "cursor", "nosync", "opaque", "channel", "ephemeral",
 ];
+
+/// Annotations that used to mean something and are now ignored, each with what
+/// to do instead. Read as ordinary comments, with a warning so the author removes
+/// them rather than believing they still act.
+///
+/// `@parent` marked the link a child record's hash was folded into, for the
+/// hash-event sync that the DBSP engine replaced in January 2026. Nothing has
+/// read it since, and the "filled in from the auth context" docs that outlived
+/// it were never true.
+const RETIRED_ANNOTATIONS: &[(&str, &str)] = &[(
+    "parent",
+    "it is ignored and never filled the field in. Remove it: set the field in the \
+     create that makes the record (an owner takes the signed-in user's id) and \
+     check it in the table's PERMISSIONS",
+)];
+
+fn retired_hint(name: &str) -> Option<&'static str> {
+    RETIRED_ANNOTATIONS
+        .iter()
+        .find(|(retired, _)| *retired == name)
+        .map(|(_, hint)| *hint)
+}
 
 /// Field-name group shared by every `DEFINE FIELD` matcher here.
 ///
@@ -51,6 +73,10 @@ const VALUED_ANNOTATIONS: &[&str] = &["crdt"];
 /// would mean a table the author believes is server-only is fully synced.
 pub fn parse_annotation(comment: &str) -> Option<FieldAnnotation> {
     let (name, value) = annotation_parts(comment)?;
+    if let Some(hint) = retired_hint(&name) {
+        eprintln!("  ⚠ Annotation @{name} is retired: {hint}.");
+        return None;
+    }
     if !KNOWN_ANNOTATIONS.contains(&name.as_str()) {
         eprintln!(
             "  ⚠ Unknown annotation @{} — known annotations: {}",
@@ -73,8 +99,10 @@ pub fn parse_annotation(comment: &str) -> Option<FieldAnnotation> {
 /// [`parse_annotation`] applies but without its warnings. For callers that ask
 /// the question repeatedly about lines extraction has already reported on.
 pub fn is_annotation_comment(line: &str) -> bool {
-    annotation_parts(line)
-        .is_some_and(|(name, value)| value.is_none() || VALUED_ANNOTATIONS.contains(&name.as_str()))
+    annotation_parts(line).is_some_and(|(name, value)| {
+        retired_hint(&name).is_none()
+            && (value.is_none() || VALUED_ANNOTATIONS.contains(&name.as_str()))
+    })
 }
 
 /// The syntax itself: `-- @name` and at most one value token.
@@ -323,14 +351,28 @@ DEFINE FIELD content ON TABLE thread TYPE string;
 
     #[test]
     fn test_trailing_annotation() {
-        let content = r#"DEFINE FIELD author ON TABLE thread TYPE record<user>; -- @parent"#;
+        let content = r#"DEFINE FIELD author ON TABLE thread TYPE record<user>; -- @opaque"#;
         let result = extract_field_annotations(content);
         let anns = result.get(&("thread".to_string(), "author".to_string()));
         assert!(anns.is_some());
         let anns = anns.unwrap();
         assert_eq!(anns.len(), 1);
-        assert_eq!(anns[0].name, "parent");
+        assert_eq!(anns[0].name, "opaque");
         assert_eq!(anns[0].value, None);
+    }
+
+    #[test]
+    fn retired_parent_annotation_is_ignored() {
+        // Old schemas still carry `-- @parent`: it must not error, and must not
+        // reach codegen as if it still meant something.
+        let content = "DEFINE FIELD author ON TABLE thread TYPE record<user>; -- @parent\n\
+                       -- @parent\n\
+                       DEFINE FIELD thread ON TABLE comment TYPE record<thread>;\n";
+        let result = extract_field_annotations(content);
+        assert!(result.get(&("thread".to_string(), "author".to_string())).is_none());
+        assert!(result.get(&("comment".to_string(), "thread".to_string())).is_none());
+        assert!(parse_annotation("-- @parent").is_none());
+        assert!(!is_annotation_comment("-- @parent"));
     }
 
     #[test]
@@ -359,7 +401,7 @@ DEFINE FIELD content ON TABLE thread TYPE string;
     fn test_multiple_annotations() {
         let content = r#"
 -- @crdt text
--- @parent
+-- @cursor
 DEFINE FIELD content ON TABLE thread TYPE string;
 "#;
         let result = extract_field_annotations(content);

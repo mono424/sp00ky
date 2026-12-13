@@ -1,0 +1,64 @@
+import { createContext, useContext, useEffect, useState, type ReactNode } from 'react';
+import { useDb, useQuery, type GetTable, type TableModel } from '@spooky-sync/client-react';
+import type { schema } from './schema.gen';
+
+type User = TableModel<GetTable<typeof schema, 'user'>>;
+
+interface AuthContextType {
+  userId: string | null;
+  user: User | null;
+  signIn: (username: string, password: string) => Promise<void>;
+  signUp: (username: string, password: string) => Promise<void>;
+  signOut: () => Promise<void>;
+}
+
+const AuthContext = createContext<AuthContextType | null>(null);
+
+export function AuthProvider({ children }: { children: ReactNode }) {
+  const db = useDb<typeof schema>();
+  const [userId, setUserId] = useState<string | null>(null);
+  const [initializing, setInitializing] = useState(true);
+
+  useEffect(() => {
+    const unsubscribe = db.auth.subscribe((uid) => {
+      setUserId(uid);
+      setInitializing(false);
+    });
+    return () => unsubscribe();
+  }, [db]);
+
+  // The signed-in user's own row, live. `null` skips the query.
+  const userQuery = useQuery(userId ? db.query('user').where({ id: userId }).one().build() : null);
+
+  if (initializing || (userId !== null && userQuery.isLoading)) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-zinc-950">
+        <div className="text-zinc-400">Loading...</div>
+      </div>
+    );
+  }
+
+  const value: AuthContextType = {
+    userId,
+    user: (userQuery.data as User | null) ?? null,
+    signIn: async (username, password) => {
+      await db.auth.signIn('account', { username, password });
+    },
+    signUp: async (username, password) => {
+      await db.auth.signUp('account', { username, password });
+    },
+    signOut: async () => {
+      await db.auth.signOut();
+    },
+  };
+
+  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
+}
+
+export function useAuth() {
+  const context = useContext(AuthContext);
+  if (!context) {
+    throw new Error('useAuth must be used within an AuthProvider');
+  }
+  return context;
+}

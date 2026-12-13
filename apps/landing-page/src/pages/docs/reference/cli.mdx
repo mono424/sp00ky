@@ -16,7 +16,8 @@ somewhere else, and `spky <command> --help` for the flags of any single command.
 
 | Command | What it does |
 | --- | --- |
-| `spky init` | Scaffold a new project: schema, app, config, first migration. |
+| `spky init [NAME]` | Scaffold a new project: schema, app, config, `AGENTS.md`, types, first migration. `--template solid\|react` (default `solid`), `--schema empty\|minimal\|example` (default `minimal`), `--kind full\|schema` (default `full`), `--codegen typescript\|dart\|skip` (schema-only projects), `--pm npm\|pnpm\|bun` (default: the one that ran `spky`, else npm), `--no-git`, `--no-install`. A value given by flag is never asked for; with `--agent`, `--yes` or no terminal nothing is asked at all and NAME is required. `--agent` also drops the splash and colour, sends progress to stderr and ends with Markdown next steps on stdout. An existing non-empty directory is never replaced without asking a person. `NAME` of `.` scaffolds into the current directory. [Quickstart](/docs/quickstart) |
+| `spky check [--json]` | The loop to run after every change: `sp00ky.yml` validates, the schema parses, generated types are current (stale TypeScript types are regenerated), the app typechecks (`tsc --noEmit`, when it has a `tsconfig.json`), and, with Docker, every schema change is recorded in a migration (`skip` without Docker). Exits non-zero on any failure. `--json` prints `{"ok", "checks": [{"name", "status": "pass\|fail\|skip", "message", "hint", "file", "line"}]}`. |
 | `spky dev` | Start the local stack: SurrealDB, SSP, scheduler, your apps. A [Worker backend](/docs/backend/workers) runs from its `dev` command at its `baseUrl`, not under workerd. With `sync.queryAllowlist` on, passes the mode to the SSP and publishes the allowlist JSON as version `dev` on every start. [Docs](/docs/dev) |
 | `spky generate` (`gen`) | Generate client types from `sp00ky.yml`, or a single file via `--input`/`--output`. `--format json\|typescript\|dart\|surql`, `--all`, `--append`, `--no-header`, `--mode`, `--endpoint`, `--secret`, `--modules-dir`. For a `typescript` entry with `queries`, also records the [query allowlist](/docs/guide/query-allowlist) by running the query module through `@spooky-sync/query-allowlist` (the app's `node_modules/.bin/spooky-query-allowlist`, else `npx`) and writes `<queries>.allowlist.json`; commit it. [Docs](/docs/schema/generated-types) |
 | `spky migrate` | Database migrations: `create`, `apply`, `prod`, `status`, `fix`. `prod` migrates the cloud deployment without deploying. `apply --endpoint <url> --secret <secret>` also installs the sync params a [self-hosted](/docs/self-hosting) database needs; `--mode` defaults to `mode` in `sp00ky.yml`. [Docs](/docs/schema/migrations) |
@@ -131,8 +132,8 @@ instead of opening one they stop with the exact command or environment variable 
 | Command | What it does |
 | --- | --- |
 | `spky login`, `spky logout` | Authenticate with Sp00ky Cloud. |
-| `spky project` | Manage cloud projects: `create`, `list`, `credentials`, `move`, `destroy`. `create --plan` takes `payg` (Cloudflare, pay as you go; the default), `starter` or `pro` (VMs). `credentials --raw` prints just the password, for piping. `destroy` deletes the project with its data and its backups, and frees the slug; a new project with that slug starts empty. `move` puts a Pro project that runs on the shared host onto [VMs of its own](/docs/cloud/deploying#your-own-vms-pro): it copies the data with the project running, then waits for `move cutover` unless `--no-hold` is given (`--no-wait` returns at once). Subcommands: `status`, `watch`, `cutover`, `abort`, `rollback`. `cutover` and `rollback` ask first, because the project goes down. A pay-as-you-go project's own database gets a root login like a VM project's; on the retired free plan's shared database, `credentials` prints a namespace-level login (user `owner` in the namespace named after the slug): sign in at the namespace level, not as root. [Docs](/docs/cloud/getting-started) |
-| `spky deploy` | Build, upload, provision, migrate, deploy. On a Cloudflare project it bundles each [Worker backend](/docs/backend/workers) with esbuild and uploads it with the SSP Worker instead of building a Docker image (Node.js with `npx` required). With `sync.queryAllowlist` on, also publishes the committed allowlist JSON as `_00_query_allowlist:<app>__<version>` (the frontend's `package.json` version) and keeps the previous version's row; under `enforce`, a missing or stale JSON (`sourceHash` no longer matches the query module) fails the deploy, under `warn` it warns. [Docs](/docs/cloud/deploying) |
+| `spky project` | Manage cloud projects: `create`, `list`, `credentials`, `move`, `destroy`. `create --plan` takes `payg` (Cloudflare, pay as you go; the default) or `pro` (VMs); Starter takes no new projects. `credentials --raw` prints just the password, for piping. `destroy` deletes the project with its data and its backups, and frees the slug; a new project with that slug starts empty. `move` puts a Pro project that runs on the shared host onto [VMs of its own](/docs/cloud/deploying#your-own-vms-pro): it copies the data with the project running, then waits for `move cutover` unless `--no-hold` is given (`--no-wait` returns at once). Subcommands: `status`, `watch`, `cutover`, `abort`, `rollback`. `cutover` and `rollback` ask first, because the project goes down. A pay-as-you-go project's own database gets a root login like a VM project's; on the retired free plan's shared database, `credentials` prints a namespace-level login (user `owner` in the namespace named after the slug): sign in at the namespace level, not as root. [Docs](/docs/cloud/getting-started) |
+| `spky deploy` | Build, upload, provision, migrate, deploy. Ends with an `App: <url>` line when the control plane reports the app's address. `--json` adds one machine-readable line at the end, success or not: `{"slug", "app_url", "db_url", "deployment_id", "status", "duration_ms"}` (`app_url` / `db_url` only when known, `error` when it failed). On a Cloudflare project it bundles each [Worker backend](/docs/backend/workers) with esbuild and uploads it with the SSP Worker instead of building a Docker image (Node.js with `npx` required). With `sync.queryAllowlist` on, also publishes the committed allowlist JSON as `_00_query_allowlist:<app>__<version>` (the frontend's `package.json` version) and keeps the previous version's row; under `enforce`, a missing or stale JSON (`sourceHash` no longer matches the query module) fails the deploy, under `warn` it warns. [Docs](/docs/cloud/deploying) |
 | `spky push` (no subcommand) | Push schema to a Cloudflare project's SSP node. VM plans apply schema during `deploy`. With a subcommand it is the [Web Push](#web-push) tool. |
 | `spky release <app>` | Announce a new version to running clients without deploying. `--mandatory`, `--cache-bust`. Also publishes the app's allowlist JSON under the announced version, so a regenerated [query allowlist](/docs/guide/query-allowlist) goes live without a restart. |
 | `spky env` | Encrypted variables and the vault: `set`, `list`, `rm`, `pull`, `import`, `unlock`, `passphrase`, `share-ci`, `reset`. `set --file <path>` reads a multi-line value (a PEM key) from disk, scoped with `--dev` or `--prod`. `reset` takes `request`, `approve <email>`, `complete`, `list`. [Docs](/docs/cloud/env-variables) |
@@ -143,7 +144,7 @@ instead of opening one they stop with the exact command or environment variable 
 | `spky link` | GitHub push-to-deploy: `connect`, `status`, `settings`, `disconnect`, `trigger`, `runs`. [Docs](/docs/cloud/ci-cd) |
 | `spky token` | API tokens for CI: `create`, `list`, `revoke`. |
 | `spky team` | Members and invitations: `list`, `invite`, `invites`, `revoke`, `remove`, `rename`. [Docs](/docs/cloud/team) |
-| `spky billing` | Billing: `usage`, `plan`, `cap <dollars>`. No subcommand opens the portal. `usage` in a pay-as-you-go project shows the month so far, priced, and its spend cap; `cap` sets that cap (base fee included, at least $10). `plan` switches between Starter and Pro on a VM project; a pay-as-you-go project has one plan, and moving between Cloudflare and VM hosting needs a new project. See [Plans & billing](/docs/cloud/billing). |
+| `spky billing` | Billing: `usage`, `plan`, `cap <dollars>`. No subcommand starts the Stripe checkout for a project still waiting for its first payment, and opens the portal otherwise; either way it prints the link, so it can be passed on from a terminal without a browser. `usage` in a pay-as-you-go project shows the month so far, priced, and its spend cap; `cap` sets that cap (base fee included, at least $10). `plan` moves a VM project to Pro (Starter takes no new subscriptions); a pay-as-you-go project has one plan, and moving between Cloudflare and VM hosting needs a new project. See [Plans & billing](/docs/cloud/billing). |
 | `spky notice [message]` | Post a notice to the public uptime page. `list` and `remove` manage existing ones. |
 
 ## Restarting containers
@@ -243,8 +244,9 @@ deadline. [Migrations](/docs/schema/migrations)
 <CodeBlock code={flagsCode} lang="bash" />
 
 <Note>
-  `spky doctor --json` is the designed integration point for scripts and AI agents: a stable list of
-  checks, each with a `severity` and a `fix` command. See
+  `spky check --json` is the designed integration point for scripts and AI agents: a stable list of
+  checks, each `pass`, `fail` or `skip`, a failure with a `hint` and, where there is one, the `file`
+  and `line`. `spky doctor --json` is the broader health report. See
   [AI coding agents](/docs/reference/ai-agents).
 </Note>
 
@@ -257,7 +259,9 @@ pnpm -F @spooky-sync/benchmark test
 node apps/benchmark/dist/index.js whitepawn --smoke
 node apps/benchmark/dist/index.js whitepawn --profile standard`;
 
-export const flagsCode = `spky dev --clean            # rebuild SSP/scheduler state, keep your data
+export const flagsCode = `spky init my-app --agent     # scaffold without a single prompt
+spky check --json           # the agent loop: schema, types, typecheck, migrations
+spky dev --clean            # rebuild SSP/scheduler state, keep your data
 spky dev --clean-db         # also wipe the database
 spky dev --verbose          # stream all SurrealDB/SSP/scheduler logs
 spky deploy --only api,web  # deploy a subset of apps

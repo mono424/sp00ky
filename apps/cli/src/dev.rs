@@ -1483,7 +1483,7 @@ fn dev_app_names(config: &Sp00kyConfig) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     match config.frontend().filter(|(_, fe)| fe.runs_in_dev()) {
         Some((name, _)) => names.push(name.to_string()),
-        None => names.push("app (pnpm dev:app)".to_string()),
+        None => names.push("app (dev:app)".to_string()),
     }
     for (name, app) in config.backends() {
         if app.runs_in_dev() && app.dev.is_some() {
@@ -2643,10 +2643,33 @@ fn app_sink() -> Arc<LineSink> {
     LineSink::new("app", ui::style().app.clone(), StreamKind::App)
 }
 
-fn spawn_pnpm_dev_app(script: &str, envs: Vec<(String, String)>) -> LogTailGuard {
+/// Run the root `dev:app` script through the project's package manager (read
+/// from its lockfile: a project scaffolded for npm has no pnpm to run it).
+fn spawn_root_dev_app(
+    project_dir: &Path,
+    script: &str,
+    envs: Vec<(String, String)>,
+) -> LogTailGuard {
     let sink = app_sink();
-    sink.push_verbose(&format!("Starting: pnpm {}", script));
-    spawn_prefixed(Command::new("pnpm").args([script]).envs(envs), sink)
+    let pm = crate::package_manager::for_project(project_dir);
+    sink.push_verbose(&format!("Starting: {}", pm.run_script(script)));
+    spawn_prefixed(
+        Command::new(pm.cmd())
+            .args(pm.run_args(script))
+            .current_dir(project_dir)
+            .envs(envs),
+        sink,
+    )
+}
+
+/// `type: npm` dev config: `<pm> run <script>` in `cwd`, with the package
+/// manager the project was installed with (the nearest lockfile at or above
+/// `cwd`) rather than always pnpm.
+fn npm_dev_command(cwd: &Path, script: &str) -> (Command, String) {
+    let pm = crate::package_manager::for_project(cwd);
+    let mut cmd = Command::new(pm.cmd());
+    cmd.args(pm.run_args(script)).current_dir(cwd);
+    (cmd, format!("{} run {}", pm.cmd(), script))
 }
 
 /// Start the frontend app dev server from the apps config.
@@ -2679,14 +2702,9 @@ fn spawn_frontend_dev(
                 }
                 BackendDevConfig::Typed(BackendDevTypedConfig::Npm { script, workdir, .. }) => {
                     let cwd = resolve_workdir(project_dir, workdir.as_deref());
-                    sink.push_verbose(&format!("Starting: pnpm run {}", script));
-                    return spawn_prefixed(
-                        Command::new("pnpm")
-                            .args(["run", script])
-                            .current_dir(cwd)
-                            .envs(envs),
-                        sink,
-                    );
+                    let (mut cmd, shown) = npm_dev_command(&cwd, script);
+                    sink.push_verbose(&format!("Starting: {}", shown));
+                    return spawn_prefixed(cmd.envs(envs), sink);
                 }
                 BackendDevConfig::Typed(BackendDevTypedConfig::Docker {
                     file,
@@ -2722,12 +2740,12 @@ fn spawn_frontend_dev(
                 }
             }
         }
-        // Fallback: no dev config — try pnpm dev:app
-        return spawn_pnpm_dev_app("dev:app", envs);
+        // Fallback: no dev config, so try the root dev:app script
+        return spawn_root_dev_app(project_dir, "dev:app", envs);
     }
-    // No frontend app defined — try default pnpm dev:app
-    step.set_message("starting app (pnpm dev:app)…");
-    spawn_pnpm_dev_app("dev:app", Vec::new())
+    // No frontend app defined: try the root dev:app script
+    step.set_message("starting app (dev:app)…");
+    spawn_root_dev_app(project_dir, "dev:app", Vec::new())
 }
 
 /// Apply the internal Sp00ky schema (meta tables + per-table events) so that
@@ -2845,14 +2863,9 @@ fn spawn_backend_dev_commands(
             }
             BackendDevConfig::Typed(BackendDevTypedConfig::Npm { script, workdir, .. }) => {
                 let cwd = resolve_workdir(project_dir, workdir.as_deref());
-                sink.push_verbose(&format!("Starting: pnpm run {}", script));
-                guards.push(spawn_prefixed(
-                    Command::new("pnpm")
-                        .args(["run", script])
-                        .current_dir(cwd)
-                        .envs(envs),
-                    sink,
-                ));
+                let (mut cmd, shown) = npm_dev_command(&cwd, script);
+                sink.push_verbose(&format!("Starting: {}", shown));
+                guards.push(spawn_prefixed(cmd.envs(envs), sink));
             }
             BackendDevConfig::Typed(BackendDevTypedConfig::Docker {
                 file,

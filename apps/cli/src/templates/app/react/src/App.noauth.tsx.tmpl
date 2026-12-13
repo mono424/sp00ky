@@ -1,0 +1,36 @@
+import { Sp00kyProvider } from '@spooky-sync/client-react';
+import { dbConfig } from './db';
+
+export default function App() {
+  return (
+    <Sp00kyProvider
+      config={dbConfig}
+      fallback={
+        <div className="min-h-screen bg-zinc-950 flex items-center justify-center">
+          <div className="text-zinc-400 text-sm">Connecting...</div>
+        </div>
+      }
+      onError={(error) => console.error('Failed to initialize database:', error)}
+    >
+      <div className="min-h-screen bg-zinc-950">
+        <header className="border-b border-white/[0.06] h-14">
+          <div className="max-w-3xl mx-auto px-6 h-full flex items-center">
+            <h1 className="text-lg font-semibold text-white tracking-tight">{{PROJECT_NAME}}</h1>
+          </div>
+        </header>
+
+        <main className="max-w-3xl mx-auto px-6 py-8">
+          <div className="bg-zinc-900 border border-white/[0.06] rounded-xl p-6">
+            <h2 className="text-lg font-medium text-white mb-2">Welcome to Sp00ky!</h2>
+            <p className="text-zinc-400 text-sm">
+              Your app is connected and ready to sync. Add tables to your schema and start building.
+            </p>
+            <p className="text-zinc-500 text-sm mt-4">
+              Edit <code className="text-zinc-300 bg-zinc-800 px-1.5 py-0.5 rounded text-xs">src/App.tsx</code> to start building your app.
+            </p>
+          </div>
+        </main>
+      </div>
+    </Sp00kyProvider>
+  );
+}

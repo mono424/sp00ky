@@ -38,7 +38,7 @@ DEFINE FIELD body ON thread TYPE option<string>;
 
 DEFINE TABLE comment SCHEMAFULL PERMISSIONS FOR select WHERE true;
 DEFINE FIELD body ON comment TYPE string;
-DEFINE FIELD thread ON comment TYPE record<thread>; -- @parent
+DEFINE FIELD thread ON comment TYPE record<thread>;
 DEFINE FIELD author ON comment TYPE record<user>;
 DEFINE FIELD created_at ON comment TYPE datetime
   DEFAULT time::now()

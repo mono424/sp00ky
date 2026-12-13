@@ -15,6 +15,9 @@
 //   - Workflows: `DynamicWorkflow` is the class the Workflows engine runs; it
 //     reloads the backend and runs its Workflow class (@cloudflare/dynamic-workflows).
 //
+// It also serves the project's room relay (`GET /room`, relay.mjs): the
+// devices of one user share their optimistic writes through it.
+//
 // Everything else is the SSP's, exactly as when index.js was the main module.
 
 import { WorkerEntrypoint, env as hostEnv, exports as hostExports } from "cloudflare:workers";
@@ -26,8 +29,12 @@ import {
 import ssp from "./index.js";
 import backends, { exposeHost } from "./backends.mjs";
 import { bundleModules, envSecretName, exposedBackend } from "./routing.mjs";
+import { isRelayRequest, relayFetch } from "./relay.mjs";
 
 export { SspNodeDo } from "./index.js";
+// The room relay (`GET /room`, relay.mjs). The control plane binds it as RELAY
+// when this module exports it.
+export { RelayDo } from "./relay.mjs";
 // Required by wrapWorkflowBinding: the wrapped bindings are stubs of this class.
 export { DynamicWorkflowBinding };
 
@@ -93,13 +100,13 @@ function sspFetch(request, env, ctx) {
 
 export default {
 	fetch(request, env, ctx) {
-		if (exposeHost) {
-			const url = new URL(request.url);
-			if (url.hostname === exposeHost) {
-				const name = exposedBackend(backends, url.pathname);
-				if (name) return load(name).getEntrypoint().fetch(request);
-			}
+		const url = new URL(request.url);
+		if (exposeHost && url.hostname === exposeHost) {
+			const name = exposedBackend(backends, url.pathname);
+			if (name) return load(name).getEntrypoint().fetch(request);
 		}
+		// The room relay of `relay: true`, on the SSP host (wss://{slug}.db.<domain>/room).
+		if (isRelayRequest(request, url)) return relayFetch(request, env);
 		return sspFetch(request, env, ctx);
 	},
 };

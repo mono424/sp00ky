@@ -377,9 +377,21 @@ enum Commands {
         action: ScaleCommands,
     },
     /// Authenticate with Sp00ky Cloud (opens browser)
-    Login,
+    Login {
+        /// Print the sign-in link and return at once; the next command that
+        /// needs Sp00ky Cloud (e.g. `spky deploy`) finishes the sign-in.
+        #[arg(long)]
+        no_wait: bool,
+    },
     /// Clear stored Sp00ky Cloud credentials
     Logout,
+    /// Keep a free preview: checkout for pay as you go, converted in place
+    /// (same slug, URLs and data)
+    Claim {
+        /// Print the checkout link and return without waiting for the payment
+        #[arg(long)]
+        no_wait: bool,
+    },
 
     // ── Resources ───────────────────────────────────────────────────────────
     /// Manage encrypted environment variables and the vault that protects them
@@ -984,7 +996,8 @@ enum ProjectCommands {
         /// Project slug (lowercase, alphanumeric + hyphens)
         #[arg(long)]
         slug: Option<String>,
-        /// Plan: payg (Cloudflare, pay as you go) or pro (VMs)
+        /// Plan: payg (Cloudflare, pay as you go), pro (VMs) or preview (free
+        /// for 2 hours, generated slug, kept with `spky claim`)
         #[arg(long, default_value = "payg")]
         plan: String,
     },
@@ -3522,8 +3535,10 @@ fn main() -> Result<()> {
         Some(Commands::Scale { action }) => match action {
             ScaleCommands::Ssp { count } => cloud::scale(count),
         },
-        Some(Commands::Login) => cloud::login(),
+        Some(Commands::Login { no_wait: false }) => cloud::login(),
+        Some(Commands::Login { no_wait: true }) => cloud::login_no_wait(),
         Some(Commands::Logout) => cloud::logout(),
+        Some(Commands::Claim { no_wait }) => cloud::claim(no_wait),
 
         // ── Resources ──────────────────────────────────────────────────────
         Some(Commands::Env { action }) => cloud::env_group(action),

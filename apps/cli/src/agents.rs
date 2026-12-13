@@ -209,7 +209,11 @@ fn render(
     }
     s.push_str(&format!("{:<34} # record a schema change as a migration (needs Docker)\n", "npx spky migrate create <name>"));
     s.push_str(&format!("{:<34} # deploy to Sp00ky Cloud\n", "npx spky deploy -y"));
+    s.push_str(&format!("{:<34} # keep a free preview (pay as you go, same URL and data)\n", "npx spky claim"));
     s.push_str("```\n\n");
+    if ctx.app_dir.is_some() {
+        s.push_str("The first `npx spky deploy -y` without a `slug:` in `sp00ky.yml` creates a free preview: no card, a generated slug written back to `sp00ky.yml`, live for 2 hours from that deploy, then asleep for 7 days. It hosts the app and its database only; backends, jobs, buckets and custom domains need `npx spky claim` first. When a command stops with a sign-in link, give the link to the user and run the command again after they signed in.\n\n");
+    }
 
     s.push_str("## Agent feedback loop\n\n");
     s.push_str("After any schema, config or app change:\n\n");

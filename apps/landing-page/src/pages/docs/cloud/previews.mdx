@@ -1,0 +1,125 @@
+---
+layout: ../../../layouts/DocsLayout.astro
+title: Free previews
+description: "Deploy a sp00ky app for free, without a card. It is live for two hours, asleep for a week, and yours to keep with spky claim."
+---
+
+import CodeBlock from '../../../components/ui/CodeBlock.astro';
+import Note from '../../../components/ui/Note.astro';
+import CardGrid from '../../../components/ui/CardGrid.astro';
+import LinkCard from '../../../components/ui/LinkCard.astro';
+
+A preview is a real Sp00ky Cloud project you get for free, signed in with GitHub and without a
+card. It runs the same stack as [pay as you go](/docs/cloud/billing): your app on Cloudflare,
+live sync, and a SurrealDB of its own. It is live for two hours from its first deploy. If you like
+what you built, `spky claim` keeps it, with the same URL and the same data.
+
+## Deploy one
+
+In a project with no `slug:` in `sp00ky.yml` yet:
+
+<CodeBlock code={deployCode} lang="bash" />
+
+At a terminal, `spky deploy` asks which plan the new project should have; pick **Free preview**.
+Without a terminal (`--yes`, an agent, a script) it creates the preview on its own. Either way the
+control plane picks a readable slug, such as `amber-badger-oa0`, and the CLI writes it to
+`sp00ky.yml`, so the next `spky deploy` goes to the same preview. The deploy ends with the app's
+URL, a QR code of it, and until when the preview is live:
+
+<CodeBlock code={deployOutput} lang="text" />
+
+You can also create the preview first and deploy later:
+
+<CodeBlock code={createCode} lang="bash" />
+
+## With an agent
+
+The agent prompt in the [quickstart](/docs/quickstart) gets there in one go. `spky init --agent`
+starts a Sp00ky Cloud sign-in and puts the link at the top of its next steps, so the agent hands it
+to you before it starts building. Sign in with GitHub while it works; nothing waits on you. When
+the agent runs `spky deploy --yes`, the CLI picks up your sign-in (it waits up to 90 seconds for
+it), creates the preview and deploys. If you have not signed in yet, the deploy stops with the link
+and the agent passes it on and runs it again.
+
+`spky deploy --json` reports the preview's deadline in its last line:
+
+<CodeBlock code={jsonOutput} lang="json" />
+
+## How long it lives
+
+| State | How long | What happens |
+| --- | --- | --- |
+| Reserved | 30 minutes | Created, waiting for its first deploy. Without one it is deleted. |
+| Live | 2 hours from the first deploy | Your app is up. Every page carries a small badge with the time left and a link to keep it. |
+| Asleep | 7 days | The database is stopped and its data kept. The app's address shows a page saying the preview is asleep. |
+| Deleted | | The project and its data are gone. Its slug is never given out again. |
+
+`spky claim` works while the preview is live or asleep. Claiming an asleep preview wakes it up.
+
+## Keep it
+
+<CodeBlock code={claimCode} lang="bash" />
+
+`spky claim` opens a Stripe checkout for [pay as you go](/docs/cloud/billing). Once it is paid,
+the preview becomes a pay-as-you-go project in place: same slug, same URLs, same data, and no
+time limit. Its database moves from the preview's XS size to S on its next restart. Without a
+terminal, `spky claim` prints the checkout link for you to open and returns.
+
+## Limits
+
+A preview is for trying sp00ky, not for hosting files or running servers, so it is smaller than a
+paid project:
+
+| | Preview |
+| --- | --- |
+| Requests | 20,000 over its life |
+| Data | 50 MiB added to the database |
+| Frontend build | 64 MiB and 2,000 files, unpacked |
+| Database | XS (512 MiB), fixed |
+| Backends, Worker backends, jobs, schedules, buckets | Not available |
+| Custom domains, git push-to-deploy, scaling | Not available |
+
+A deploy that needs something on the last two rows is refused with the feature's name; claim the
+preview to use it. Going over requests or data puts the preview to sleep early.
+
+Each GitHub account can have one preview reserved or live at a time and create three in 30 days,
+and the GitHub account has to be at least 30 days old. Previews are not indexed by search engines.
+
+<Note>
+  Got `github_required` or `github_account_age_unknown`? Your Sp00ky Cloud account has no GitHub
+  sign-in on record. Run `spky logout`, then `spky login`, and sign in with GitHub.
+</Note>
+
+<CardGrid>
+  <LinkCard
+    href="/docs/cloud/billing"
+    title="Plans & billing"
+    icon="credit-card"
+    description="What pay as you go includes once you claim a preview."
+  />
+  <LinkCard
+    href="/docs/cloud/deploying"
+    title="Deploying"
+    icon="rocket"
+    description="Everything spky deploy does, on every plan."
+  />
+  <LinkCard
+    href="/docs/reference/ai-agents"
+    title="AI agents"
+    icon="bot"
+    description="How coding agents build and ship sp00ky apps."
+  />
+</CardGrid>
+
+export const deployCode = `npx spky deploy`;
+
+export const deployOutput = `  App: https://amber-badger-oa0.stg.spky.cloud
+  Free preview: live until 14:05 (2 hours), then asleep for 7 days.
+  Keep it, same URL and data: spky claim`;
+
+export const createCode = `spky project create --plan preview
+spky deploy`;
+
+export const jsonOutput = `{"slug":"amber-badger-oa0","app_url":"https://amber-badger-oa0.stg.spky.cloud","status":"running","duration_ms":61234,"preview":{"expires_at":"2026-12-12T14:05:00Z","keep":"spky claim"}}`;
+
+export const claimCode = `npx spky claim`;

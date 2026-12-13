@@ -43,6 +43,8 @@ argon2 = "0.5"
 rand = "0.8"
 hex = "0.4"
 open = "5"
+# `spky deploy` prints the app URL as a QR code (unicode renderer only, no image).
+qrcode = { version = "0.14", default-features = false }
 ssp-protocol = { path = "../../packages/ssp-protocol" }
 
 [dev-dependencies]

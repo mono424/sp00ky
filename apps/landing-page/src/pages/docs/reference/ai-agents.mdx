@@ -63,6 +63,12 @@ stderr, and stdout ends with Markdown next steps for the agent: the project layo
 matter, the check loop, and how to run, build and deploy. The project gets an `AGENTS.md` and a
 `CLAUDE.md` that imports it.
 
+It also starts a Sp00ky Cloud sign-in and puts the link first in those next steps, for the agent to
+hand to you before it builds. When the agent later runs `npx spky deploy --yes`, the CLI picks the
+sign-in up, creates a [free preview](/docs/cloud/previews) (no card, live for two hours), writes its
+`slug:` to `sp00ky.yml` and prints the app's URL. If nobody has signed in yet, the deploy stops
+with the link instead of hanging, and the agent runs it again afterwards.
+
 ## The check loop
 
 <CodeBlock code={codeCheckJson} lang="bash" />

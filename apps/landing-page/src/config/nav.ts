@@ -92,6 +92,7 @@ export const docsNav = [
     title: 'Deploy',
     links: [
       { text: 'Getting started', href: `${basePath}/docs/cloud/getting-started` },
+      { text: 'Free previews', href: `${basePath}/docs/cloud/previews` },
       { text: 'Console', href: `${basePath}/docs/cloud/console` },
       { text: 'Deploying', href: `${basePath}/docs/cloud/deploying` },
       { text: 'Plans & billing', href: `${basePath}/docs/cloud/billing` },

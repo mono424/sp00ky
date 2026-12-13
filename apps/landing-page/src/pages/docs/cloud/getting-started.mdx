@@ -51,6 +51,11 @@ Sp00ky Cloud handles infrastructure provisioning, scaling, and management so you
 
 ## Quick Start
 
+<Note>
+  No card yet? A [free preview](/docs/cloud/previews) runs your app for two hours, signed in with
+  GitHub: pick **Free preview** when `spky deploy` asks for a plan. `spky claim` keeps it.
+</Note>
+
 The [console](/docs/cloud/console#your-first-project) walks you through this for a
 repository of yours, with the commands written for it and each one ticking off as it
 runs. Or, from a terminal:
@@ -77,6 +82,8 @@ Log in via GitHub OAuth. The CLI opens your browser to complete the flow:
 />
 
 A 4-digit verification code is shown in your terminal. Confirm it in the browser to authenticate. Credentials are saved to `~/.sp00ky/credentials.json`.
+
+`spky login --no-wait` prints the link and returns instead of waiting: the next command that needs Sp00ky Cloud, such as `spky deploy`, finishes the sign-in. That is what `spky init --agent` does for you, so a coding agent can hand you the link and keep working.
 
 To log out:
 

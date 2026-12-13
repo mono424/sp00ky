@@ -1,6 +1,6 @@
 {
   "name": "@spooky-sync/core",
-  "version": "1.0.0-beta.19",
+  "version": "1.0.0-beta.20",
   "type": "module",
   "sideEffects": [
     "./dist/sqlite-worker.js",

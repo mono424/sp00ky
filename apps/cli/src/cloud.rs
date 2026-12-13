@@ -249,6 +249,23 @@ fn upload_base_url(api_url: &str) -> String {
     api_url.to_string()
 }
 
+/// Bodies up to this size go through the API host, which sits behind
+/// Cloudflare, instead of the direct upload host. From far from the Hetzner
+/// host (a laptop in the US) one TCP connection across the ocean crawls: an
+/// 11 MB frontend took 200 s direct and 36 s through Cloudflare (measured
+/// 2026-12-13), and that upload was most of a pay-as-you-go deploy. Cloudflare
+/// refuses request bodies over 100 MB, so larger ones keep the direct host.
+const EDGE_UPLOAD_MAX_BYTES: usize = 90 * 1024 * 1024;
+
+/// Where an upload of `bytes` goes: the API host (through Cloudflare's edge)
+/// when it fits, else the direct upload host. `SP00KY_CLOUD_UPLOAD` wins.
+fn upload_url_for(api_url: &str, bytes: usize) -> String {
+    if std::env::var_os("SP00KY_CLOUD_UPLOAD").is_none() && bytes <= EDGE_UPLOAD_MAX_BYTES {
+        return api_url.to_string();
+    }
+    upload_base_url(api_url)
+}
+
 fn credentials_path() -> PathBuf {
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
@@ -2607,7 +2624,7 @@ fn deploy_static_frontend_cloudflare(
     );
     let url = format!(
         "{}/v1/projects/{}/frontend-assets",
-        upload_base_url(&client.base_url),
+        upload_url_for(&client.base_url, total),
         pid
     );
     let progress = ProgressReader::new(&data, total, "  Uploading frontend");
@@ -2958,7 +2975,7 @@ fn deploy_worker_backend_cloudflare(
     );
     let url = format!(
         "{}/v1/projects/{}/worker-backends/{}?hash={}",
-        upload_base_url(&client.base_url),
+        upload_url_for(&client.base_url, data.len()),
         pid,
         name,
         hash
@@ -4941,6 +4958,21 @@ mod version_skew_tests {
             Some("https://app.db.spky.cloud")
         );
         assert_eq!(derive_cf_ssp_url("http://localhost:8080", "app"), None);
+    }
+
+    #[test]
+    fn small_uploads_go_through_the_api_host_and_big_ones_direct() {
+        if std::env::var_os("SP00KY_CLOUD_UPLOAD").is_some() {
+            return;
+        }
+        let api = "https://api-stg.sp00ky.cloud";
+        assert_eq!(upload_url_for(api, 11 * 1024 * 1024), api, "behind Cloudflare");
+        assert_eq!(upload_url_for(api, EDGE_UPLOAD_MAX_BYTES), api);
+        assert_eq!(
+            upload_url_for(api, EDGE_UPLOAD_MAX_BYTES + 1),
+            "https://upload.stg.spky.cloud",
+            "over Cloudflare's 100 MB body cap"
+        );
     }
 
     #[test]

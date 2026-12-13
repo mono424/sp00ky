@@ -588,7 +588,10 @@ apps get <code>SPKY_RELAY_URL</code> and <code>VITE_SPKY_RELAY_URL</code> (<code
 build your frontend with that address in <code>VITE_SPKY_RELAY_URL</code> (declare
 <code>ARG VITE_SPKY_RELAY_URL</code> in its Dockerfile, as for <code>VITE_DB_ENDPOINT</code>). A value you set yourself
 wins.</li>
-<li><strong>Cloudflare projects</strong> run no containers, so the relay is skipped there with a warning.</li>
+<li><strong>Cloudflare projects</strong> (pay as you go and <a href="/docs/cloud/previews">free previews</a>) run no
+containers: there the relay runs inside the project’s own Worker, as a Durable Object, at
+<code>wss://{slug}.db.&lt;domain&gt;/room</code>, and <code>spky deploy</code> builds your frontend with that address.
+<code>image</code> does not apply there.</li>
 </ul>
 <p>It is a service of the platform, like the database and the scheduler, so it does not take a name
 from your apps: it runs as <code>spky-relay</code>, under the <a href="#names-you-cannot-use">prefix kept for Sp00ky</a>.

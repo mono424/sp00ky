@@ -64,8 +64,14 @@ your other services and give the clients a <code>wss://</code> address: the firs
 token.</p> </div> </div>
 <p>The image <code>mono424/spooky-relay</code> is published with every release since 1.0.0-beta.9, under the
 same tags as the SSP and the scheduler. To run a build of your own, name it in <code>relay.image</code>
-(<code>spky dev</code> runs a local image; a deploy pulls it, so push it to a registry first). Cloudflare
-projects cannot run it yet.</p>
+(<code>spky dev</code> runs a local image; a deploy pulls it, so push it to a registry first).</p>
+<p>On a Cloudflare project (pay as you go, and <a href="/docs/cloud/previews">free previews</a>) there is no
+container to run: the relay is part of the project’s own Worker, a Durable Object that speaks the
+same protocol, at <code>wss://{slug}.db.&lt;domain&gt;/room</code>. <code>relay: true</code> and a deploy are all it takes.
+It holds all of the project’s rooms in one object and sleeps between messages (the clients’ pings
+are answered without waking it). Two differences from the binary: the outbound queue limit does
+not exist there (a Worker cannot see what it has buffered for a socket), and the 25 second server
+pings are replaced by the clients’ own pings, every 20 seconds.</p>
 <p>A room lives in the memory of one process, so all devices of a user have to reach the same
 instance. One instance is enough for a long way: it holds a socket per browser and copies small
 frames.</p>

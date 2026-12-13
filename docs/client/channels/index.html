@@ -380,7 +380,8 @@ receives), <code>false</code> or leaving the table out shares nothing. The table
 these writes only ever reach devices signed in as the same user.</li>
 <li><strong><code>relay</code></strong> is the address of the <a href="/docs/reference/relay">room relay</a>, a small server next to
 the others. Put <a href="/docs/reference/config#relay"><code>relay: true</code></a> in <code>sp00ky.yml</code> and <code>spky dev</code> and
-<code>spky deploy</code> start it and hand your frontend its address as <code>VITE_SPKY_RELAY_URL</code>. Without an
+<code>spky deploy</code> start it and hand your frontend its address as <code>VITE_SPKY_RELAY_URL</code>. On a
+Cloudflare project, a free preview included, it runs inside the project’s Worker. Without an
 address nothing is shared, and the client says so in a warning.</li>
 </ul>
 <p>Nothing else changes: <code>db.create</code>, <code>db.update</code> and <code>db.delete</code> are sent as you make them, and the

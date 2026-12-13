@@ -190,9 +190,6 @@ fn field_docs(f: &ParsedField, indent: &str) -> String {
     if f.cursor {
         docs.push("Shares cursor presence.".into());
     }
-    if f.parent {
-        docs.push("Parent link: the row this one belongs to.".into());
-    }
     if f.ephemeral {
         docs.push("Ephemeral: travels between channel peers only and is never stored.".into());
     }

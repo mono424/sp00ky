@@ -51,13 +51,16 @@ edges and can carry its own fields.
 Because the edge is a table, anything you'd put on a row works on it: timestamps, a rating, a
 permission clause. Create edges with `RELATE`.
 
-## The `@parent` descriptor
+## Owner fields
 
-When a `record<...>` field points at the record's parent or owner, mark it `-- @parent`. The app
-sets it in the `db.create` that makes the record (an owner field takes the signed-in user's id),
-and the table's `PERMISSIONS` make sure it cannot be spoofed: `FOR create WHERE author = $auth.id`.
+A `record<user>` field that names who owns the row (`author`, `owner`) is a plain record link:
+nothing fills it in for you. The app sets it in the `db.create` that makes the record, to the
+signed-in user's id, and the table's `PERMISSIONS` make sure it cannot be spoofed.
 
-<CodeBlock code={parentCode} lang="sql" />
+<CodeBlock code={ownerCode} lang="sql" />
+
+The old `-- @parent` annotation is retired: the CLI ignores it with a warning, so remove it from
+your schema.
 
 See [Define your schema](/docs/schema#annotations) for the full descriptor list, and
 [Reactive queries](/docs/client/queries) for the querying side.
@@ -110,4 +113,8 @@ DEFINE FIELD created_at ON TABLE liked TYPE datetime VALUE time::now();
 -- create an edge
 -- RELATE user:john->liked->post:surrealdb_is_cool;`;
 
-export const parentCode = `DEFINE FIELD author ON TABLE thread TYPE record<user>; -- @parent`;
+export const ownerCode = `DEFINE TABLE thread SCHEMAFULL
+  PERMISSIONS
+    FOR select FULL
+    FOR create, update, delete WHERE author = $auth.id;
+DEFINE FIELD author ON TABLE thread TYPE record<user>;`;

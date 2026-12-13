@@ -81,7 +81,7 @@ _(no CRDT, parent, or relationship annotations)_
 1. **Run `spky generate` after every schema edit.** Then `spky doctor` to confirm nothing else drifted.
 2. **Record IDs are full strings.** `db.create('thread:abc', {...})`, not `db.create('thread', {id: 'abc'})`. Mint IDs with `new Uuid().toString()`.
 3. **Edit CRDT fields with `useCrdtField(table, () => id, field)`.** The column itself is the server-written plain text: fine to read with `useQuery` for previews and filters (it trails live edits until the server folds the edit log). Set it only in the `db.create` that makes the record (its initial text); a later `db.update` keeps the old value. Bind editors to `useCrdtField(...)()?.getDoc()`.
-4. **`@parent` columns are read-only from the client.** They're populated server-side from the auth context.
+4. **Owner fields are yours to set.** Set `author` to the signed-in user's id in the `db.create` that makes the record; the table's PERMISSIONS check it.
 5. **`useQuery` factories must end with `.build()`.** A bare builder hangs the hook.
 6. **`db.useRemote(fn)` bypasses the local cache.** Use only for queries the type-safe builder can't express.
 

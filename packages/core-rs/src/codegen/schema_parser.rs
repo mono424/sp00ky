@@ -39,8 +39,6 @@ pub struct ParsedField {
     pub crdt: Option<String>,
     /// `-- @cursor`: the CRDT field also shares cursor presence.
     pub cursor: bool,
-    /// `-- @parent`: the record link to the row this one belongs to.
-    pub parent: bool,
 }
 
 impl ParsedField {
@@ -318,7 +316,6 @@ pub fn parse_schema(surql: &str) -> Result<Vec<ParsedTable>> {
             parsed.ephemeral = annotations.field_has(&key, "ephemeral");
             parsed.crdt = annotations.field_value(&key, "crdt");
             parsed.cursor = annotations.field_has(&key, "cursor");
-            parsed.parent = annotations.field_has(&key, "parent");
             table_for(&table, &mut tables);
             tables.get_mut(&table).unwrap().fields.push(parsed);
         }
@@ -870,7 +867,7 @@ DEFINE FIELD title ON TABLE note TYPE string;
     }
 
     #[test]
-    fn crdt_cursor_and_parent_annotations_preceding_and_trailing() {
+    fn crdt_and_cursor_annotations_preceding_and_trailing() {
         let surql = "
 DEFINE TABLE doc SCHEMAFULL;
 -- @crdt text
@@ -882,9 +879,9 @@ DEFINE FIELD title ON doc TYPE string; -- @crdt
         let doc = &parse_schema(surql).unwrap()[0];
         assert_eq!(field(doc, "body").crdt.as_deref(), Some("text"));
         assert!(field(doc, "body").cursor);
-        assert!(field(doc, "owner").parent);
+        // `@parent` is retired: still parses (old schemas carry it), means nothing.
+        assert!(field(doc, "owner").crdt.is_none());
         assert_eq!(field(doc, "title").crdt.as_deref(), Some(""));
-        assert!(!field(doc, "title").parent);
     }
 
     #[test]

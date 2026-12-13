@@ -194,7 +194,7 @@ fn render(
     s.push_str("2. **Permissions are the backend.** The client talks to the database directly; a table's `PERMISSIONS` clause is the only thing that stops a user reading or writing someone else's rows. Write select rules as `FULL` or a real condition, never `WHERE true`.\n");
     s.push_str("3. **Read with live queries.** `useQuery(...)` re-renders when data changes on any device. Do not poll, and do not `fetch` your own data.\n");
     s.push_str("4. **Write with `db.create` / `db.update` / `db.delete`.** They are optimistic: the UI updates at once, the write syncs in the background. Ids are full `table:key` strings: `db.create('note:' + crypto.randomUUID().replace(/-/g, ''), {...})`.\n");
-    s.push_str("5. **Owner fields are yours to set.** A `record<user>` owner field (often marked `-- @parent`) is not filled in for you: set it to the signed-in user's id in `db.create`, and check it in PERMISSIONS (`author = $auth.id`).\n");
+    s.push_str("5. **Owner fields are yours to set.** A `record<user>` owner field (`author`, `owner`) is not filled in for you: set it to the signed-in user's id in `db.create`, and check it in PERMISSIONS (`author = $auth.id`).\n");
     s.push_str("6. **No direct calls to external APIs from the client.** Use the outbox pattern: `npx spky api add` scaffolds a backend; the client writes a job row and the backend does the call.\n\n");
 
     s.push_str("## Commands\n\n");
@@ -233,7 +233,6 @@ fn render(
             s.push_str(&format!("### `{}`\n\n", name));
 
             let mut crdt_fields: Vec<(&String, String)> = Vec::new();
-            let mut parent_fields: Vec<(&String, String)> = Vec::new();
             let mut record_links: Vec<(&String, String)> = Vec::new();
 
             for (field_name, field_def) in &table.fields {
@@ -243,17 +242,10 @@ fn render(
                             field_name,
                             ann.value.clone().unwrap_or_else(|| "text".to_string()),
                         ));
-                    } else if ann.name == "parent" {
-                        if let Some(target) = record_target(&field_def.field_type) {
-                            parent_fields.push((field_name, target));
-                        }
                     }
                 }
-                // Plain record links (no @parent)
-                if !field_def.annotations.iter().any(|a| a.name == "parent") {
-                    if let Some(target) = record_target(&field_def.field_type) {
-                        record_links.push((field_name, target));
-                    }
+                if let Some(target) = record_target(&field_def.field_type) {
+                    record_links.push((field_name, target));
                 }
             }
 
@@ -265,24 +257,16 @@ fn render(
                 s.push('\n');
             }
 
-            if !parent_fields.is_empty() {
-                s.push_str("**Parent fields** (`@parent`; set it in the `db.create` that makes the record, and check it against `$auth.id` in PERMISSIONS):\n");
-                for (f, target) in &parent_fields {
-                    s.push_str(&format!("- `{}.{}` → `{}`\n", name, f, target));
-                }
-                s.push('\n');
-            }
-
             if !record_links.is_empty() {
-                s.push_str("**Record links:**\n");
+                s.push_str("**Record links** (set them in the `db.create` that makes the record; an owner link takes the signed-in user's id and is checked in PERMISSIONS):\n");
                 for (f, target) in &record_links {
                     s.push_str(&format!("- `{}.{}` → `{}`\n", name, f, target));
                 }
                 s.push('\n');
             }
 
-            if crdt_fields.is_empty() && parent_fields.is_empty() && record_links.is_empty() {
-                s.push_str("_(no CRDT, parent, or relationship annotations)_\n\n");
+            if crdt_fields.is_empty() && record_links.is_empty() {
+                s.push_str("_(no CRDT fields or record links)_\n\n");
             }
         }
     }

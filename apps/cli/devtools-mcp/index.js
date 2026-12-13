@@ -23877,7 +23877,7 @@ function createServer(bridge, surreal) {
   );
   server.tool(
     "describe_schema",
-    "Describe all tables with columns, types, and sp00ky annotations (@crdt, @parent). Stitches INFO FOR DB with parsed schema metadata. With the browser extension this returns @crdt/@parent semantics; direct-DB mode returns raw column info only.",
+    "Describe all tables with columns, types, and sp00ky annotations (@crdt, @opaque). Stitches INFO FOR DB with parsed schema metadata. With the browser extension this returns annotation semantics; direct-DB mode returns raw column info only.",
     { tabId: numberType().optional().describe("Browser tab ID") },
     async ({ tabId }) => {
       if (bridge.isConnected) {
@@ -23910,7 +23910,7 @@ function createServer(bridge, surreal) {
         );
         return json({
           source: "direct-db",
-          note: "@crdt / @parent annotations are not visible in direct-DB mode; connect the browser extension to see them.",
+          note: "sp00ky annotations (@crdt, @opaque) are not visible in direct-DB mode; connect the browser extension to see them.",
           tables
         });
       }

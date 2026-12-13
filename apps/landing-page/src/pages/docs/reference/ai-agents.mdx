@@ -95,7 +95,7 @@ This parses your `.surql` schema, finds every CRDT field and parent relationship
 
 - The sp00ky mental model and the rules that matter (schema first, permissions in the schema, live queries, optimistic writes)
 - The project layout and commands, for the app's framework (Solid or React) and package manager
-- *Your* tables, marked with `@crdt` and `@parent` annotations
+- *Your* tables, with their `@crdt` fields and record links
 - Common gotchas (record-ID format, `useCrdtField` vs `useQuery`, `.build()`)
 - The agent feedback loop (`spky generate`, then `spky check --json`)
 - A list of available cookbook recipes (Solid) or the React skill
@@ -165,7 +165,7 @@ The server connects to the Sp00ky DevTools browser extension (when an app tab is
 
 | Tool | What it does |
 | :--- | :--- |
-| `describe_schema` | Stitched schema view: tables, columns, types, plus `@crdt` / `@parent` annotations when the extension is connected |
+| `describe_schema` | Stitched schema view: tables, columns, types, plus `@crdt` annotations when the extension is connected |
 | `lint_query` | Validate SurrealQL without executing; runs `EXPLAIN` and reports parse errors with line/column |
 | `run_query` | Execute SurrealQL against `local` or `remote` |
 | `list_tables`, `get_table_data` | Read-only schema and data inspection |
@@ -179,7 +179,7 @@ The server connects to the Sp00ky DevTools browser extension (when an app tab is
 
 ## Generated docs in `schema.gen.ts`
 
-Every regenerated `schema.gen.ts` carries JSDoc on each table and column. Tables list their relationships and a `useQuery` example; columns marked `@crdt` get an "edit it with `useCrdtField`; this column is the server-written plain text" hint inline; `@parent` columns get a "set it on create, check it in PERMISSIONS" hint.
+Every regenerated `schema.gen.ts` carries JSDoc on each table and column. Tables list their relationships and a `useQuery` example; columns marked `@crdt` get an "edit it with `useCrdtField`; this column is the server-written plain text" hint inline; `@opaque` columns say they can't be filtered or ordered on.
 
 Both your IDE's hover-docs and an agent's read of the file pick this up automatically. Nothing to wire up.
 

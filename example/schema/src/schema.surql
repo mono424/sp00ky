@@ -111,7 +111,7 @@ DEFINE FIELD title_suggestion ON TABLE thread TYPE option<string>;
 
 DEFINE FIELD content_suggestion ON TABLE thread TYPE option<string>;
 
-DEFINE FIELD author ON TABLE thread TYPE record<user>; -- @parent
+DEFINE FIELD author ON TABLE thread TYPE record<user>;
 
 DEFINE FIELD created_at ON TABLE thread TYPE datetime
     VALUE time::now();
@@ -130,7 +130,7 @@ DEFINE TABLE comment SCHEMAFULL
     FOR update, delete, create WHERE $access = "account" AND author.id = $auth.id
 ;
 
-DEFINE FIELD thread ON TABLE comment TYPE record<thread>; -- @parent
+DEFINE FIELD thread ON TABLE comment TYPE record<thread>;
 
 DEFINE FIELD content ON TABLE comment TYPE string
     ASSERT $value != NONE AND string::len($value) > 0;

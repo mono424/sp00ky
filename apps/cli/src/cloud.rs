@@ -190,6 +190,14 @@ fn derive_cf_ssp_url(api_url: &str, slug: &str) -> Option<String> {
     }
 }
 
+/// The room relay of a Cloudflare project (`relay: true`): the `RelayDo`
+/// Durable Object of its own Worker, on the SSP host.
+/// api-stg.sp00ky.cloud → wss://{slug}.db.stg.spky.cloud/room
+fn derive_cf_relay_url(api_url: &str, slug: &str) -> Option<String> {
+    let ssp = derive_cf_ssp_url(api_url, slug)?;
+    Some(format!("wss://{}{}", ssp.strip_prefix("https://")?, backend::RELAY_PATH))
+}
+
 /// The shared free-plan SurrealDB the control plane points a free (Cloudflare)
 /// project at when sp00ky.yml names no database of its own:
 /// `https://api-stg.sp00ky.cloud` -> `wss://surreal-free.stg.spky.cloud`.
@@ -2513,6 +2521,7 @@ fn deploy_static_frontend_cloudflare(
     db_ns: Option<&str>,
     db_db: Option<&str>,
     files_endpoint: Option<&str>,
+    relay_endpoint: Option<&str>,
 ) -> Result<()> {
     let deploy = frontend_app
         .deploy
@@ -2550,6 +2559,12 @@ fn deploy_static_frontend_cloudflare(
         if let Some(files) = files_endpoint.filter(|_| std::env::var_os("VITE_SPKY_FILES_ENDPOINT").is_none()) {
             cmd.env("VITE_SPKY_FILES_ENDPOINT", files);
             println!("  Files endpoint: {}", files);
+        }
+        // `relay: true`: the client's `channels.relay`. A value the caller
+        // exported wins, as for the files endpoint.
+        if let Some(relay) = relay_endpoint.filter(|_| std::env::var_os("VITE_SPKY_RELAY_URL").is_none()) {
+            cmd.env("VITE_SPKY_RELAY_URL", relay);
+            println!("  Relay endpoint: {}", relay);
         }
         let status = cmd
             .stdout(std::process::Stdio::inherit())
@@ -3585,13 +3600,10 @@ fn deploy(
             println!("  Skipping devOnly docker app '{}' (local dev only)", name);
             continue;
         }
-        // `relay: true` is a long-lived WebSocket container, and a Cloudflare
-        // project runs none: say so instead of failing the deploy on it.
+        // `relay: true` on a Cloudflare project is no container: the relay is a
+        // Durable Object of the project's own Worker (ssp-cf `RelayDo`), and the
+        // frontend is built with its address below.
         if name == backend::RELAY_APP && config.relay_enabled() && platform == "cloudflare" {
-            crate::ui::warn(
-                "`relay:` is set, but a Cloudflare project cannot run the room relay yet; \
-                 it is skipped here. Run it elsewhere and give the client its address.",
-            );
             continue;
         }
         // --only: skip docker apps not in the selected subset.
@@ -3969,6 +3981,10 @@ fn deploy(
             (manifest_str("endpoint"), manifest_str("namespace"), manifest_str("database"))
         };
         let files_endpoint = derive_cf_ssp_url(&client.base_url, &slug);
+        let relay_endpoint = config
+            .relay_enabled()
+            .then(|| derive_cf_relay_url(&client.base_url, &slug))
+            .flatten();
         deploy_static_frontend_cloudflare(
             &client,
             &pid,
@@ -3980,6 +3996,7 @@ fn deploy(
             db_ns.as_deref(),
             db_db.as_deref(),
             files_endpoint.as_deref(),
+            relay_endpoint.as_deref(),
         )?;
         } else {
         let frontend_deploy = frontend_app
@@ -4937,6 +4954,19 @@ mod version_skew_tests {
             Some("wss://demo-spky-relay.spky.cloud/room")
         );
         assert_eq!(derive_relay_ws_endpoint("http://localhost:8080", "demo"), None);
+    }
+
+    #[test]
+    fn a_cloudflare_projects_relay_is_its_worker_on_the_ssp_host() {
+        assert_eq!(
+            derive_cf_relay_url("https://api-stg.sp00ky.cloud", "mint-fox-7k2").as_deref(),
+            Some("wss://mint-fox-7k2.db.stg.spky.cloud/room")
+        );
+        assert_eq!(
+            derive_cf_relay_url("https://api.sp00ky.cloud/", "demo").as_deref(),
+            Some("wss://demo.db.spky.cloud/room")
+        );
+        assert_eq!(derive_cf_relay_url("http://localhost:8080", "demo"), None);
     }
 
     #[test]

@@ -34,6 +34,26 @@ pending timer), so a short pause does not hibernate it and rebuild the node on
 the next request. Design and
 measurements: [`docs/cloudflare-native.md`](../../docs/cloudflare-native.md) §5.
 
+## Room relay (`js/relay.mjs`)
+
+The Worker also runs the project's room relay (`relay: true` in sp00ky.yml, the
+client's `channels.share`): `GET /room` with a WebSocket upgrade goes to
+`RelayDo`, a JS Durable Object (`RELAY` binding, one object named `rooms` per
+project) that speaks `apps/relay`'s protocol v1 unchanged, so the TS, Dart and
+Rust clients need nothing new. The protocol logic is `js/relay-core.mjs`, kept
+free of the Workers runtime and tested under `node --test`; `js/relay.mjs` is
+the Durable Object around it: the WebSocket Hibernation API (sockets stay open
+while the object sleeps, `{"t":"ping"}` is answered by the runtime without
+waking it, the rooms come back from the sockets' attachments), an alarm for
+the hello deadline, the one hour session and the 60 s idle close. Tokens are
+checked against `SPKY_DB_URL` / `SPKY_DB_NS` / `SPKY_DB_DB` exactly as the relay
+binary does. `SPKY_RELAY_ALLOWED_ORIGINS` (optional, comma separated) limits
+browser origins. Not here: the outbound queue limit (a Worker cannot see what
+it buffered for a socket) and server-sent WebSocket pings.
+
+The control plane binds the class only when `host.mjs` exports it, with the
+Durable Object migration v2 (`spooky-cloud` `internal/runtime/cloudflare_relay.go`).
+
 ## Variables
 
 | Name | Kind | Meaning |

@@ -211,7 +211,8 @@ unless you turn it on, and you choose the tables:
   these writes only ever reach devices signed in as the same user.
 - **`relay`** is the address of the [room relay](/docs/reference/relay), a small server next to
   the others. Put [`relay: true`](/docs/reference/config#relay) in `sp00ky.yml` and `spky dev` and
-  `spky deploy` start it and hand your frontend its address as `VITE_SPKY_RELAY_URL`. Without an
+  `spky deploy` start it and hand your frontend its address as `VITE_SPKY_RELAY_URL`. On a
+  Cloudflare project, a free preview included, it runs inside the project's Worker. Without an
   address nothing is shared, and the client says so in a warning.
 
 Nothing else changes: `db.create`, `db.update` and `db.delete` are sent as you make them, and the

@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "build": "esbuild host.mjs --bundle --format=esm --platform=neutral --external:cloudflare:* --external:./index.js --external:./backends.mjs --outfile=../build/host.mjs",
-    "test": "node --test host.test.mjs"
+    "test": "node --test host.test.mjs relay-core.test.mjs"
   },
   "dependencies": {
     "@cloudflare/dynamic-workflows": "0.1.1"

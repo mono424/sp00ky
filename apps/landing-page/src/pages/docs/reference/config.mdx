@@ -237,7 +237,10 @@ What it does:
   build your frontend with that address in `VITE_SPKY_RELAY_URL` (declare
   `ARG VITE_SPKY_RELAY_URL` in its Dockerfile, as for `VITE_DB_ENDPOINT`). A value you set yourself
   wins.
-- **Cloudflare projects** run no containers, so the relay is skipped there with a warning.
+- **Cloudflare projects** (pay as you go and [free previews](/docs/cloud/previews)) run no
+  containers: there the relay runs inside the project's own Worker, as a Durable Object, at
+  `wss://{slug}.db.<domain>/room`, and `spky deploy` builds your frontend with that address.
+  `image` does not apply there.
 
 It is a service of the platform, like the database and the scheduler, so it does not take a name
 from your apps: it runs as `spky-relay`, under the [prefix kept for Sp00ky](#names-you-cannot-use).

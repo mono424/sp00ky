@@ -1261,7 +1261,12 @@ pub fn run(args: InitArgs) -> Result<()> {
     }
 
     if args.agent {
-        print!("{}", agent_next_steps(&plan, &outcome));
+        // Start the Sp00ky Cloud sign-in now, so the person signs in while the
+        // agent builds and the first deploy does not stop for it. Not in CI,
+        // where nobody opens the link.
+        let sign_in = (!is_schema_only && std::env::var_os("CI").is_none())
+            .then(crate::cloud::start_sign_in);
+        print!("{}", agent_next_steps(&plan, &outcome, sign_in.as_ref()));
         io::stdout().flush().ok();
     } else {
         print_next_steps(&plan, &outcome, &out);
@@ -1347,7 +1352,7 @@ fn shell_path(p: &Path) -> String {
 
 /// The `--agent` summary: what was made, the rules that matter, and the
 /// commands to loop on. Markdown, on stdout.
-fn agent_next_steps(plan: &InitPlan, o: &Outcome) -> String {
+fn agent_next_steps(plan: &InitPlan, o: &Outcome, sign_in: Option<&crate::cloud::SignIn>) -> String {
     let pm = plan.pm;
     let mut s = String::new();
     let is_schema_only = plan.kind == ProjectKind::Schema;
@@ -1390,6 +1395,12 @@ fn agent_next_steps(plan: &InitPlan, o: &Outcome) -> String {
         s.push('\n');
     }
 
+    if let Some(crate::cloud::SignIn::Pending { url, code }) = sign_in {
+        s.push_str("## Send the user this sign-in link now\n\n");
+        s.push_str("Before you start building, give the user this link to sign in to Sp00ky Cloud with GitHub, so they do it while you work:\n\n");
+        s.push_str(&format!("{url}\n\n(code `{code}`). Do not wait for it: `npx spky deploy --yes` picks the sign-in up.\n\n"));
+    }
+
     s.push_str("## Layout\n\n");
     if is_schema_only {
         s.push_str("- `src/schema.surql`: the schema (tables, fields, auth, PERMISSIONS)\n");
@@ -1430,7 +1441,16 @@ fn agent_next_steps(plan: &InitPlan, o: &Outcome) -> String {
         ));
         s.push_str("## Deploy\n\n");
         s.push_str("```bash\nnpx spky deploy --yes\n```\n\n");
-        s.push_str("It needs a Sp00ky Cloud login (`npx spky login`) and a project; when it stops and prints a command or a link, run the command or give the link to the user.\n");
+        s.push_str("With no project in `sp00ky.yml` it creates a free preview (no card) and writes its `slug:` there. A preview is live for 2 hours from its first deploy, then asleep for 7 days. Give the user the `App:` URL it prints, and tell them `npx spky claim` keeps the app (pay as you go, same URL and data). A preview hosts the app and its database only: backends, jobs, buckets and custom domains need a claimed project.\n\n");
+        match sign_in {
+            Some(crate::cloud::SignIn::Unavailable(why)) => s.push_str(&format!(
+                "Sp00ky Cloud could not be reached to start the sign-in ({}). ",
+                why.trim_end_matches('.')
+            )),
+            Some(crate::cloud::SignIn::Ready) => s.push_str("This machine is signed in to Sp00ky Cloud already. "),
+            _ => {}
+        }
+        s.push_str("If deploy stops with a sign-in link, give the link to the user and run it again once they signed in; for any other command or link it prints, run the command or pass the link on.\n");
     }
     s
 }
@@ -2069,6 +2089,7 @@ mod tests {
                 git: true,
                 docker: false,
             },
+            None,
         );
         assert!(md.starts_with("# sp00ky project `demo` is ready"));
         assert!(md.contains("cd /w/demo"));
@@ -2080,5 +2101,30 @@ mod tests {
         assert!(md.contains("Docker is not running"));
         assert!(!md.contains('\x1b'), "no ANSI in agent output");
         assert!(!md.contains('\u{2014}'), "no em dashes");
+    }
+
+    #[test]
+    fn agent_next_steps_put_a_pending_sign_in_before_the_layout() {
+        let plan = resolve(&args(Some("demo")), None, PackageManager::Npm, Path::new("/w")).unwrap();
+        let o = Outcome {
+            generated: true,
+            installed: true,
+            migration: None,
+            git: true,
+            docker: true,
+        };
+        let pending = crate::cloud::SignIn::Pending {
+            url: "https://console.example/login?code=ABCD-1234".into(),
+            code: "ABCD-1234".into(),
+        };
+        let md = agent_next_steps(&plan, &o, Some(&pending));
+        let link = md.find("https://console.example/login?code=ABCD-1234").expect("the link is shown");
+        assert!(link < md.find("## Layout").unwrap(), "the link comes before the work");
+        assert!(md.contains("free preview") && md.contains("npx spky claim"));
+        assert!(!md.contains('\u{2014}'), "no em dashes");
+
+        let md = agent_next_steps(&plan, &o, Some(&crate::cloud::SignIn::Ready));
+        assert!(!md.contains("sign-in link now"));
+        assert!(md.contains("signed in to Sp00ky Cloud already"));
     }
 }

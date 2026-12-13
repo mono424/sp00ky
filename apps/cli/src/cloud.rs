@@ -112,7 +112,11 @@ fn resolve_project_id_quiet(client: &mut CloudClient) -> Option<String> {
 // Configuration
 // ---------------------------------------------------------------------------
 
-const DEFAULT_API_URL: &str = "https://api.sp00ky.cloud";
+// The control plane every hosted project runs on today. `api.sp00ky.cloud`
+// has no DNS record yet (the production stage was never stood up), so a
+// default pointing there failed every first `spky login` and `spky deploy`
+// until the user found `cloudApi:`. Move this back once production exists.
+const DEFAULT_API_URL: &str = "https://api-stg.sp00ky.cloud";
 const CREDENTIALS_FILE: &str = "credentials.json";
 const SP00KY_DIR: &str = ".sp00ky";
 
@@ -293,6 +297,240 @@ pub(crate) fn require_credentials() -> Result<Credentials> {
 }
 
 // ---------------------------------------------------------------------------
+// A sign-in started by one command and finished by a later one
+// ---------------------------------------------------------------------------
+//
+// An agent cannot click a link, and should not sit in a poll loop waiting for
+// a person either: its command is cut off long before they come back. So
+// `spky init --agent` and `spky login --no-wait` only request the device code,
+// keep it in ~/.sp00ky/pending-login.json and print the link for the person;
+// the next command that needs credentials (`spky deploy`) finishes the sign-in
+// from that file.
+
+const PENDING_LOGIN_FILE: &str = "pending-login.json";
+/// How long a later command polls a pending sign-in before it stops and prints
+/// the link again: well inside an agent's command timeout.
+const PENDING_LOGIN_WAIT: Duration = Duration::from_secs(90);
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct PendingLogin {
+    /// The control plane the code belongs to; another one does not know it.
+    api: String,
+    device_code: String,
+    user_code: String,
+    /// The verification page with the code filled in.
+    url: String,
+    /// Seconds between polls, as the control plane asks.
+    interval: u64,
+    /// Unix seconds.
+    expires_at: u64,
+}
+
+impl PendingLogin {
+    /// Still worth polling against `api` at `now` (with a margin for the poll).
+    fn usable(&self, api: &str, now: u64) -> bool {
+        self.api == api && now + 15 < self.expires_at
+    }
+}
+
+/// Where a sign-in stands, for `spky init --agent`'s next steps.
+pub(crate) enum SignIn {
+    /// Credentials are already on this machine.
+    Ready,
+    /// A sign-in waits for a person to open `url`.
+    Pending { url: String, code: String },
+    /// The control plane could not be reached; `spky deploy` tries again.
+    Unavailable(String),
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn pending_login_path() -> PathBuf {
+    credentials_path().with_file_name(PENDING_LOGIN_FILE)
+}
+
+fn load_pending_login() -> Option<PendingLogin> {
+    let content = fs::read_to_string(pending_login_path()).ok()?;
+    serde_json::from_str(&content).ok()
+}
+
+fn save_pending_login(p: &PendingLogin) -> Result<()> {
+    let path = pending_login_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).context("Failed to create ~/.sp00ky directory")?;
+    }
+    fs::write(&path, serde_json::to_string_pretty(p)?)
+        .context("Failed to write the pending sign-in")?;
+    Ok(())
+}
+
+fn clear_pending_login() {
+    let _ = fs::remove_file(pending_login_path());
+}
+
+/// The first half of a sign-in: ask the control plane for a device code.
+fn request_device_code(base_url: &str) -> Result<PendingLogin> {
+    let url = format!("{}/v1/auth/login", base_url);
+    let resp: serde_json::Value = match ureq::post(&url)
+        .set("Accept", "application/json")
+        .send_json(serde_json::json!({}))
+    {
+        Ok(resp) => resp.into_json().context("Failed to parse login response")?,
+        Err(ureq::Error::Status(code, resp)) => {
+            bail!("{}", CloudClient::format_api_error(code, resp));
+        }
+        Err(ureq::Error::Transport(t)) => {
+            bail!("Failed to connect to Sp00ky Cloud API: {}", t);
+        }
+    };
+    let field = |k: &str| -> Result<String> {
+        resp[k]
+            .as_str()
+            .map(str::to_string)
+            .with_context(|| format!("Missing {k} in login response"))
+    };
+    let user_code = field("user_code")?;
+    let verification_url = field("verification_url")?;
+    Ok(PendingLogin {
+        api: base_url.to_string(),
+        device_code: field("device_code")?,
+        url: format!("{}?code={}", verification_url, user_code),
+        user_code,
+        interval: resp["interval"].as_u64().unwrap_or(5).max(1),
+        expires_at: unix_now() + resp["expires_in"].as_u64().unwrap_or(900),
+    })
+}
+
+enum LoginPoll {
+    Pending,
+    Done(Credentials),
+    Expired,
+}
+
+/// The second half: one poll of a device code.
+fn poll_device_code(p: &PendingLogin) -> Result<LoginPoll> {
+    let poll_url = format!("{}/v1/auth/login/poll", p.api);
+    let resp = match ureq::post(&poll_url)
+        .set("Accept", "application/json")
+        .send_json(serde_json::json!({ "device_code": p.device_code }))
+    {
+        // 202: not approved yet (ureq treats every 2xx as Ok).
+        Ok(resp) if resp.status() == 202 => return Ok(LoginPoll::Pending),
+        Ok(resp) => resp,
+        // Expired, or already used and deleted.
+        Err(ureq::Error::Status(404 | 410, _)) => return Ok(LoginPoll::Expired),
+        Err(ureq::Error::Status(code, resp)) => {
+            let body = resp.into_string().unwrap_or_default();
+            bail!("Poll failed (HTTP {}): {}", code, body);
+        }
+        Err(ureq::Error::Transport(t)) => {
+            bail!("Connection error during polling: {}", t);
+        }
+    };
+    let tokens: serde_json::Value = resp.into_json().context("Failed to parse token response")?;
+    let token = |k: &str| -> Result<String> {
+        tokens[k]
+            .as_str()
+            .map(str::to_string)
+            .with_context(|| format!("Missing {k}"))
+    };
+    Ok(LoginPoll::Done(Credentials {
+        access_token: token("access_token")?,
+        refresh_token: token("refresh_token")?,
+    }))
+}
+
+/// The pending sign-in for `api` if it is still usable, else a new one, saved.
+fn pending_or_new_login(api: &str) -> Result<(PendingLogin, bool)> {
+    if let Some(p) = load_pending_login().filter(|p| p.usable(api, unix_now())) {
+        return Ok((p, false));
+    }
+    let p = request_device_code(api)?;
+    save_pending_login(&p)?;
+    Ok((p, true))
+}
+
+/// Start a sign-in without waiting for it, unless there is one already.
+pub(crate) fn start_sign_in() -> SignIn {
+    if load_credentials().is_some() {
+        return SignIn::Ready;
+    }
+    match pending_or_new_login(&api_base_url()) {
+        Ok((p, _)) => SignIn::Pending {
+            url: p.url,
+            code: p.user_code,
+        },
+        Err(e) => SignIn::Unavailable(format!("{e:#}")),
+    }
+}
+
+/// `spky login --no-wait`: print the link and return; the next command that
+/// needs Sp00ky Cloud finishes the sign-in.
+pub fn login_no_wait() -> Result<()> {
+    if load_credentials().is_some() {
+        println!("Already logged in. Run `spky logout` first to sign in as someone else.");
+        return Ok(());
+    }
+    let (p, fresh) = pending_or_new_login(&api_base_url())?;
+    if fresh {
+        let _ = open::that(&p.url);
+    }
+    println!("Sign in to Sp00ky Cloud with GitHub: {}", p.url);
+    println!("Code: {}", p.user_code);
+    println!("The next command that needs Sp00ky Cloud (e.g. `spky deploy`) finishes the sign-in.");
+    Ok(())
+}
+
+/// No one to ask: finish a sign-in started earlier (waiting a short while for
+/// the person), or start one and stop with the link for whoever can open it.
+/// CI gets the old answer, since a person's link is no use there.
+fn finish_sign_in_unattended() -> Result<Credentials> {
+    if std::env::var_os("CI").is_some() {
+        bail!("Not logged in. Run `spky login` first, or set SPOOKY_API_KEY (`spky token create`).");
+    }
+    let api = api_base_url();
+    let (p, fresh) = pending_or_new_login(&api)?;
+    if fresh {
+        // On the person's own machine this puts the sign-in in front of them.
+        let _ = open::that(&p.url);
+    } else {
+        eprintln!(
+            "Waiting for the Sp00ky Cloud sign-in at {} (code {})...",
+            p.url, p.user_code
+        );
+        let deadline = std::time::Instant::now() + PENDING_LOGIN_WAIT;
+        loop {
+            match poll_device_code(&p)? {
+                LoginPoll::Done(creds) => {
+                    save_credentials(&creds)?;
+                    clear_pending_login();
+                    eprintln!("Signed in to Sp00ky Cloud.");
+                    return Ok(creds);
+                }
+                LoginPoll::Expired => {
+                    clear_pending_login();
+                    // Starts a fresh one and stops with its link.
+                    return finish_sign_in_unattended();
+                }
+                LoginPoll::Pending if std::time::Instant::now() >= deadline => break,
+                LoginPoll::Pending => thread::sleep(Duration::from_secs(p.interval)),
+            }
+        }
+    }
+    bail!(
+        "Not signed in to Sp00ky Cloud yet. Give the user this link to sign in with GitHub: {} \
+         (code {}). Then run the same command again: it picks the sign-in up.",
+        p.url,
+        p.user_code
+    )
+}
+
+// ---------------------------------------------------------------------------
 // Cloud HTTP Client
 // ---------------------------------------------------------------------------
 
@@ -373,6 +611,27 @@ impl CloudClient {
                 "busy" | "forbidden" | "no_host" | "already_upgraded" | "plan_not_supported"
                 | "no_running_deployment" | "move_active" | "no_active_move"
                     if !error_msg.is_empty() =>
+                {
+                    reason_sentence(error_msg)
+                }
+                // A preview that is gone cannot come back: the way on is a new one.
+                "preview_expired" | "preview_deleted" if !error_msg.is_empty() => format!(
+                    "{} Remove `slug:` from sp00ky.yml and run `spky deploy` again for a new preview.",
+                    reason_sentence(error_msg)
+                ),
+                // The preview tier's refusals already say what to do next.
+                code if (code.starts_with("preview_")
+                    || code.starts_with("github_")
+                    || matches!(
+                        code,
+                        "previews_disabled"
+                            | "not_a_preview"
+                            | "not_owner"
+                            | "already_claimed"
+                            | "claim_unavailable"
+                            | "use_claim"
+                    ))
+                    && !error_msg.is_empty() =>
                 {
                     reason_sentence(error_msg)
                 }
@@ -667,7 +926,7 @@ fn ensure_login() -> Result<Credentials> {
     }
 
     if !is_interactive() {
-        bail!("Not logged in. Run `spky login` first.");
+        return finish_sign_in_unattended();
     }
 
     println!("You're not logged in to Sp00ky Cloud.");
@@ -774,20 +1033,111 @@ fn ensure_project(client: &mut CloudClient) -> Result<(String, serde_json::Value
     Ok((slug, project))
 }
 
-/// The plans a new project can be created on, in prompt order. Pay as you go
-/// runs on Cloudflare and is the default; pro runs on VMs. Starter takes no new
-/// projects for now.
-const PLAN_CHOICES: [(&str, &str); 2] = [
+/// The slug the project is configured with: `SP00KY_CLOUD_PROJECT`, else
+/// `slug:` in ./sp00ky.yml.
+fn configured_slug() -> Option<String> {
+    if let Ok(slug) = std::env::var("SP00KY_CLOUD_PROJECT") {
+        if !slug.is_empty() {
+            return Some(slug);
+        }
+    }
+    let path = std::env::current_dir().ok()?.join("sp00ky.yml");
+    if !path.exists() {
+        return None;
+    }
+    backend::load_config(&path).slug
+}
+
+/// `spky deploy`'s project: the configured one, or, with no one to ask and
+/// none configured, a new free preview. That is an agent's first deploy: no
+/// card, no picker, the slug written back to sp00ky.yml. CI keeps the old
+/// refusal, since a preview made there would surprise whoever reads the bill.
+fn ensure_deploy_project(client: &mut CloudClient) -> Result<(String, serde_json::Value)> {
+    if configured_slug().is_none() && !is_interactive() && std::env::var_os("CI").is_none() {
+        return create_preview(client);
+    }
+    ensure_project(client)
+}
+
+/// How long a preview is live after its first deploy, and asleep after that,
+/// as the control plane runs them (docs/22 in spooky-cloud).
+const PREVIEW_TERMS: &str =
+    "live for 2 hours from its first deploy, then asleep for 7 days, then deleted; `spky claim` keeps it";
+
+/// Create a free preview (`POST /v1/projects {"plan":"preview"}`; the control
+/// plane picks the slug) and point ./sp00ky.yml at it.
+fn create_preview(client: &mut CloudClient) -> Result<(String, serde_json::Value)> {
+    println!("Creating a free preview (signed in with GitHub, no card)...");
+    let resp = client.post("/v1/projects", &serde_json::json!({ "plan": "preview" }))?;
+    let project: serde_json::Value = resp.into_json().context("Failed to parse response")?;
+    let slug = project["slug"]
+        .as_str()
+        .context("Missing slug in the new preview")?
+        .to_string();
+    let config_path = std::env::current_dir()?.join("sp00ky.yml");
+    if config_path.exists() {
+        write_config_slug(&config_path, &slug)?;
+        println!("  Preview '{}' created and saved as `slug: {}` in sp00ky.yml.", slug, slug);
+    } else {
+        println!("  Preview '{}' created.", slug);
+    }
+    println!("  It is {}.", PREVIEW_TERMS);
+    Ok((slug, project))
+}
+
+/// Point sp00ky.yml at `slug`, keeping the rest of the file as it is.
+fn write_config_slug(path: &std::path::Path, slug: &str) -> Result<()> {
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("Failed to read {}", path.display()))?;
+    fs::write(path, with_config_slug(&raw, slug))
+        .with_context(|| format!("Failed to write {}", path.display()))
+}
+
+/// `raw` with its top-level `slug:` set to `slug`: an existing line is
+/// replaced, else one goes in after the leading comments (the schema hint).
+fn with_config_slug(raw: &str, slug: &str) -> String {
+    let line = format!("slug: {slug}\n");
+    let mut lines: Vec<String> = raw.split_inclusive('\n').map(str::to_string).collect();
+    if let Some(i) = lines.iter().position(|l| l.starts_with("slug:")) {
+        lines[i] = line;
+    } else {
+        let at = lines
+            .iter()
+            .position(|l| {
+                let t = l.trim();
+                !t.is_empty() && !t.starts_with('#')
+            })
+            .unwrap_or(lines.len());
+        if at == lines.len() {
+            if let Some(last) = lines.last_mut().filter(|l| !l.ends_with('\n')) {
+                last.push('\n');
+            }
+        }
+        lines.insert(at, line);
+    }
+    lines.concat()
+}
+
+/// The plans a new project can be created on, in prompt order. A free preview
+/// comes first: no card, claimable later. Pay as you go runs on Cloudflare;
+/// pro runs on VMs. Starter takes no new projects for now.
+const PLAN_CHOICES: [(&str, &str); 3] = [
+    ("Free preview: 2 hours, no card, keep it later with `spky claim`", "preview"),
     ("Pay as you go: Cloudflare, base fee includes usage (recommended)", "payg"),
     ("Pro: VMs", "pro"),
 ];
 
 /// Ask which plan a new project runs on; pay as you go without a terminal.
-fn prompt_new_project_plan() -> Result<String> {
+/// A preview's slug is generated, so it is not offered for a chosen slug.
+fn prompt_new_project_plan(allow_preview: bool) -> Result<String> {
     if !is_interactive() {
         return Ok("payg".to_string());
     }
-    let labels: Vec<&str> = PLAN_CHOICES.iter().map(|(label, _)| *label).collect();
+    let labels: Vec<&str> = PLAN_CHOICES
+        .iter()
+        .filter(|(_, plan)| allow_preview || *plan != "preview")
+        .map(|(label, _)| *label)
+        .collect();
     let picked = inquire::Select::new("Select a plan:", labels)
         .prompt()
         .context("Failed to select plan")?;
@@ -801,7 +1151,7 @@ fn prompt_new_project_plan() -> Result<String> {
 /// The platform a plan deploys to, as the control plane derives it.
 fn platform_for_plan(plan: &str) -> &'static str {
     match plan {
-        "payg" | "free" => "cloudflare",
+        "payg" | "free" | "preview" => "cloudflare",
         _ => "hetzner",
     }
 }
@@ -812,7 +1162,15 @@ fn platform_for_plan(plan: &str) -> &'static str {
 /// gets its own database, like the VM plans.
 fn uses_shared_db_login(project: &serde_json::Value) -> bool {
     let plan = project["plan"].as_str().unwrap_or("");
-    plan != "payg" && (plan == "free" || project["platform"].as_str() == Some("cloudflare"))
+    !has_own_cloud_db(plan) && (plan == "free" || project["platform"].as_str() == Some("cloudflare"))
+}
+
+/// Whether a Cloudflare plan gets a SurrealDB of its own (at `{slug}-db`, root
+/// login), rather than a namespace on the retired free plan's shared one. A
+/// preview has its own XS database, so its app must not be built against the
+/// shared host.
+fn has_own_cloud_db(plan: &str) -> bool {
+    matches!(plan, "payg" | "preview")
 }
 
 /// Create a project inline and return (slug, project_json).
@@ -821,6 +1179,12 @@ fn create_project_inline(
     client: &mut CloudClient,
     slug: Option<String>,
 ) -> Result<(String, serde_json::Value)> {
+    // The plan first: a preview's slug is generated, so it is never asked for.
+    let plan = prompt_new_project_plan(slug.is_none())?;
+    if plan == "preview" {
+        return create_preview(client);
+    }
+
     let mut slug = match slug {
         Some(s) => s,
         None => inquire::Text::new("Project slug:")
@@ -828,8 +1192,6 @@ fn create_project_inline(
             .prompt()
             .context("Failed to read slug")?,
     };
-
-    let plan = prompt_new_project_plan()?;
 
     loop {
         match client.post(
@@ -1081,101 +1443,78 @@ pub fn env_group(action: EnvCommands) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 pub fn login() -> Result<()> {
-    let base_url = api_base_url();
-    let url = format!("{}/v1/auth/login", base_url);
-
     println!("Initiating login...");
-
-    let resp: serde_json::Value = match ureq::post(&url)
-        .set("Accept", "application/json")
-        .send_json(serde_json::json!({}))
-    {
-        Ok(resp) => resp.into_json().context("Failed to parse login response")?,
-        Err(ureq::Error::Status(code, resp)) => {
-            bail!("{}", CloudClient::format_api_error(code, resp));
-        }
-        Err(ureq::Error::Transport(t)) => {
-            bail!("Failed to connect to Sp00ky Cloud API: {}", t);
-        }
-    };
-
-    let device_code = resp["device_code"]
-        .as_str()
-        .context("Missing device_code in response")?;
-    let user_code = resp["user_code"]
-        .as_str()
-        .context("Missing user_code in response")?;
-    let verification_url = resp["verification_url"]
-        .as_str()
-        .context("Missing verification_url in response")?;
-    let interval = resp["interval"].as_u64().unwrap_or(5);
-
-    let verification_url_with_code = format!("{}?code={}", verification_url, user_code);
+    let p = request_device_code(&api_base_url())?;
 
     println!();
-    println!("  Your verification code is: {}", user_code);
+    println!("  Your verification code is: {}", p.user_code);
     println!();
-    println!("  Opening browser to: {}", verification_url_with_code);
+    println!("  Opening browser to: {}", p.url);
     println!("  (If the browser doesn't open, visit the URL manually)");
     println!();
 
-    // Open browser
-    let _ = open::that(&verification_url_with_code);
-
-    // Poll for completion
-    let poll_url = format!("{}/v1/auth/login/poll", base_url);
+    let _ = open::that(&p.url);
 
     loop {
-        thread::sleep(Duration::from_secs(interval));
-
-        let poll_resp = match ureq::post(&poll_url)
-            .set("Accept", "application/json")
-            .send_json(serde_json::json!({ "device_code": device_code }))
-        {
-            Ok(resp) => {
-                // 202 means authorization pending (ureq treats 2xx as Ok)
-                if resp.status() == 202 {
-                    print!(".");
-                    continue;
-                }
-                resp
+        thread::sleep(Duration::from_secs(p.interval));
+        match poll_device_code(&p)? {
+            LoginPoll::Pending => {
+                print!(".");
+                use std::io::Write as _;
+                let _ = std::io::stdout().flush();
             }
-            Err(ureq::Error::Status(410, _)) => {
-                bail!("Device code expired. Please try again.");
+            LoginPoll::Expired => bail!("Device code expired. Please try again."),
+            LoginPoll::Done(creds) => {
+                save_credentials(&creds)?;
+                // A sign-in another command started is moot now.
+                clear_pending_login();
+                println!();
+                println!("Logged in successfully.");
+                return Ok(());
             }
-            Err(ureq::Error::Status(code, resp)) => {
-                let body = resp.into_string().unwrap_or_default();
-                bail!("Poll failed (HTTP {}): {}", code, body);
-            }
-            Err(ureq::Error::Transport(t)) => {
-                bail!("Connection error during polling: {}", t);
-            }
-        };
+        }
+    }
+}
 
-        let tokens: serde_json::Value = poll_resp
-            .into_json()
-            .context("Failed to parse token response")?;
+/// `spky claim`: keep a free preview. The control plane opens a Stripe
+/// checkout for pay as you go; paying converts the preview in place (same
+/// slug, URLs and data). Someone at a terminal gets the page opened and a wait
+/// for the conversion; an agent gets the link to pass on.
+pub fn claim(no_wait: bool) -> Result<()> {
+    let creds = ensure_login()?;
+    let mut client = CloudClient::new(&creds);
+    let (slug, pid) = resolve_project_id(&mut client)?;
+    let resp = client.post(&format!("/v1/projects/{}/claim", pid), &serde_json::json!({}))?;
+    let body: serde_json::Value = resp.into_json().context("Failed to parse response")?;
+    let url = body["checkout_url"]
+        .as_str()
+        .context("Missing checkout_url in the claim response")?;
 
-        let access_token = tokens["access_token"]
-            .as_str()
-            .context("Missing access_token")?;
-        let refresh_token = tokens["refresh_token"]
-            .as_str()
-            .context("Missing refresh_token")?;
-
-        save_credentials(&Credentials {
-            access_token: access_token.to_string(),
-            refresh_token: refresh_token.to_string(),
-        })?;
-
-        println!();
-        println!("Logged in successfully.");
+    println!("Keep '{}' on pay as you go: same slug, URLs and data.", slug);
+    println!("Checkout: {}", url);
+    if no_wait || !is_interactive() {
+        println!("Once paid, the preview turns into a pay-as-you-go project by itself.");
         return Ok(());
     }
+
+    let _ = open::that(url);
+    println!("Waiting for the payment (Ctrl-C stops waiting, not the claim)...");
+    let deadline = std::time::Instant::now() + Duration::from_secs(30 * 60);
+    while std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_secs(3));
+        if let Ok(Some(p)) = fetch_project(&mut client, &slug) {
+            if p["plan"].as_str() == Some("payg") {
+                println!("'{}' is yours now: pay as you go, same URLs and data.", slug);
+                return Ok(());
+            }
+        }
+    }
+    bail!("No payment seen in 30 minutes. Run `spky claim` again for a new checkout link.")
 }
 
 pub fn logout() -> Result<()> {
     clear_credentials()?;
+    clear_pending_login();
     println!("Logged out.");
     Ok(())
 }
@@ -1216,6 +1555,16 @@ pub fn list() -> Result<()> {
 pub fn create(slug: Option<String>, plan: String) -> Result<()> {
     let creds = require_credentials()?;
     let mut client = CloudClient::new(&creds);
+
+    if plan == "preview" {
+        if slug.is_some() {
+            bail!("A preview's slug is generated: leave out --slug.");
+        }
+        create_preview(&mut client)?;
+        println!();
+        println!("  Next: `spky deploy` (the 2 hours start with the first deploy).");
+        return Ok(());
+    }
 
     let slug = match slug {
         Some(s) => s,
@@ -2718,6 +3067,8 @@ pub struct DeployReport {
     pub db_url: Option<String>,
     pub deployment_id: Option<String>,
     pub status: Option<String>,
+    /// A free preview's deadline (RFC 3339), read after the deploy started it.
+    pub preview_expires_at: Option<String>,
 }
 
 impl DeployReport {
@@ -2759,6 +3110,9 @@ impl DeployReport {
         }
         if let Some(u) = &self.db_url {
             v["db_url"] = serde_json::json!(u);
+        }
+        if let Some(t) = &self.preview_expires_at {
+            v["preview"] = serde_json::json!({ "expires_at": t, "keep": "spky claim" });
         }
         if let Some(e) = error {
             v["error"] = serde_json::json!(e);
@@ -2807,8 +3161,9 @@ fn deploy(
     // Guided flow: ensure login → project → billing before expensive work
     let creds = ensure_login()?;
     let mut client = CloudClient::new(&creds);
-    let (slug, project) = ensure_project(&mut client)?;
+    let (slug, project) = ensure_deploy_project(&mut client)?;
     report.slug = Some(slug.clone());
+    let is_preview = project["plan"].as_str() == Some("preview");
     let pid = project_id(&project);
     let mut platform = project
         .get("platform")
@@ -3594,7 +3949,7 @@ fn deploy(
         // control plane enforces that, whatever namespace the manifest
         // carries), database `main`.
         let hosted_db = matches!(resolved_surreal.hosting, HostingMode::Cloud);
-        let own_db = hosted_db && project["plan"].as_str() == Some("payg");
+        let own_db = hosted_db && has_own_cloud_db(project["plan"].as_str().unwrap_or(""));
         let manifest_str = |k: &str| {
             surrealdb_manifest.get(k).and_then(|v| v.as_str()).map(|s| s.to_string())
         };
@@ -4328,7 +4683,54 @@ fn deploy(
         println!("  App: {}", app);
     }
 
+    // A preview's clock started with this deploy: say until when, and how to
+    // keep it. The deadline is the one the control plane just set.
+    if is_preview {
+        report.preview_expires_at = fetch_project(&mut client, &slug)
+            .ok()
+            .flatten()
+            .and_then(|p| p["preview"]["expires_at"].as_str().map(str::to_string));
+        println!("{}", preview_footer(report.preview_expires_at.as_deref()));
+    }
+
+    // Phones in the room: a QR code of the app, for a person at a terminal.
+    if let Some(app) = &report.app_url {
+        if std::io::stdout().is_terminal() {
+            if let Some(qr) = qr_lines(app) {
+                println!();
+                print!("{qr}");
+            }
+        }
+    }
+
     Ok(())
+}
+
+/// The lines under a preview's `App:` line.
+fn preview_footer(expires_at: Option<&str>) -> String {
+    let until = expires_at
+        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+        .map(|t| {
+            let local = t.with_timezone(&chrono::Local);
+            format!("until {} ", local.format("%H:%M"))
+        })
+        .unwrap_or_default();
+    format!(
+        "  Free preview: live {until}(2 hours), then asleep for 7 days.\n  Keep it, same URL and data: spky claim"
+    )
+}
+
+/// The app's URL as a QR code in half-block characters, quiet zone included.
+fn qr_lines(url: &str) -> Option<String> {
+    use qrcode::render::unicode::Dense1x2;
+    let code = qrcode::QrCode::new(url.as_bytes()).ok()?;
+    let art = code
+        .render::<Dense1x2>()
+        .dark_color(Dense1x2::Light)
+        .light_color(Dense1x2::Dark)
+        .quiet_zone(true)
+        .build();
+    Some(art.lines().map(|l| format!("  {l}\n")).collect())
 }
 
 /// Say up front what `version:` will do to the scheduler and SSP, so a roll (or
@@ -4582,12 +4984,79 @@ mod version_skew_tests {
     }
 
     #[test]
+    fn a_preview_slug_goes_in_after_the_leading_comments() {
+        let raw = "# yaml-language-server: $schema=x\nmode: singlenode\n# slug: my-project\n";
+        assert_eq!(
+            with_config_slug(raw, "mint-fox-7k2"),
+            "# yaml-language-server: $schema=x\nslug: mint-fox-7k2\nmode: singlenode\n# slug: my-project\n"
+        );
+    }
+
+    #[test]
+    fn an_existing_slug_line_is_replaced_in_place() {
+        let raw = "mode: singlenode\nslug: old\nschema: ./s\n";
+        assert_eq!(with_config_slug(raw, "new"), "mode: singlenode\nslug: new\nschema: ./s\n");
+    }
+
+    #[test]
+    fn a_slug_lands_in_a_file_with_no_settings() {
+        assert_eq!(with_config_slug("# only", "a"), "# only\nslug: a\n");
+        assert_eq!(with_config_slug("", "a"), "slug: a\n");
+    }
+
+    #[test]
+    fn a_pending_sign_in_is_used_only_against_its_api_and_before_it_expires() {
+        let p = PendingLogin {
+            api: "https://a".into(),
+            device_code: "d".into(),
+            user_code: "U".into(),
+            url: "https://a/v?code=U".into(),
+            interval: 5,
+            expires_at: 1000,
+        };
+        assert!(p.usable("https://a", 900));
+        assert!(!p.usable("https://a", 990), "too close to its expiry to poll");
+        assert!(!p.usable("https://b", 900), "another control plane does not know it");
+    }
+
+    #[test]
+    fn the_deploy_json_carries_a_previews_deadline() {
+        let r = DeployReport {
+            slug: Some("mint-fox-7k2".into()),
+            preview_expires_at: Some("2026-12-12T12:05:00Z".into()),
+            ..Default::default()
+        };
+        let v = r.to_json(10, None);
+        assert_eq!(v["preview"]["expires_at"], "2026-12-12T12:05:00Z");
+        assert_eq!(v["preview"]["keep"], "spky claim");
+        assert!(DeployReport::default().to_json(1, None).get("preview").is_none());
+    }
+
+    #[test]
+    fn the_preview_footer_says_until_when_and_how_to_keep_it() {
+        let f = preview_footer(Some("2026-12-12T12:05:00Z"));
+        assert!(f.contains("live until ") && f.contains("spky claim"), "{f}");
+        let f = preview_footer(None);
+        assert!(f.contains("live (2 hours)") && f.contains("spky claim"), "{f}");
+        assert!(!f.contains('\u{2014}'), "no em dashes");
+    }
+
+    #[test]
+    fn the_app_url_renders_as_a_qr_code() {
+        let qr = qr_lines("https://mint-fox-7k2.stg.spky.cloud").expect("a URL fits a QR code");
+        assert!(qr.lines().count() > 10);
+        assert!(qr.lines().all(|l| l.starts_with("  ")));
+    }
+
+    #[test]
     fn plans_map_to_their_platform() {
         assert_eq!(platform_for_plan("payg"), "cloudflare");
         assert_eq!(platform_for_plan("free"), "cloudflare");
         assert_eq!(platform_for_plan("starter"), "hetzner");
         assert_eq!(platform_for_plan("pro"), "hetzner");
-        assert_eq!(PLAN_CHOICES[0].1, "payg", "pay as you go is offered first");
+        assert_eq!(platform_for_plan("preview"), "cloudflare");
+        assert_eq!(PLAN_CHOICES[0].1, "preview", "the free preview is offered first");
+        assert_eq!(PLAN_CHOICES[1].1, "payg", "then pay as you go");
         assert!(
             PLAN_CHOICES.iter().all(|(_, plan)| *plan != "starter"),
             "starter takes no new projects for now"
@@ -4599,6 +5068,10 @@ mod version_skew_tests {
         let project = |plan: &str, platform: &str| serde_json::json!({ "plan": plan, "platform": platform });
         assert!(uses_shared_db_login(&project("free", "cloudflare")));
         assert!(!uses_shared_db_login(&project("payg", "cloudflare")));
+        assert!(
+            !uses_shared_db_login(&project("preview", "cloudflare")),
+            "a preview has an XS database of its own"
+        );
         assert!(!uses_shared_db_login(&project("starter", "hetzner")));
         // An older response without a plan still reads a Cloudflare project
         // as one on the shared DB, as before pay as you go.

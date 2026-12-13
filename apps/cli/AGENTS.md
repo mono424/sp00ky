@@ -69,8 +69,31 @@ error names the flag. If you see "No terminal to ask on", that is this.
 These are top level, not under a `cloud` prefix. `spky cloud ...` was removed and now only
 prints a migration hint.
 
-`spky login | logout | deploy | release | status | stats | logs | restart | push | scale | backup | env | domain | link | team | billing | token | project | notice`.
+`spky login | logout | deploy | claim | release | status | stats | logs | restart | push | scale | backup | env | domain | link | team | billing | token | project | notice`.
 See `spky <command> --help`. Most app code agents touch never need these.
+
+The default control plane is `https://api-stg.sp00ky.cloud` (`DEFAULT_API_URL` in `src/cloud.rs`;
+`api.sp00ky.cloud` has no DNS yet). `SP00KY_CLOUD_API` or `cloudApi:` in `sp00ky.yml` override it.
+
+**Free previews and the agent path** (control plane side: `docs/22-preview-tier.md` in spooky-cloud):
+
+- **Sign-in in two halves.** Without a terminal (and not under `CI`), a command that needs
+  credentials does not fail at once: `finish_sign_in_unattended` either polls a sign-in saved in
+  `~/.sp00ky/pending-login.json` for up to 90 s, or requests a device code, saves it, opens the
+  browser and stops with the link. `spky login --no-wait` and `spky init --agent`
+  (`cloud::start_sign_in`, shown at the top of the agent's next steps) only start one. Under `CI`
+  the old refusal stays: use `SPOOKY_API_KEY`.
+- **`spky deploy` creates a preview** (`ensure_deploy_project` / `create_preview`) when no project is
+  configured (`slug:` / `SP00KY_CLOUD_PROJECT`), nobody is at a terminal and `CI` is unset:
+  `POST /v1/projects {"plan":"preview"}` (the slug is generated), then `with_config_slug` writes
+  `slug:` into `sp00ky.yml` after the leading comments. At a terminal the plan picker offers
+  "Free preview" first (not when a slug was chosen). After a preview's deploy it prints
+  `preview.expires_at`; `--json` gains `preview: {expires_at, keep}`. At a terminal, every deploy
+  with an app URL prints a QR code of it (`qr_lines`).
+- **`spky claim [--no-wait]`**: `POST /v1/projects/{id}/claim`, print the `checkout_url`; at a
+  terminal open it and poll the project until `plan` is `payg` (30 min).
+- Preview refusal codes (`preview_*`, `github_*`, `previews_disabled`, `not_owner`, ...) are shown
+  as the control plane's own sentence (`format_api_error`).
 
 Two that come up when a deployment misbehaves:
 

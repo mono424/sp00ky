@@ -80,6 +80,7 @@ that matter and the `npx spky check --json` loop.
 ### Deploy
 
 - [Getting started](https://sp00ky.cloud/docs/cloud/getting-started): Log in, create a project, and get your first deployment running.
+- [Free previews](https://sp00ky.cloud/docs/cloud/previews): Deploy for free without a card: live for two hours, asleep for a week, kept with `spky claim`. `spky deploy` with no `slug:` and no terminal creates one.
 - [Console](https://sp00ky.cloud/docs/cloud/console): Every workspace and project in one place at console.sp00ky.cloud, with each project's live dashboard, deployments and settings.
 - [Deploying](https://sp00ky.cloud/docs/cloud/deploying): One command builds your images, provisions infrastructure, runs migrations and cuts over DNS.
 - [Plans & billing](https://sp00ky.cloud/docs/cloud/billing): Pay as you go on Cloudflare or a VM plan, what is included, the spend cap, and how to see the month so far.

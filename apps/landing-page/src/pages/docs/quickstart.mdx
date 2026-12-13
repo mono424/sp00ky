@@ -25,6 +25,11 @@ ends with Markdown next steps written for the agent: where the schema is, the ru
 the `spky check --json` loop to run until everything is green. The project's `AGENTS.md` (which
 `CLAUDE.md` imports) carries the same guide for later sessions.
 
+Your one click: `init --agent` also starts a Sp00ky Cloud sign-in, and the agent hands you the
+link before it starts building. Sign in with GitHub while it works. Its `spky deploy` then puts
+the app on a [free preview](/docs/cloud/previews), no card, live for 2 hours, and prints the URL.
+`npx spky claim` keeps it.
+
 ## By hand
 
 <Steps>
@@ -116,7 +121,9 @@ the `spky check --json` loop to run until everything is green. The project's `AG
 
     The scaffold already declares how: `spky deploy` builds `apps/app` with the deployed database
     in `VITE_DB_ENDPOINT`, `VITE_DB_NS` and `VITE_DB_DB` (which `src/db.ts` reads) and hosts the
-    static build. [Deploying](/docs/cloud/deploying) covers projects, plans and domains.
+    static build. On a first deploy it offers a [free preview](/docs/cloud/previews) (2 hours,
+    no card, kept with `spky claim`) next to the paid plans. [Deploying](/docs/cloud/deploying)
+    covers projects, plans and domains.
   </Step>
 </Steps>
 

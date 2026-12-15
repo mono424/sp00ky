@@ -330,7 +330,9 @@ and has no access to their output.
 control plane measures it: every container with its CPU, memory (against its
 limit), disk and network, with the last 15 minutes of CPU and memory as
 sparklines; the [dedicated machines](/docs/cloud/dedicated-machines) and machine
-pool VMs; and the [bucket volume](/docs/cloud/deploying#bucket-storage) with how
+pool VMs, each with its own agent's measurement (CPU of the whole machine with
+steal, memory, network in and out) and its last 15 minutes of CPU as a
+percentage of the machine; and the [bucket volume](/docs/cloud/deploying#bucket-storage) with how
 much of it is used and free. A container's disk is what its volumes take (the
 database's data, the scheduler's replica and event log, an SSP's snapshot and
 arena) against that plus what is still free on the disk of the VM they run on, so a
@@ -739,7 +741,8 @@ and port with no path lands on the dashboard.
 | `POST /admin/api/scheduler/restart`         | `{mode: "restart" \| "reclone" \| "rehash"}`                                                                                                                                                                                                                         |
 | `POST /admin/api/cloud/restart`             | `{roles, upgrade, clean, surreal}`, forwarded to Sp00ky Cloud. `409` when unlinked                                                                                                                                                                                   |
 | `GET /admin/api/cloud/deployment`           | The deployment as Sp00ky Cloud sees it. `409` when unlinked                                                                                                                                                                                                          |
-| `GET /admin/api/cloud/stats`                | The Resources page: `services` (status, allocation, newest `sample`, `cpu_series`, `mem_series`, `disk`), `machines`, `pool_machines`, `bucket_volume` (`size_gb`, `usage.fs_bytes/used_bytes/free_bytes`). `409` when unlinked                                      |
+| `GET /admin/api/cloud/stats`                | The Resources page: `services` (status, allocation, newest `sample`, `cpu_series`, `mem_series`, `disk`), `machines`, `pool_machines` (each with its newest `sample` and `cpu_series` / `mem_series`, CPU as 0..100 of the whole machine), `bucket_volume` (`size_gb`, `usage.fs_bytes/used_bytes/free_bytes`). `409` when unlinked |
+| `GET /admin/api/cloud/machine-metrics`      | [Machine metrics](/docs/jobs/machine-pools#machine-metrics) of pool and dedicated machines over time, kept 7 days by Sp00ky Cloud. Query `machine`, `pool`, `kind`, `since`, `until`, `step`, passed through as is; points only with `machine` or `pool`. `409` when unlinked |
 | `GET /admin/api/backups`                    | Catalog, local registry, restores, schedule config, storage status                                                                                                                                                                                                   |
 | `POST /admin/api/backups`                   | `{name}`. `202` with the operation and `backup_id`. `503` without S3 storage                                                                                                                                                                                         |
 | `PUT /admin/api/backups/config`             | `{enabled, schedule, retention, keep}`, `keep` being the retention tiers `{hourly, daily, weekly, monthly, quarterly, yearly}` (see [Cloud → Backups](/docs/cloud/backups#how-retention-decides)). `409` when unlinked                                             |

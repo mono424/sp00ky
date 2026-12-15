@@ -15,10 +15,11 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use pool_protocol::{
-    Command, HelloReply, Outcome, PollReply, PollRequest, ResultReply, ResultRequest,
+    Command, HelloReply, MachineSample, Outcome, PollReply, PollRequest, ResultReply, ResultRequest,
 };
 use serde_json::{json, Value};
-use spky_agent::{run, AgentConfig, Exit};
+use spky_agent::sampler::SampleBuffer;
+use spky_agent::{run, run_with_samples, AgentConfig, Exit};
 
 const TOKEN: &str = "tok";
 const MACHINE: &str = "_00_machine:test";
@@ -127,6 +128,28 @@ struct World {
 }
 
 async fn world(lease_secs: u64, stop_margin_secs: u64, recycle: bool) -> World {
+    world_with(lease_secs, stop_margin_secs, recycle, None).await
+}
+
+/// `samples`: run the agent on this hand-filled buffer instead of measuring
+/// the machine, so what the polls carry is exactly what the test put there.
+async fn world_with(
+    lease_secs: u64,
+    stop_margin_secs: u64,
+    recycle: bool,
+    samples: Option<SampleBuffer>,
+) -> World {
+    world_full(lease_secs, stop_margin_secs, recycle, samples, false).await
+}
+
+/// `start_down`: every poll fails (503) from the first one on.
+async fn world_full(
+    lease_secs: u64,
+    stop_margin_secs: u64,
+    recycle: bool,
+    samples: Option<SampleBuffer>,
+    start_down: bool,
+) -> World {
     let backend = Arc::new(BackendSeen::default());
     let backend_port = serve(
         Router::new()
@@ -137,6 +160,7 @@ async fn world(lease_secs: u64, stop_margin_secs: u64, recycle: bool) -> World {
     .await;
 
     let sched = Arc::new(Sched::default());
+    sched.down.store(start_down, Ordering::SeqCst);
     *sched.hello.lock().unwrap() = Some(HelloReply {
         port: backend_port,
         healthcheck: Some("/health".into()),
@@ -157,12 +181,16 @@ async fn world(lease_secs: u64, stop_margin_secs: u64, recycle: bool) -> World {
     )
     .await;
 
-    let agent = tokio::spawn(run(AgentConfig {
+    let cfg = AgentConfig {
         pool_url: format!("http://127.0.0.1:{sched_port}"),
         machine: MACHINE.into(),
         token: TOKEN.into(),
         command: vec!["sleep".into(), "3600".into()],
-    }));
+    };
+    let agent = match samples {
+        Some(buffer) => tokio::spawn(run_with_samples(cfg, buffer)),
+        None => tokio::spawn(run(cfg)),
+    };
     World {
         sched,
         backend,
@@ -395,4 +423,94 @@ async fn a_wrong_token_is_a_dismissal_not_a_retry_loop() {
     })
     .await;
     assert_eq!(exit, Exit::Dismissed);
+}
+
+fn sample(at_ms: i64) -> MachineSample {
+    MachineSample {
+        at_ms,
+        interval_ms: 5000,
+        vcpus: 4,
+        cpu_pct: 50.0,
+        steal_pct: 5.0,
+        mem_total_bytes: 8 << 30,
+        mem_used_bytes: 2 << 30,
+        ..Default::default()
+    }
+}
+
+fn carried(p: &PollRequest) -> Vec<i64> {
+    p.samples
+        .iter()
+        .map(|s| s["at_ms"].as_i64().unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_poll_carries_the_buffered_samples_and_the_newest_as_the_live_view() {
+    let buffer = SampleBuffer::default();
+    buffer.push(sample(1_000));
+    buffer.push(sample(2_000));
+    let w = world_with(90, 30, false, Some(buffer.clone())).await;
+    eventually("a poll", || !w.sched.polls.lock().unwrap().is_empty()).await;
+
+    let first = w.sched.polls.lock().unwrap()[0].clone();
+    assert_eq!(carried(&first), vec![1_000, 2_000], "oldest first");
+    let stats = first.stats.expect("stats");
+    assert_eq!(
+        stats["host"]["at_ms"], 2_000,
+        "stats.host is the newest sample"
+    );
+    assert_eq!(stats["host"]["steal_pct"], 5.0);
+    assert_eq!(stats["running"], 0);
+    assert!(stats["agent"].is_string());
+
+    // Delivered: the next sample travels alone.
+    eventually("the buffer drains", || buffer.is_empty()).await;
+    buffer.push(sample(3_000));
+    eventually("a poll with only the new sample", || {
+        w.sched
+            .polls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| carried(p) == vec![3_000])
+    })
+    .await;
+    assert!(
+        w.sched.polls.lock().unwrap()[1..]
+            .iter()
+            .all(|p| !carried(p).contains(&1_000) && !carried(p).contains(&2_000)),
+        "a delivered sample is never sent again"
+    );
+    w.shutdown().await;
+}
+
+#[tokio::test]
+async fn without_samples_a_poll_has_no_host_and_no_samples_field() {
+    let w = world_with(90, 30, false, Some(SampleBuffer::default())).await;
+    eventually("a poll", || !w.sched.polls.lock().unwrap().is_empty()).await;
+    let first = w.sched.polls.lock().unwrap()[0].clone();
+    assert!(first.samples.is_empty());
+    assert!(first.stats.unwrap().get("host").is_none());
+    w.shutdown().await;
+}
+
+#[tokio::test]
+async fn samples_stay_buffered_while_polls_fail() {
+    let buffer = SampleBuffer::default();
+    buffer.push(sample(1_000));
+    let w = world_full(90, 30, false, Some(buffer.clone()), true).await;
+    eventually("ready", || w.sched.ready.load(Ordering::SeqCst) == 1).await;
+
+    // Polls are failing (503); a sample taken meanwhile joins the buffer.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    buffer.push(sample(2_000));
+    assert_eq!(buffer.len(), 2, "a failed poll removes nothing");
+
+    w.sched.down.store(false, Ordering::SeqCst);
+    eventually("a poll lands", || !w.sched.polls.lock().unwrap().is_empty()).await;
+    let first = w.sched.polls.lock().unwrap()[0].clone();
+    assert_eq!(carried(&first), vec![1_000, 2_000]);
+    eventually("delivered once a poll succeeds", || buffer.is_empty()).await;
+    w.shutdown().await;
 }

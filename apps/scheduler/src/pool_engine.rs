@@ -18,6 +18,10 @@
 //! hears about a new assignment within a second instead of on its next poll,
 //! without anybody keeping a per-agent queue: the reply is always re-derived
 //! from the database (see `pool_protocol`).
+//!
+//! A poll also carries the machine's own samples (CPU, steal, memory, network,
+//! disk). On a linked scheduler they go on to Sp00ky Cloud through the
+//! [`MachineMetricsForwarder`]; that path can neither fail nor delay a poll.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -38,6 +42,7 @@ use tokio::sync::Notify;
 use tracing::{debug, error, info, warn};
 
 use crate::admin::SharedDbSlot;
+use crate::machine_metrics::{MachineMetricsForwarder, POLL_SAMPLES_MAX};
 use crate::pool_docker::{DockerProvider, DockerProviderConfig};
 use crate::schedule_engine::SharedDb;
 
@@ -193,6 +198,8 @@ pub struct PoolHost {
     providers: Arc<BTreeMap<String, Arc<dyn MachineProvider>>>,
     /// Woken by the sweep whenever something an agent might care about changed.
     changed: Arc<Notify>,
+    /// Where polls' machine samples go. Only when linked to Sp00ky Cloud.
+    metrics: Option<MachineMetricsForwarder>,
 }
 
 impl PoolHost {
@@ -224,11 +231,16 @@ impl PoolHost {
                 )),
             );
         }
+        // Machine samples are kept by Sp00ky Cloud, whichever provider made
+        // the machine. Unlinked, they are dropped: the live view on the
+        // machine row works without them.
+        let metrics = crate::admin::cloud::CloudLink::from_env().map(MachineMetricsForwarder::new);
         Self {
             cfg,
             db_slot,
             providers: Arc::new(providers),
             changed: Arc::new(Notify::new()),
+            metrics,
         }
     }
 
@@ -377,6 +389,10 @@ impl PoolHost {
                 }
             }
         });
+        if let Some(metrics) = self.metrics.clone() {
+            crate::handover::spawn_singleton("machine-metrics", metrics.run());
+            info!("Machine metrics are forwarded to Sp00ky Cloud");
+        }
         info!(
             interval_secs = POOL_SWEEP_INTERVAL_SECS,
             providers = ?self.providers.keys().collect::<Vec<_>>(),
@@ -469,9 +485,17 @@ async fn ready(
 async fn poll(
     State(host): State<PoolHost>,
     headers: HeaderMap,
-    Json(req): Json<PollRequest>,
+    Json(mut req): Json<PollRequest>,
 ) -> Result<Json<PollReply>, Rejection> {
     authorize(&host, &headers, &req.machine)?;
+    // Samples are opaque here and only queued: this cannot fail or wait.
+    let samples = std::mem::take(&mut req.samples);
+    if let Some(metrics) = &host.metrics {
+        metrics.offer(
+            &req.machine,
+            crate::machine_metrics::newest(samples, POLL_SAMPLES_MAX),
+        );
+    }
     let engine = engine_or_503(&host).await?;
 
     // Register for a wake-up BEFORE reading, so a change that lands between the
@@ -579,6 +603,56 @@ mod tests {
             "connection reset while reading _00_pool"
         ));
         assert!(!is_missing_pool_tables(""));
+    }
+
+    /// Garbage samples never fail a poll: they reach the forwarder as they
+    /// came (the newest 120), and the poll goes on to the engine.
+    #[tokio::test]
+    async fn a_poll_with_garbage_samples_is_accepted() {
+        use tower::ServiceExt;
+
+        let plane = axum::Router::new().route(
+            "/v1/internal/projects/:p/machine-metrics",
+            post(|| async { StatusCode::OK }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, plane).await.unwrap() });
+        let link = crate::admin::cloud::CloudLink::new(url, "p".into(), "s".into()).unwrap();
+        let forwarder = MachineMetricsForwarder::new(link);
+
+        let c = cfg("k");
+        let host = PoolHost {
+            cfg: c.clone(),
+            db_slot: Default::default(),
+            providers: Default::default(),
+            changed: Arc::new(Notify::new()),
+            metrics: Some(forwarder.clone()),
+        };
+        let mut samples = vec![
+            serde_json::Value::Null,
+            serde_json::json!("nope"),
+            serde_json::json!({ "at_ms": "soon", "cpu_pct": [] }),
+        ];
+        samples.extend((0..150).map(|i| serde_json::json!({ "at_ms": i })));
+        let body = serde_json::json!({
+            "machine": "_00_machine:a",
+            "running": [],
+            "stats": { "agent": "x", "running": 0 },
+            "samples": samples,
+        });
+        let req = axum::http::Request::post(format!("{ROUTE_PREFIX}/poll"))
+            .header("content-type", "application/json")
+            .header(
+                AUTHORIZATION,
+                format!("Bearer {}", c.token_for("_00_machine:a")),
+            )
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let res = host.router().oneshot(req).await.unwrap();
+        // No database in this test: the poll gets as far as the engine.
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(forwarder.queued_for("_00_machine:a"), POLL_SAMPLES_MAX);
     }
 
     #[test]

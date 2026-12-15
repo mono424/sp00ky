@@ -4151,6 +4151,15 @@ button.bu-stair {
   cursor: pointer;
 }
 
+/* a machine's last 15 minutes of CPU, small enough for a list row */
+.rs-machine-spark {
+  width: 96px;
+}
+.rs-machine-spark .fx-spark {
+  height: 18px;
+  margin-top: 0;
+}
+
 /* a row whose name carries a second line needs the room of two */
 .rn-sched td,
 .rn-list td,
@@ -5139,6 +5148,8 @@ span.nav-link { display: flex; align-items: center; color: var(--ink-faint); }
   .bu-list th:nth-child(3), .bu-list td:nth-child(3),
   .bu-list th:nth-child(4), .bu-list td:nth-child(4),
   .rs-machines th:nth-child(-n + 6):not(:first-child), .rs-machines td:nth-child(-n + 6):not(:first-child),
+  .rs-machines th:nth-child(9), .rs-machines td:nth-child(9),
+  .rs-machines th:nth-child(10), .rs-machines td:nth-child(10),
   .cx-env th:nth-child(4), .cx-env td:nth-child(4),
   .cx-domains th:nth-child(2), .cx-domains td:nth-child(2),
   .cx-builds th:nth-child(2), .cx-builds td:nth-child(2),

@@ -1045,15 +1045,54 @@ export interface CloudDedicatedMachine {
   healthy_at?: string | null;
   last_error?: string;
   created_at: string;
+  /** Newest measurement of the machine; null when stale. Absent from an older control plane. */
+  sample?: MachineSample | null;
+  /** The last 15 minutes, one point per 15 s, oldest first. 0..100 of the WHOLE machine. */
+  cpu_series?: number[];
+  /** `mem_used_bytes`, same points. */
+  mem_series?: number[];
 }
 
 export interface CloudPoolMachine {
   pool: string;
+  /** The machine key (no `_00_machine:` prefix). */
   machine_id: string;
   status: string;
   server_type: string;
   location?: string;
   created_at: string;
+  /** Newest measurement of the machine; null when stale. Absent from an older control plane. */
+  sample?: MachineSample | null;
+  /** The last 15 minutes, one point per 15 s, oldest first. 0..100 of the WHOLE machine. */
+  cpu_series?: number[];
+  /** `mem_used_bytes`, same points. */
+  mem_series?: number[];
+}
+
+/**
+ * One measurement of a pool or dedicated machine by its own agent, over the
+ * few seconds before `at`. Unlike a container's `cpu_pct`, 100 = every core busy.
+ */
+export interface MachineSample {
+  /** RFC 3339, the end of the interval (a point from the metrics store). */
+  at?: string;
+  /** Unix ms, the same moment (a dedicated machine's own latest report). */
+  at_ms?: number;
+  /** 0..100 of the whole machine; steal counts as busy. */
+  cpu_pct: number;
+  cpu_pct_max?: number;
+  /** Time the hypervisor gave to other tenants, 0..100. */
+  steal_pct: number;
+  steal_pct_max?: number;
+  iowait_pct: number;
+  load1: number;
+  vcpus: number;
+  mem_used_bytes: number;
+  mem_total_bytes: number;
+  net_rx_bps: number;
+  net_tx_bps: number;
+  disk_used_bytes?: number;
+  disk_total_bytes?: number;
 }
 
 export interface CloudBucketVolume {

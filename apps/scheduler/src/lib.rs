@@ -35,6 +35,7 @@ pub mod feature_flags;
 pub mod heartbeat;
 pub mod surreal_watchdog;
 pub mod schedule_engine;
+pub mod machine_metrics;
 pub mod pool_cloud;
 pub mod pool_docker;
 pub mod pool_engine;

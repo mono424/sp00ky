@@ -296,6 +296,18 @@ For the pools themselves, the scheduler's [admin API](/docs/reference/admin-dash
 
 Pausing is the big red button: a deploy never un-pauses a pool, just as it never un-pauses a schedule.
 
+### Machine metrics
+
+The agent measures its machine every 5 seconds: CPU of the whole machine (100% is every core busy), CPU steal (time the cloud host gave to other tenants, the number that tells a busy job from a starved one), iowait, load, memory, network and disk. CPU, load and memory are the whole VM's; network is your backend container's own traffic, which on a pool machine is all of the job's traffic.
+
+Every poll carries the newest measurement, so `pool_machines` shows each machine's current numbers (`agent.host`), on any scheduler. On Sp00ky Cloud the scheduler also forwards every measurement, and Sp00ky Cloud keeps them for **7 days**, also for machines that are long gone, so a slow render can be checked against its machine afterwards:
+
+<PropTable props={[
+  { name: 'machine_metrics', type: 'GET /admin/api/cloud/machine-metrics', default: '-', desc: 'Machines and their measurements over time. Filter with machine (key or _00_machine:<key>, repeatable), pool, kind (pool or dedicated), since (RFC 3339 or a duration such as 48h, default 1h), until and step (at least 5s; by default raw points up to a 2 hour range, else about 600 points). Without machine or pool it lists the machines only.' },
+]} />
+
+The dashboard's Resources page shows each machine's CPU with steal, memory and network, and its last 15 minutes of CPU. Measurements reach Sp00ky Cloud within about 30 seconds. A machine whose scheduler cannot reach Sp00ky Cloud keeps up to 10 minutes of them and sends them once it can; a self-hosted scheduler has the live numbers but no history.
+
 ## Self-hosting
 
 A self-hosted scheduler serves pools with the `docker` provider. It needs the Docker socket and a pool listener its machine containers can reach:

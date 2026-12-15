@@ -396,6 +396,7 @@ pub fn create_admin_router(state: AdminState) -> Router {
         .route("/cloud/restart", post(actions::cloud_restart))
         .route("/cloud/deployment", get(actions::cloud_deployment))
         .route("/cloud/stats", get(actions::cloud_stats))
+        .route("/cloud/machine-metrics", get(actions::cloud_machine_metrics))
         .route("/backups", get(backups::list).post(backups::create))
         .route("/backups/config", put(backups::configure))
         .route("/backups/restore-to", post(backups::restore_to))

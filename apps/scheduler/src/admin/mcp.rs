@@ -71,7 +71,7 @@ fn instructions(state: &AdminState, scope: Scope) -> String {
         s.push_str(" This token is read-only, so only inspection tools are available.");
     }
     if state.cloud.is_none() {
-        s.push_str(" This scheduler is not linked to Sp00ky Cloud, so cloud_* tools and backup delete or configure will be refused.");
+        s.push_str(" This scheduler is not linked to Sp00ky Cloud, so cloud_* tools, machine_metrics and backup delete or configure will be refused.");
     }
     s
 }

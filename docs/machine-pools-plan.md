@@ -161,9 +161,15 @@ Still open for Phase 2: git-linked deploys (they do not send `pools` / `run_on`
 or write `_00_pool` rows yet), and a pool backend's env lacks the runtime-injected
 database credentials a core-host backend gets.
 
+Machine stats are built (see `docs/machine-metrics.md`): the agent measures
+its machine every 5 s (CPU with steal, load, memory, network, disk), sends the
+newest sample as `stats.host` on every poll (the live view on
+`_00_machine.agent`) and the undelivered ones as `samples`, which a linked
+scheduler forwards to Sp00ky Cloud for 7 days of history
+(`GET /admin/api/cloud/machine-metrics`, MCP `machine_metrics`).
+
 Not built yet: `spky pools` / `spky machines` CLI commands (the admin API and MCP
-tools exist), machine stats beyond a version string, and everything in Phases 3
-to 4.
+tools exist), and everything in Phases 3 to 4.
 First consumer: the WhitePawn server-side broadcast renderer (one long-running
 render job per live output, about 1 core at 720p, 2 to 3 cores at 1080p).
 

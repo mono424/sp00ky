@@ -77,9 +77,62 @@ pub struct PollRequest {
     /// Attempts currently running on this machine.
     #[serde(default)]
     pub running: Vec<JobRef>,
-    /// Free-form self report (cpu, memory, net counters, version). Stored as is.
+    /// Free-form self report, stored as is on the machine row: the live view.
+    /// The agent sends `{agent, running, host}`, `host` being its newest
+    /// [`MachineSample`] (omitted until one exists).
     #[serde(default)]
     pub stats: Option<Value>,
+    /// Machine samples ([`MachineSample`] JSON), oldest first. Opaque to the
+    /// scheduler: it only forwards them to Sp00ky Cloud. Never deserialised
+    /// into `MachineSample` here, so a bad or newer sample cannot fail the poll.
+    /// Anything but an array (a future or broken agent) reads as no samples.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "lenient_samples"
+    )]
+    pub samples: Vec<Value>,
+}
+
+/// `samples` must never fail a poll: an array is taken as is, anything else
+/// (null, an object, a string) is read as no samples.
+fn lenient_samples<'de, D>(de: D) -> Result<Vec<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match Value::deserialize(de)? {
+        Value::Array(samples) => samples,
+        _ => Vec::new(),
+    })
+}
+
+/// One measurement of a whole machine over one interval, as the agent builds
+/// it (see `docs/machine-metrics.md`). Rates and percentages cover the
+/// `interval_ms` that ended at `at_ms`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct MachineSample {
+    /// End of the interval, unix milliseconds (wall clock).
+    pub at_ms: i64,
+    /// Length of the interval the rates cover, from a monotonic clock.
+    pub interval_ms: u64,
+    /// Logical CPUs.
+    pub vcpus: u32,
+    /// Busy share of the WHOLE machine, 0..100 (steal counts as busy).
+    pub cpu_pct: f64,
+    /// Time the hypervisor gave to other tenants, 0..100.
+    pub steal_pct: f64,
+    pub iowait_pct: f64,
+    pub load1: f64,
+    pub mem_total_bytes: u64,
+    /// `MemTotal - MemAvailable`.
+    pub mem_used_bytes: u64,
+    /// Bytes per second.
+    pub net_rx_bps: u64,
+    pub net_tx_bps: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_total_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_used_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -164,6 +217,114 @@ mod tests {
             serde_json::from_value(json!({ "machine": "_00_machine:x" })).unwrap();
         assert!(req.running.is_empty());
         assert!(req.stats.is_none());
+    }
+
+    fn sample(at_ms: i64) -> MachineSample {
+        MachineSample {
+            at_ms,
+            interval_ms: 5000,
+            vcpus: 4,
+            cpu_pct: 87.3,
+            steal_pct: 6.1,
+            iowait_pct: 0.4,
+            load1: 3.92,
+            mem_total_bytes: 8_104_976_384,
+            mem_used_bytes: 4_904_935_424,
+            net_rx_bps: 123_456,
+            net_tx_bps: 654_321,
+            disk_total_bytes: Some(80_307_429_376),
+            disk_used_bytes: None,
+        }
+    }
+
+    #[test]
+    fn a_poll_round_trips_with_and_without_samples() {
+        let bare = PollRequest {
+            machine: "_00_machine:x".into(),
+            running: vec![JobRef {
+                job: "job:a".into(),
+                epoch: 1,
+            }],
+            stats: Some(json!({ "agent": "1", "running": 1 })),
+            samples: vec![],
+        };
+        let v = serde_json::to_value(&bare).unwrap();
+        assert!(v.get("samples").is_none(), "an empty buffer is not sent");
+        assert_eq!(serde_json::from_value::<PollRequest>(v).unwrap(), bare);
+
+        let with = PollRequest {
+            samples: vec![
+                serde_json::to_value(sample(1)).unwrap(),
+                serde_json::to_value(sample(2)).unwrap(),
+            ],
+            ..bare
+        };
+        let v = serde_json::to_value(&with).unwrap();
+        assert_eq!(v["samples"][1]["at_ms"], 2);
+        assert_eq!(serde_json::from_value::<PollRequest>(v).unwrap(), with);
+    }
+
+    #[test]
+    fn an_old_poll_without_samples_parses() {
+        let req: PollRequest = serde_json::from_value(json!({
+            "machine": "_00_machine:x",
+            "running": [{ "job": "job:a", "epoch": 3 }],
+            "stats": { "agent": "0.0.1", "running": 1 },
+        }))
+        .unwrap();
+        assert!(req.samples.is_empty());
+        assert_eq!(req.running.len(), 1);
+    }
+
+    #[test]
+    fn garbage_samples_never_fail_the_poll() {
+        let req: PollRequest = serde_json::from_value(json!({
+            "machine": "_00_machine:x",
+            "samples": [null, "nope", 42, { "at_ms": "yesterday", "cpu_pct": [] }, { "future": true }],
+        }))
+        .unwrap();
+        assert_eq!(
+            req.samples.len(),
+            5,
+            "kept as is, for the control plane to judge"
+        );
+        for not_an_array in [json!(null), json!({ "at_ms": 1 }), json!("x"), json!(7)] {
+            let req: PollRequest = serde_json::from_value(json!({
+                "machine": "_00_machine:x",
+                "samples": not_an_array,
+            }))
+            .expect("a samples field that is not an array never fails the poll");
+            assert!(req.samples.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_sample_matches_the_contract_and_skips_unknown_disk() {
+        let v = serde_json::to_value(sample(1_797_299_405_123)).unwrap();
+        for key in [
+            "at_ms",
+            "interval_ms",
+            "vcpus",
+            "cpu_pct",
+            "steal_pct",
+            "iowait_pct",
+            "load1",
+            "mem_total_bytes",
+            "mem_used_bytes",
+            "net_rx_bps",
+            "net_tx_bps",
+            "disk_total_bytes",
+        ] {
+            assert!(v.get(key).is_some(), "{key} missing");
+        }
+        assert!(
+            v.get("disk_used_bytes").is_none(),
+            "unknown is omitted, not null"
+        );
+        assert_eq!(
+            serde_json::from_value::<MachineSample>(v).unwrap(),
+            sample(1_797_299_405_123)
+        );
     }
 
     #[test]

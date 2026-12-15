@@ -307,6 +307,7 @@ impl Harness {
                 machine: machine.into(),
                 running: running.to_vec(),
                 stats: None,
+                samples: vec![],
             })
             .await
             .expect("poll")
@@ -1463,4 +1464,46 @@ async fn check_invariants(h: &Harness, max: usize, slots: i64, at: &str) {
         .rows("SELECT id FROM job WHERE status = 'pending' AND assignee != NONE")
         .await;
     assert!(stuck.is_empty(), "{at}: pending but bound: {stuck:?}");
+}
+
+#[tokio::test]
+async fn a_poll_with_machine_stats_stores_host_and_renews_the_heartbeat() {
+    let h = harness().await;
+    h.pool(json!({ "autoscale": false, "min": 1, "max": null }))
+        .await;
+    h.tick().await;
+    let up = h.boot_all().await;
+    let m = &up[0];
+    h.age_machine(m, 60).await;
+    let before = h.rows(&format!("SELECT last_seen FROM {m}")).await.remove(0)["last_seen"].clone();
+
+    // A full machine sample as the agent sends it: floats, a large integer
+    // timestamp, and no disk fields.
+    let host = json!({
+        "at_ms": 1_797_299_405_123_i64, "interval_ms": 5000, "vcpus": 4,
+        "cpu_pct": 87.3, "steal_pct": 6.1, "iowait_pct": 0.4, "load1": 3.92,
+        "mem_total_bytes": 8_104_976_384_u64, "mem_used_bytes": 4_904_935_424_u64,
+        "net_rx_bps": 123_456, "net_tx_bps": 654_321
+    });
+    let commands = h
+        .engine
+        .on_poll(&PollRequest {
+            machine: m.clone(),
+            running: vec![],
+            stats: Some(json!({ "agent": "test", "running": 0, "host": host })),
+            samples: vec![json!("opaque, never read by the engine")],
+        })
+        .await
+        .expect("a poll with stats succeeds")
+        .commands;
+    assert!(!commands.contains(&Command::Shutdown), "the machine stays");
+
+    let row = h
+        .rows(&format!("SELECT last_seen, agent FROM {m}"))
+        .await
+        .remove(0);
+    assert_ne!(row["last_seen"], before, "the heartbeat renewed last_seen");
+    assert_eq!(row["agent"]["host"]["cpu_pct"], json!(87.3));
+    assert_eq!(row["agent"]["host"]["at_ms"], json!(1_797_299_405_123_i64));
+    assert!(row["agent"]["host"].get("disk_used_bytes").is_none());
 }

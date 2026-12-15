@@ -24,6 +24,14 @@
 //! job by itself. That is always BEFORE the scheduler may hand those jobs to
 //! another machine, so a network partition can never leave two machines running
 //! the same attempt. After `orphan_secs` without contact it exits altogether.
+//!
+//! **Machine samples.** Every 5 seconds a task of its own measures the machine
+//! (see [`sampler`]). Each poll carries every undelivered sample to the
+//! scheduler, which forwards them to Sp00ky Cloud, and the newest one as
+//! `stats.host`, the live view. A sample leaves the buffer only once a poll that
+//! carried it was answered 2xx.
+
+pub mod sampler;
 
 use std::collections::HashMap;
 use std::process::Stdio;
@@ -279,6 +287,20 @@ async fn run_job(
 }
 
 pub async fn run(cfg: AgentConfig) -> Exit {
+    // Measuring starts before hello, so the first sample is ready by the time
+    // the backend is.
+    let samples = sampler::SampleBuffer::default();
+    let sampling = sampler::spawn(samples.clone());
+    let exit = run_with_samples(cfg, samples).await;
+    if let Some(task) = sampling {
+        task.abort();
+    }
+    exit
+}
+
+/// [`run`] with the sample buffer supplied: whatever is pushed into `samples`
+/// rides on the polls. `run` fills it from this machine; tests fill it by hand.
+pub async fn run_with_samples(cfg: AgentConfig, samples: sampler::SampleBuffer) -> Exit {
     // Loopback and scheduler clients are separate: jobs must never go through a
     // proxy, and must have no client-side timeout besides their deadline.
     let local = reqwest::Client::builder()
@@ -367,10 +389,17 @@ pub async fn run(cfg: AgentConfig) -> Exit {
     let mut last_contact = Instant::now();
 
     let exit = loop {
+        let outgoing = samples.outgoing();
+        let carried_through = outgoing.through_ms;
+        let mut stats = json!({ "agent": AGENT_VERSION, "running": running.len() });
+        if let Some(host) = outgoing.newest {
+            stats["host"] = host;
+        }
         let poll_req = PollRequest {
             machine: cfg.machine.clone(),
             running: running.keys().cloned().collect(),
-            stats: Some(json!({ "agent": AGENT_VERSION, "running": running.len() })),
+            stats: Some(stats),
+            samples: outgoing.samples,
         };
         // Held open by the scheduler for up to ~10s; the client allows a bit more.
         let poll = sched.post::<_, PollReply>("/poll", &poll_req, Duration::from_secs(30));
@@ -409,6 +438,9 @@ pub async fn run(cfg: AgentConfig) -> Exit {
                 }
                 Call::Ok(reply) => {
                     last_contact = Instant::now();
+                    // Only now are the carried samples delivered. A failed poll,
+                    // or one dropped for a job result above, removes nothing.
+                    samples.delivered(carried_through);
                     let mut shutdown = false;
                     for command in reply.commands {
                         match command {

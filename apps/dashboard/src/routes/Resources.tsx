@@ -1,9 +1,9 @@
 import { For, Show, createMemo, createResource, onCleanup, type JSX } from 'solid-js';
 import { api } from '../api/client';
-import type { CloudHost, CloudService, CloudStats } from '../api/types';
+import type { CloudHost, CloudService, CloudStats, MachineSample } from '../api/types';
 import { kindLabel } from '../console/hostPlan';
 import { PageHead } from '../components/Chrome';
-import { FxCell, LineChart, Meter, Seg, Sq } from '../components/Frame';
+import { FxCell, LineChart, Meter, Seg, Spark, Sq } from '../components/Frame';
 import { formatBytes, formatUptime, relativeStamp } from '../lib/format';
 import { containerTone } from '../lib/status';
 import { ResourcesSkeleton } from '../skeletons/Resources';
@@ -19,7 +19,9 @@ import { ResourcesSkeleton } from '../skeletons/Resources';
  * as a whole: CPU, memory and bucket disk against what is allocated, how that
  * splits across the containers, then every container.
  *
- * Either way the machines behind dedicated and pooled backends come last.
+ * Either way the machines behind dedicated and pooled backends come last, each
+ * with its own agent's measurement: CPU of the whole machine (steal included),
+ * memory and network, and the last 15 minutes of CPU.
  *
  * Only a cloud-linked scheduler has this page (the nav hides it otherwise):
  * the scheduler cannot see its neighbours' containers or the database's
@@ -77,6 +79,9 @@ const pct = (v: number | null | undefined) =>
   v == null || !Number.isFinite(v) ? '—' : `${v < 10 ? v.toFixed(1) : Math.round(v)}%`;
 const rate = (bps: number | null | undefined) => (bps == null ? '—' : `${formatBytes(bps)}/s`);
 const cores = (v: number) => (v < 10 ? v.toFixed(2) : v.toFixed(1));
+/** A machine's memory in use, against all of it. */
+const machineMemPct = (s: MachineSample | null | undefined) =>
+  s && s.mem_total_bytes > 0 ? (s.mem_used_bytes / s.mem_total_bytes) * 100 : null;
 
 export function Resources() {
   const [result, { refetch }] = createResource(() => api.getResult<CloudStats>('/cloud/stats'));
@@ -137,6 +142,8 @@ export function Resources() {
       tone: m.last_error ? 'bad' : containerTone(m.status) === 'ok' ? '' : containerTone(m.status),
       since: m.created_at,
       error: m.last_error,
+      sample: m.sample ?? null,
+      cpu: m.cpu_series ?? [],
     })),
     ...(data()?.pool_machines ?? []).map((m) => ({
       name: m.machine_id,
@@ -149,6 +156,8 @@ export function Resources() {
       tone: containerTone(m.status) === 'ok' ? '' : containerTone(m.status),
       since: m.created_at,
       error: undefined as string | undefined,
+      sample: m.sample ?? null,
+      cpu: m.cpu_series ?? [],
     })),
   ];
 
@@ -287,7 +296,11 @@ export function Resources() {
                     <thead>
                       <tr>
                         <th class="cap">Machine</th><th class="cap">Kind</th><th class="cap">Runs</th><th class="cap">Type</th>
-                        <th class="cap">Location</th><th class="cap">Address</th><th class="cap">State</th><th class="cap r">Up</th>
+                        <th class="cap">Location</th><th class="cap">Address</th>
+                        <th class="cap" title="of the whole machine, all cores; steal is time the host gave to other tenants">CPU</th>
+                        <th class="cap">Memory</th><th class="cap r">Network in / out</th>
+                        <th class="cap" title="CPU, % of the machine, last 15 min">CPU 15 min</th>
+                        <th class="cap">State</th><th class="cap r">Up</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -300,6 +313,18 @@ export function Resources() {
                             <td>{m.type}</td>
                             <td>{m.where}</td>
                             <td>{m.ip}</td>
+                            <td>
+                              <Meter pct={m.sample?.cpu_pct ?? null}>
+                                {pct(m.sample?.cpu_pct)} <em>steal {pct(m.sample?.steal_pct)}</em>
+                              </Meter>
+                            </td>
+                            <td>
+                              <Meter pct={machineMemPct(m.sample)}>
+                                {formatBytes(m.sample?.mem_used_bytes)} <em>/ {formatBytes(m.sample?.mem_total_bytes)}</em>
+                              </Meter>
+                            </td>
+                            <td class="r">{rate(m.sample?.net_rx_bps)} <span style={{ color: 'var(--ink-ghost)' }}>/</span> {rate(m.sample?.net_tx_bps)}</td>
+                            <td class="rs-machine-spark" title="CPU, % of the machine, last 15 min"><Spark values={m.cpu} /></td>
                             <td classList={{ warn: m.tone === 'warn', bad: m.tone === 'bad' }} title={m.error}>{m.error ?? m.status}</td>
                             <td class="r">{formatUptime((now() - Date.parse(m.since)) / 1000)}</td>
                           </tr>

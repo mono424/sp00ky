@@ -1,6 +1,7 @@
 # 24. Machine metrics (pool and dedicated machines)
 
-Status: contract v2, 2026-12-15 (v1 reviewed; review findings folded in).
+Status: contract v3, 2026-12-15 (v1 reviewed, code reviewed; findings folded
+in, and the text matches what was built).
 Shared by the `spooky` repo (agent, pool protocol, scheduler, dashboard) and
 this repo (control plane). Both copies of this file
 (`spooky/docs/machine-metrics.md` and this one) must stay identical.
@@ -111,10 +112,16 @@ Sampler rules (both implementations):
 - Two readings are needed for rates, so the first sample comes one interval
   after start.
 - Skip a sample when the CPU total delta is 0, when `interval_ms < 1000`, or
-  when the CPU counters went backwards.
+  when the CPU TOTAL went backwards (a reset). A single field going backwards
+  (the aggregate `iowait`, and on some kernels `idle`, step back under NO_HZ)
+  counts as 0 for that interval and keeps the sample. Both implementations
+  share one fixture for this.
 - Clamp every percentage to 0..100 and every rate to >= 0; never emit NaN or
   infinity.
 - Off Linux (developer machines) the sampler produces nothing.
+- The live view (`stats.host`, `Status.Host`) is the newest sample ever taken,
+  kept apart from the delivery buffer, so it does not vanish when a delivered
+  request empties the buffer.
 
 Where the numbers come from on each machine kind:
 
@@ -162,7 +169,8 @@ pub struct PollRequest {
     /// Machine samples (MachineSample JSON), opaque to the scheduler: it only
     /// forwards them. Never deserialised into MachineSample here, so a bad or
     /// newer sample cannot fail the poll.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Anything but an array reads as no samples (lenient deserializer).
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "lenient_samples")]
     pub samples: Vec<serde_json::Value>,   // NEW
 }
 
@@ -200,7 +208,13 @@ older peer on either side working.
   - Other 4xx: drop that request, one log line (rate limited).
   - Runs wherever the pool listener runs (the scheduler singleton). A handover
     loses at most the queue (flushing on handover prepare is a later nicety).
-- Live view: unchanged. `on_poll` already stores `stats` as is on
+- Duplicates: the forwarder remembers per machine the newest `at_ms` it was
+  offered and queues only newer samples (an agent whose polls fail re-sends
+  its whole buffer every second). Samples are handed over right after
+  `authorize()`, before the engine step.
+- Live view: `on_poll` stores `stats` as is on `_00_machine.agent` in the
+  same write that renews `last_seen`; if that write fails, it falls back to
+  the plain touch, so stats never cost the heartbeat. Otherwise unchanged:
   `_00_machine.agent` (the row is already rewritten on every poll for
   `last_seen`; `host` adds about 350 bytes).
 
@@ -228,6 +242,9 @@ test, and `machine_metrics` added to the `/health` `apiFeatures` list.
 - A sample with `at_ms` older than 6 h or more than 2 min in the future is
   skipped. Numbers are clamped as in Sampler rules.
 - Point time = `at_ms` truncated to whole seconds.
+- Influx refusing the points for good (400, 422: outside the retention, a
+  field type conflict) counts them as skipped and still answers 200, so the
+  forwarder never retries them forever.
 - Answer `200 {"accepted": n, "skipped": m}`; log a line when `skipped > 0`
   (rate limited per project) so a skewed clock or id mismatch is visible.
   Influx unavailable or bucket not ready = 503 (the scheduler retries).
@@ -236,7 +253,8 @@ test, and `machine_metrics` added to the `/health` `apiFeatures` list.
 
 - `cmd/machine-agent` runs the sampler in its own goroutine (Reconcile can
   block for minutes during a deploy) and buffers as above.
-- `machineagent.Status` gains `Samples []json.RawMessage json:"samples,omitempty"`
+- `machineagent.Status` gains `Samples SampleList json:"samples,omitempty"`
+  (a `[]json.RawMessage` that reads anything but an array as empty)
   and `Host json.RawMessage json:"host,omitempty"` (newest sample).
 - `report()` returns whether `PostStatus` succeeded (2xx), so the buffer is
   trimmed only then.
@@ -245,9 +263,10 @@ test, and `machine_metrics` added to the `/health` `apiFeatures` list.
      used.
   2. `RecordAgentStatus` FIRST, with `samples` stripped (`agent_status` keeps
      `host`).
-  3. Then the Influx write (kind `dedicated`) under a timeout of at most 3 s.
-     Its failure is logged and never changes the 204. Samples are lost while
-     Influx is down; that is accepted.
+  3. Then the Influx write (kind `dedicated`) under a timeout of at most 3 s,
+     skipped at once while the store is not ready. Its failure is logged (at
+     most once a minute per machine) and never changes the 204. Samples are
+     lost while Influx is down; that is accepted.
 - A machine-agent older than this change sends neither field. The binary is
   fetched once by user-data and run from disk; there is no self-update path, so
   a running dedicated VM reports metrics only after it is replaced (shape
@@ -262,7 +281,8 @@ test, and `machine_metrics` added to the `/health` `apiFeatures` list.
   create if missing, update the retention rule if it differs. Done in the
   background at API start, retried with backoff until it succeeds, and again
   when a write reports the bucket missing. Until then ingest answers 503 and
-  reads 503. The token in use is the admin token, which may do this.
+  reads 503. A refused retention update (Influx rejects a retention under the
+  shard group duration) is logged and the existing bucket is used. The token in use is the admin token, which may do this.
 - The API has no Influx writer today, and `monitoring.Writer`/`Reader` are bound
   to one bucket and the `vm_metrics` measurement: add a writer/reader pair for
   the new bucket (or parametrise them) rather than reusing the old ones.
@@ -333,11 +353,18 @@ Aggregation with a step (`aggregateWindow(every: step, createEmpty: false)`):
 `iowait_pct`, `load1`, `mem_used_bytes`, `net_rx_bps`, `net_tx_bps`,
 `disk_used_bytes` (integer fields rounded back to integers); max for
 `cpu_pct_max` and `steal_pct_max`; last for `vcpus`, `mem_total_bytes`,
-`disk_total_bytes`. Raw points carry `*_max` equal to the value. Influx
-unavailable = 503.
+`disk_total_bytes`. Raw points carry `*_max` equal to the value and the answer
+says `"step": "raw"`. Influx unavailable = 503.
 
 `/stats` (both routes):
 
+- `pool_machines[].machine_id` is the bare `machine_key` (it used to be the
+  scheduler's full `_00_machine:<key>`; its only consumer shows it as a name).
+- `sample` everywhere in `/stats` is the wire sample shape (`at_ms`).
+- The machine series and samples reads share one 3 s timeout and run in
+  parallel; on timeout the machines get empty series and no sample, the rest
+  of `/stats` is unaffected. The series range ends on a 15 s boundary so the
+  newest point is a whole window.
 - Every `pool_machines[]` entry gains `sample` (newest point if younger than
   `statsStale`, else null) and `cpu_series` / `mem_series` over `statsWindow`
   downsampled to 15 s (same length as services). Units: machine `cpu_series` is

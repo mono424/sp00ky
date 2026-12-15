@@ -283,6 +283,10 @@ pub fn read_linux() -> Option<Reading> {
 #[derive(Debug, Clone, Default)]
 pub struct SampleBuffer {
     inner: Arc<Mutex<VecDeque<MachineSample>>>,
+    /// The newest sample ever taken, kept apart from the queue: a 2xx empties
+    /// the queue, but the live view (`stats.host`) must not vanish with it
+    /// until the next sample arrives.
+    latest: Arc<Mutex<Option<MachineSample>>>,
 }
 
 /// What one poll carries.
@@ -298,6 +302,7 @@ pub struct Outgoing {
 
 impl SampleBuffer {
     pub fn push(&self, sample: MachineSample) {
+        *self.latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(sample.clone());
         let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         q.push_back(sample);
         while q.len() > BUFFER_MAX {
@@ -321,8 +326,14 @@ impl SampleBuffer {
             .iter()
             .filter_map(|s| serde_json::to_value(s).ok())
             .collect();
+        let newest = self
+            .latest
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|s| serde_json::to_value(s).ok());
         Outgoing {
-            newest: samples.last().cloned(),
+            newest,
             through_ms: q.iter().map(|s| s.at_ms).max(),
             samples,
         }
@@ -577,6 +588,20 @@ docker0: 900000   100    0    0    0     0          0         0   900000   200  
 
         buf.delivered(None); // a poll that carried nothing trims nothing
         assert_eq!(buf.len(), 1);
+    }
+
+    #[test]
+    fn the_live_view_outlives_delivery() {
+        let buf = SampleBuffer::default();
+        buf.push(at(1));
+        let out = buf.outgoing();
+        buf.delivered(out.through_ms);
+        let next = buf.outgoing();
+        assert!(next.samples.is_empty(), "delivered samples leave the queue");
+        assert_eq!(
+            next.newest.expect("stats.host stays until a newer sample")["at_ms"],
+            1
+        );
     }
 
     #[test]

@@ -26,7 +26,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, RawQuery, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
 use serde::Deserialize;
@@ -578,6 +578,26 @@ pub async fn cloud_stats(State(state): State<AdminState>) -> Result<Json<Value>,
     Ok(Json(crate::metrics::mask_cloud_secrets(link.get("/stats").await?)))
 }
 
+/// `GET /admin/api/cloud/machine-metrics`: CPU, steal, load, memory, network
+/// and disk of pool and dedicated machines over time, which Sp00ky Cloud keeps
+/// for 7 days (also for machines that are gone). The query (`machine`, `pool`,
+/// `kind`, `since`, `until`, `step`) is the control plane's and is passed
+/// through as is; so are its 400s for a range or step it will not serve.
+pub async fn cloud_machine_metrics(
+    State(state): State<AdminState>,
+    RawQuery(query): RawQuery,
+) -> Result<Json<Value>, ApiError> {
+    let link = state.cloud.as_ref().ok_or_else(not_linked)?;
+    Ok(Json(link.get(&machine_metrics_path(query.as_deref())).await?))
+}
+
+fn machine_metrics_path(query: Option<&str>) -> String {
+    match query.filter(|q| !q.is_empty()) {
+        Some(q) => format!("/machine-metrics?{q}"),
+        None => "/machine-metrics".to_string(),
+    }
+}
+
 /// `GET /admin/api/operations`
 pub async fn list_operations(State(state): State<AdminState>) -> Json<Value> {
     Json(state.ops.snapshot())
@@ -637,6 +657,16 @@ mod tests {
         assert!(!restart_replaces_scheduler(&req(&["surrealdb"], false)));
         assert!(!restart_replaces_scheduler(&req(&["ssp"], false)));
         assert!(!restart_replaces_scheduler(&req(&["backend", "frontend"], false)));
+    }
+
+    #[test]
+    fn machine_metrics_forwards_the_query_untouched() {
+        assert_eq!(machine_metrics_path(None), "/machine-metrics");
+        assert_eq!(machine_metrics_path(Some("")), "/machine-metrics");
+        assert_eq!(
+            machine_metrics_path(Some("machine=_00_machine%3Aa&machine=b&since=48h")),
+            "/machine-metrics?machine=_00_machine%3Aa&machine=b&since=48h"
+        );
     }
 
     #[test]

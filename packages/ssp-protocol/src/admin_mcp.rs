@@ -86,6 +86,7 @@ const VIEW_SORTS: &[&str] = &["slowest", "newest", "rows", "updates", "errors", 
 /// The four the outbox table's own ASSERT allows.
 const JOB_STATUSES: &[&str] = &["pending", "processing", "success", "failed"];
 const JOB_ORIGINS: &[&str] = &["schedule", "workflow", "durable", "app"];
+const MACHINE_KINDS: &[&str] = &["pool", "dedicated"];
 const INSTANCE_STATUSES: &[&str] = &["queued", "running", "waiting", "complete", "errored", "terminated"];
 
 const fn t(
@@ -236,6 +237,15 @@ pub const TOOLS: &[ToolDef] = &[
         body = &[choice(p("mode", "string", "restart (default), reclone or rehash"), SCHED_MODES)], destructive = true),
     tool!("cloud_deployment", "The deployment as Sp00ky Cloud sees it (needs the cloud link).", "GET", "/cloud/deployment", read_only = true),
     tool!("cloud_stats", "Live resources as Sp00ky Cloud measures them (needs the cloud link): every service's CPU, memory and network with the last 15 minutes of CPU and memory, dedicated and pool machines, and the bucket volume's size, used and free bytes.", "GET", "/cloud/stats", read_only = true),
+    tool!("machine_metrics", "CPU, CPU steal, load, memory, network and disk of pool and dedicated machines over time, kept 7 days by Sp00ky Cloud, also for machines that are already gone (needs the cloud link). Without `machine` or `pool` it lists the machines of the range only; give one of them to get their points. cpu_pct is 0..100 of the whole machine, with steal counted as busy.", "GET", "/cloud/machine-metrics",
+        query = &[
+            p("machine", "string", "Machine key or id (`kerdi3nq0cuj3b8bp7jc` or `_00_machine:kerdi3nq0cuj3b8bp7jc`), comma separated for several. Needed, or `pool`, for points"),
+            p("pool", "string", "Pool name (for a dedicated machine: its machine name). Needed, or `machine`, for points"),
+            choice(p("kind", "string", "Only pool or only dedicated machines (default both)"), MACHINE_KINDS),
+            p("since", "string", "RFC 3339 time or a duration back from now such as 90m or 48h (default 1h, at most the 7 day retention)"),
+            p("until", "string", "RFC 3339 time (default now)"),
+            p("step", "string", "Aggregation window such as 30s or 5m, at least 5s (default: raw points up to a 2 hour range, else about 600 points)"),
+        ], read_only = true),
     tool!("cloud_restart", "Ask Sp00ky Cloud to recreate containers: optionally pull newer images (upgrade), wipe the scheduler volume (clean) or bounce SurrealDB (surreal). Needs the cloud link.", "POST", "/cloud/restart",
         body = &[
             p("roles", "array", "Roles to restart: scheduler, ssp, surrealdb, backend, frontend (default scheduler + ssp)"),
@@ -616,6 +626,22 @@ mod tests {
             "fixed params are not arguments"
         );
         assert!(s["properties"].get("backfill").is_some());
+    }
+
+    #[test]
+    fn machine_metrics_is_a_read_with_its_filters_in_the_query() {
+        let t = find_tool("machine_metrics").unwrap();
+        assert!(t.read_only && !t.destructive);
+        assert!(tools_for(Scope::Read).iter().any(|r| r.name == "machine_metrics"));
+        let mut args = Map::new();
+        args.insert("machine".into(), json!("_00_machine:abc"));
+        args.insert("since".into(), json!("48h"));
+        let (m, uri, body) = build_request(t, &args).unwrap();
+        assert_eq!(m, "GET");
+        assert!(uri.starts_with("/admin/api/cloud/machine-metrics?"), "{uri}");
+        assert!(uri.contains("machine=_00_machine%3Aabc") && uri.contains("since=48h"), "{uri}");
+        assert!(body.is_none());
+        assert!(build_request(t, &Map::new()).is_ok(), "no filter lists the machines");
     }
 
     #[test]

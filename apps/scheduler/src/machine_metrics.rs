@@ -97,6 +97,11 @@ struct State {
     dropped: u64,
     last_drop_log: Option<Instant>,
     last_refusal_log: Option<Instant>,
+    /// Per machine, the newest `at_ms` already offered. An agent whose poll
+    /// failed (scheduler database down, 503) re-sends its whole buffer every
+    /// second; without this the queue would fill with copies of the same
+    /// samples during exactly that incident.
+    newest_offered: BTreeMap<String, i64>,
 }
 
 impl State {
@@ -130,6 +135,34 @@ impl State {
             self.dropped = 0;
             self.last_drop_log = Some(now);
         }
+    }
+
+    /// Drop the samples of `machine` this forwarder has already been offered
+    /// (by `at_ms`, the one field peeked at; a sample without it passes and is
+    /// judged by the control plane). Remembers the newest `at_ms` offered.
+    fn only_new(&mut self, limits: &Limits, machine: &str, samples: Vec<Value>) -> Vec<Value> {
+        let seen = self.newest_offered.get(machine).copied();
+        let at = |s: &Value| s.get("at_ms").and_then(Value::as_i64);
+        let fresh: Vec<Value> = samples
+            .into_iter()
+            .filter(|s| match (at(s), seen) {
+                (Some(t), Some(newest)) => t > newest,
+                _ => true,
+            })
+            .collect();
+        if let Some(t) = fresh.iter().filter_map(at).max() {
+            // Bounded like the queues: forget machines no longer queued once
+            // the map outgrows several pools' worth of machines.
+            if self.newest_offered.len() >= limits.machines * 4
+                && !self.newest_offered.contains_key(machine)
+            {
+                let queues = &self.queues;
+                self.newest_offered.retain(|m, _| queues.contains_key(m));
+            }
+            let entry = self.newest_offered.entry(machine.to_string()).or_insert(t);
+            *entry = (*entry).max(t);
+        }
+        fresh
     }
 
     /// Append `samples` to `machine`'s queue (or, `front`, before what it
@@ -166,9 +199,9 @@ impl State {
         let mut batches = Vec::new();
         let mut cur: Batch = Vec::new();
         let mut cur_samples = 0usize;
-        for (machine, queue) in std::mem::take(&mut self.queues) {
-            let all: Vec<Value> = queue.into();
-            let mut rest = &all[..];
+        for (machine, mut rest) in std::mem::take(&mut self.queues) {
+            // Samples are moved into the batches, never cloned: this runs
+            // under the mutex the poll handler's `offer` takes.
             while !rest.is_empty() {
                 let full = cur.len() >= limits.request_machines
                     || cur_samples >= limits.request_samples
@@ -182,9 +215,8 @@ impl State {
                     .request_per_machine
                     .min(limits.request_samples - cur_samples);
                 let n = room.min(rest.len());
-                cur.push((machine.clone(), rest[..n].to_vec()));
+                cur.push((machine.clone(), rest.drain(..n).collect()));
                 cur_samples += n;
-                rest = &rest[n..];
             }
         }
         if !cur.is_empty() {
@@ -262,6 +294,7 @@ impl MachineMetricsForwarder {
         if state.paused(Instant::now()) {
             return;
         }
+        let samples = state.only_new(limits, machine, samples);
         state.enqueue(limits, machine, samples, false);
         if state.queued >= limits.flush_at && !state.backing_off {
             self.inner.wake.notify_one();
@@ -471,6 +504,24 @@ mod tests {
         assert_eq!(kept[0]["at_ms"], 30);
         assert_eq!(kept[119]["at_ms"], 149);
         assert_eq!(newest(samples(0, 3), POLL_SAMPLES_MAX).len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_resent_buffer_is_queued_once() {
+        let (fwd, plane) = forwarder().await;
+        // An agent whose polls fail re-sends its whole ring each second.
+        fwd.offer("_00_machine:a", samples(0, 120));
+        fwd.offer("_00_machine:a", samples(0, 120));
+        fwd.offer("_00_machine:a", samples(0, 121)); // one new sample
+        assert_eq!(fwd.queued_for("_00_machine:a"), 121);
+        // Another machine's timeline is its own.
+        fwd.offer("_00_machine:b", samples(0, 3));
+        assert_eq!(fwd.queued_for("_00_machine:b"), 3);
+        fwd.flush().await;
+        // Already delivered samples offered again stay out too.
+        fwd.offer("_00_machine:a", samples(100, 21));
+        assert_eq!(fwd.queued_for("_00_machine:a"), 0);
+        assert_eq!(shapes(&plane), vec![(2, 124, 121)]);
     }
 
     #[tokio::test]

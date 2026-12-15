@@ -85,8 +85,25 @@ pub struct PollRequest {
     /// Machine samples ([`MachineSample`] JSON), oldest first. Opaque to the
     /// scheduler: it only forwards them to Sp00ky Cloud. Never deserialised
     /// into `MachineSample` here, so a bad or newer sample cannot fail the poll.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Anything but an array (a future or broken agent) reads as no samples.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "lenient_samples"
+    )]
     pub samples: Vec<Value>,
+}
+
+/// `samples` must never fail a poll: an array is taken as is, anything else
+/// (null, an object, a string) is read as no samples.
+fn lenient_samples<'de, D>(de: D) -> Result<Vec<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match Value::deserialize(de)? {
+        Value::Array(samples) => samples,
+        _ => Vec::new(),
+    })
 }
 
 /// One measurement of a whole machine over one interval, as the agent builds
@@ -271,6 +288,14 @@ mod tests {
             5,
             "kept as is, for the control plane to judge"
         );
+        for not_an_array in [json!(null), json!({ "at_ms": 1 }), json!("x"), json!(7)] {
+            let req: PollRequest = serde_json::from_value(json!({
+                "machine": "_00_machine:x",
+                "samples": not_an_array,
+            }))
+            .expect("a samples field that is not an array never fails the poll");
+            assert!(req.samples.is_empty());
+        }
     }
 
     #[test]

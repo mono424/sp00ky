@@ -170,16 +170,21 @@ pub fn sample_between(prev: &Reading, cur: &Reading) -> Option<MachineSample> {
         return None;
     }
     let (a, b) = (prev.cpu, cur.cpu);
-    if b.total < a.total || b.idle < a.idle || b.iowait < a.iowait || b.steal < a.steal {
+    // Only the total going backwards means a reset. The aggregate iowait (and,
+    // on some kernels, idle) is documented to step backwards under NO_HZ, so a
+    // field that did counts as 0 for the interval instead of costing the whole
+    // sample: under IO load is exactly when the numbers matter. Same rule as
+    // the control plane's `pkg/machinemetrics`.
+    if b.total < a.total {
         return None;
     }
     let total = b.total - a.total;
     if total == 0 {
         return None;
     }
-    let idle = b.idle - a.idle;
-    let iowait = b.iowait - a.iowait;
-    let steal = b.steal - a.steal;
+    let idle = b.idle.saturating_sub(a.idle);
+    let iowait = b.iowait.saturating_sub(a.iowait);
+    let steal = b.steal.saturating_sub(a.steal);
     let busy = total.saturating_sub(idle).saturating_sub(iowait);
 
     // Per interface: a new one has no delta yet, a vanished one is gone, and a
@@ -534,6 +539,24 @@ docker0: 900000   100    0    0    0     0          0         0   900000   200  
             "counters went backwards"
         );
         assert!(sample_between(&b, &a).is_none(), "time went backwards");
+    }
+
+    #[test]
+    fn an_iowait_stepping_back_counts_as_zero_and_keeps_the_sample() {
+        // Shared fixture with the control plane's pkg/machinemetrics: from
+        // STAT_A, total +204, idle +70, iowait 10 -> 8 (NO_HZ), steal +16.
+        const STAT_IOWAIT_BACK: &str = "cpu  200 0 70 870 8 0 0 56 10 0\n\
+cpu0 100 0 35 435 4 0 0 28 0 0\n\
+cpu1 100 0 35 435 4 0 0 28 0 0\n";
+        let t0 = Instant::now();
+        let s = sample_between(
+            &reading(STAT_A, NET_A, t0, 0),
+            &reading(STAT_IOWAIT_BACK, NET_B, t0, 5000),
+        )
+        .expect("a backwards iowait never costs the sample");
+        assert_eq!(s.iowait_pct, 0.0);
+        assert!((s.cpu_pct - 134.0 / 204.0 * 100.0).abs() < 1e-9, "{}", s.cpu_pct);
+        assert!((s.steal_pct - 16.0 / 204.0 * 100.0).abs() < 1e-9);
     }
 
     #[test]

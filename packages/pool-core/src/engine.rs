@@ -961,16 +961,24 @@ impl PoolEngine {
     /// Heartbeat in, commands out - derived from the rows, never from memory.
     pub async fn on_poll(&self, req: &PollRequest) -> anyhow::Result<PollReply> {
         // Only an object is storable in `agent`; anything else is just a heartbeat.
+        // The stats ride the same write that renews `last_seen`, so a stats
+        // object the database refuses must never cost the heartbeat: fall back to
+        // the plain touch (machine metrics never hurt liveness).
+        let id_bind = [("id", json!(req.machine))];
+        let plain_touch = || self.db.query(sql::TOUCH_MACHINE, &id_bind);
         let touched = first_row(match req.stats.as_ref().filter(|s| s.is_object()) {
             Some(stats) => {
                 let binds = [("id", json!(req.machine)), ("stats", stats.clone())];
-                self.db.query(sql::TOUCH_MACHINE_WITH_STATS, &binds).await?
+                match self.db.query(sql::TOUCH_MACHINE_WITH_STATS, &binds).await {
+                    Ok(rows) => rows,
+                    Err(e) => {
+                        tracing::warn!(machine = %req.machine, error = %e,
+                            "pool: storing agent stats failed, touching the machine without them");
+                        plain_touch().await?
+                    }
+                }
             }
-            None => {
-                self.db
-                    .query(sql::TOUCH_MACHINE, &[("id", json!(req.machine))])
-                    .await?
-            }
+            None => plain_touch().await?,
         });
         let shutdown = || PollReply {
             commands: vec![Command::Shutdown],

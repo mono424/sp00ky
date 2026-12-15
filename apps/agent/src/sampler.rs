@@ -541,6 +541,30 @@ docker0: 900000   100    0    0    0     0          0         0   900000   200  
         assert!(sample_between(&b, &a).is_none(), "time went backwards");
     }
 
+    /// The real thing, where it exists: two readings of this machine's /proc
+    /// and /sys make a sane sample. Runs only on Linux (CI, or
+    /// `docker run rust:alpine cargo test -p spky-agent`).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reads_this_linux_machine() {
+        let a = read_linux().expect("first reading");
+        // Burn a little CPU so the total surely moves.
+        let t = Instant::now();
+        let mut x = 0u64;
+        while t.elapsed() < Duration::from_millis(1100) {
+            x = x.wrapping_add(1);
+        }
+        assert!(x > 0);
+        let b = read_linux().expect("second reading");
+        let s = sample_between(&a, &b).expect("a sample after a second");
+        assert!(s.vcpus > 0 && s.mem_total_bytes > 0 && s.mem_used_bytes <= s.mem_total_bytes);
+        assert!(s.cpu_pct > 0.0 && s.cpu_pct <= 100.0, "{}", s.cpu_pct);
+        assert!((0.0..=100.0).contains(&s.steal_pct) && (0.0..=100.0).contains(&s.iowait_pct));
+        assert!(s.interval_ms >= 1000 && s.load1 >= 0.0);
+        assert!(s.disk_total_bytes.is_some_and(|t| t > 0));
+        eprintln!("{}", serde_json::to_string(&s).unwrap());
+    }
+
     #[test]
     fn an_iowait_stepping_back_counts_as_zero_and_keeps_the_sample() {
         // Shared fixture with the control plane's pkg/machinemetrics: from

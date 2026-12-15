@@ -307,6 +307,7 @@ impl Harness {
                 machine: machine.into(),
                 running: running.to_vec(),
                 stats: None,
+                samples: vec![],
             })
             .await
             .expect("poll")

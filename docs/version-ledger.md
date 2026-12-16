@@ -2,7 +2,8 @@
 
 `_00_version` holds the durable version of every synced record. The generated
 `_00_<table>_mutation` event bumps it inside the writing transaction and puts
-the new value in the ingest payload as `_00_rv`; the delete event drops it. The
+the new value in the ingest payload as `_00_rv`; the delete event bumps it once
+more and keeps the row as a tombstone (see "Deletes keep the row" below). The
 SSP (bootstrap, snapshot catch-up, replay) and the scheduler (replica clone,
 drift repair) read it back for every row they scan. Clients compare `_00_rv` to
 decide whether to refetch a row, so a version that stalls or goes backwards
@@ -114,11 +115,31 @@ LET $sp00ky_ver = IF $event = "CREATE" OR record::exists($sp00ky_vk) {
 LET $sp00ky_rid = $before.id;
 LET $sp00ky_vk = type::record('_00_version', [$sp00ky_rid]);
 IF record::exists($sp00ky_vk) {
-    DELETE $sp00ky_vk;
+    UPSERT ONLY $sp00ky_vk SET record_id = $sp00ky_rid, version += 1 RETURN NONE;
 } ELSE {
-    DELETE (SELECT VALUE (SELECT VALUE id FROM _00_version WHERE record_id = $parent.r) FROM ONLY { r: $sp00ky_rid });
+    LET $sp00ky_old = (SELECT VALUE (SELECT id, version FROM _00_version WHERE record_id = $parent.r) FROM ONLY { r: $sp00ky_rid });
+    DELETE $sp00ky_old.id;
+    CREATE ONLY $sp00ky_vk SET record_id = $sp00ky_rid, version = ($sp00ky_old[0].version ?? 0) + 1 RETURN NONE;
 };
 ```
+
+### Deletes keep the row
+
+Up to 1.0.0-beta.22 the delete event dropped the ledger row, so a record
+deleted and created again under the same id started over at version 1. A
+client that still held the first incarnation's body at version 1 (offline, or
+not reading membership while the delete was visible) then saw the same
+version in the new membership and never fetched the new body: two clients
+showed different rows for the same id indefinitely (found by the syncfuzz
+differential fuzzer). The row is now kept as a
+tombstone, bumped by the delete, so the next incarnation continues past every
+version handed out before. The bump also keeps every synced delete a write to
+`_00_version`, which the changefeed doorbell relies on to wake on deletes.
+
+The cost is one small ledger row per deleted record id. Nothing reads a
+tombstone except a later create of the same id: snapshots, bootstrap and drift
+scans look versions up by the key of a row that exists, and the changefeed
+never ingests `_00_version` changes.
 
 The `ELSE` branches look a legacy row up with a correlated subquery over a
 one-field object. A `LET`-bound `WHERE record_id = $sp00ky_rid` is an index

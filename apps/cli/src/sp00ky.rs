@@ -172,9 +172,6 @@ fn relation_endpoints(table: &TableSchema, row: &str) -> String {
 /// [`version_bump`].
 pub(crate) const LEDGER_LOOKUP_ROWS: &str = "(SELECT VALUE (SELECT id, version FROM _00_version WHERE record_id = $parent.r) FROM ONLY { r: $sp00ky_rid })";
 
-/// The ids of the legacy ledger rows of `$sp00ky_rid`, as [`LEDGER_LOOKUP_ROWS`].
-pub(crate) const LEDGER_LOOKUP_IDS: &str = "(SELECT VALUE (SELECT VALUE id FROM _00_version WHERE record_id = $parent.r) FROM ONLY { r: $sp00ky_rid })";
-
 /// The ledger half of a `_00_<table>_mutation` event: bump the record's row
 /// in `_00_version` and leave the new version in `$sp00ky_ver`.
 ///
@@ -217,18 +214,29 @@ fn version_bump() -> String {
     )
 }
 
-/// The ledger half of a `_00_<table>_delete` event: drop the record's row,
-/// by key, or (a row from before keyed rows) by its `record_id`. See
-/// [`version_bump`].
+/// The ledger half of a `_00_<table>_delete` event: bump the record's row, by
+/// key, and keep it as a tombstone. A row from before keyed rows moves to its
+/// keyed id here, as in [`version_bump`].
+///
+/// The row is never dropped. Dropped, a record deleted and created again under
+/// the same id started over at version 1, so a client still holding the first
+/// incarnation's body at version 1 (offline, or not reading membership while
+/// the delete was visible) saw the same version and never fetched the new
+/// body. Kept, the new incarnation continues past every version handed out
+/// before. The bump also keeps every synced delete a write to `_00_version`,
+/// which the changefeed doorbell (`maintenance::changefeed::DOORBELL_TABLE`)
+/// relies on to wake on deletes.
 fn version_drop() -> String {
     let keyed = ssp_protocol::version_ledger::keyed_row("$sp00ky_rid");
     format!(
         "    LET $sp00ky_rid = $before.id;\n\
          \x20   LET $sp00ky_vk = {keyed};\n\
          \x20   IF record::exists($sp00ky_vk) {{\n\
-         \x20       DELETE $sp00ky_vk;\n\
+         \x20       UPSERT ONLY $sp00ky_vk SET record_id = $sp00ky_rid, version += 1 RETURN NONE;\n\
          \x20   }} ELSE {{\n\
-         \x20       DELETE {LEDGER_LOOKUP_IDS};\n\
+         \x20       LET $sp00ky_old = {LEDGER_LOOKUP_ROWS};\n\
+         \x20       DELETE $sp00ky_old.id;\n\
+         \x20       CREATE ONLY $sp00ky_vk SET record_id = $sp00ky_rid, version = ($sp00ky_old[0].version ?? 0) + 1 RETURN NONE;\n\
          \x20   }};\n"
     )
 }
@@ -714,7 +722,10 @@ DEFINE FIELD body ON TABLE doc TYPE string;
         assert!(out.contains("DEFINE EVENT OVERWRITE _00_doc_mutation"));
         assert!(out.contains("DEFINE EVENT OVERWRITE _00_doc_delete"));
         assert!(out.contains("UPSERT ONLY $sp00ky_vk SET record_id = $sp00ky_rid, version += 1"), "version rows still written");
-        assert!(out.contains("DELETE $sp00ky_vk;"));
+        // The delete keeps the row as a bumped tombstone: still a write to
+        // `_00_version`, which the changefeed doorbell wakes on.
+        assert!(!out.contains("DELETE $sp00ky_vk"));
+        assert!(out.contains("UPSERT ONLY $sp00ky_vk SET record_id = $sp00ky_rid, version += 1 RETURN NONE;"));
         assert!(!out.contains("http::post"), "no network call inside the transaction");
         assert!(!out.contains("mod::dbsp::ingest"), "not the surrealism path either");
         // The http transport on the same schema still posts.
@@ -1102,7 +1113,9 @@ DEFINE FIELD body ON TABLE doc TYPE string;
                 let start = out.find(&format!("DEFINE EVENT OVERWRITE {event} ")).unwrap_or_else(|| panic!("{event}"));
                 let body = &out[start..start + out[start..].find("\n};\n").unwrap()];
                 assert!(body.contains("LET $sp00ky_rid = $before.id;\n    LET $sp00ky_vk = type::record('_00_version', [$sp00ky_rid]);"), "{body}");
-                assert!(body.contains("IF record::exists($sp00ky_vk) {\n        DELETE $sp00ky_vk;"), "{body}");
+                // The row is bumped and kept, never dropped: see `version_drop`.
+                assert!(body.contains("IF record::exists($sp00ky_vk) {\n        UPSERT ONLY $sp00ky_vk SET record_id = $sp00ky_rid, version += 1"), "{body}");
+                assert!(!body.contains("DELETE $sp00ky_vk"), "{body}");
             }
             // No index lookup on a parameter path, and no UPDATE/DELETE by
             // `record_id` at all.

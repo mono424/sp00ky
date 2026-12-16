@@ -333,13 +333,13 @@ async fn check_write_paths(t: &Target, o: usize) {
         );
         assert_eq!(
             version_of(t, &format!("job:new{i}")).await,
-            None,
-            "a deleted record leaves no ledger row"
+            Some(2),
+            "a deleted record keeps its ledger row, bumped by the delete"
         );
         assert_eq!(
             version_of(t, &format!("job:j{}", 500 + i)).await,
-            None,
-            "nor does a legacy one"
+            Some(6),
+            "a legacy one moves to its keyed id, bumped"
         );
     }
 }
@@ -367,9 +367,10 @@ async fn synced_writes_stay_cheap(t: &Target) {
     }
     check_write_paths(t, 0).await;
     check_write_paths(t, 100).await;
-    // A re-created record starts over.
+    // A re-created record continues past its tombstone (created 1, deleted 2):
+    // a client still holding the first incarnation must see a newer version.
     t.ok("CREATE job:new0 SET status = 'pending', n = 0 RETURN NONE; UPDATE job:new0 SET n = 1 RETURN NONE;").await;
-    assert_eq!(version_of(t, "job:new0").await, Some(2));
+    assert_eq!(version_of(t, "job:new0").await, Some(4));
 }
 
 /// The projection an SSP bootstrap / scheduler clone page reads, over 1000
@@ -580,6 +581,46 @@ async fn migration_under_concurrent_writes(t: &Target) {
     }
 }
 
+/// A record deleted and created again under the same id continues its
+/// version: a client still holding the first incarnation's body must see a
+/// newer version, or it never fetches the second one. A legacy row (random
+/// id) is moved to its keyed id by the delete, so the re-create does not trip
+/// the UNIQUE index on `record_id` either.
+async fn recreate_continues_the_version(t: &Target) {
+    upgraded_app(t, 1, false).await;
+    t.ok("CREATE job:r SET status = 'pending', n = 0 RETURN NONE;")
+        .await;
+    t.ok("UPDATE job:r SET n += 1 RETURN NONE;").await;
+    assert_eq!(version_of(t, "job:r").await, Some(2));
+    t.ok("DELETE job:r RETURN NONE;").await;
+    assert_eq!(
+        version_of(t, "job:r").await,
+        Some(3),
+        "the delete bumps and keeps the row"
+    );
+    t.ok("CREATE job:r SET status = 'pending', n = 0 RETURN NONE;")
+        .await;
+    assert_eq!(
+        version_of(t, "job:r").await,
+        Some(4),
+        "the re-create continues past it"
+    );
+
+    // job:j0 has a legacy row at version 5.
+    t.ok("DELETE job:j0 RETURN NONE;").await;
+    t.ok("CREATE job:j0 SET status = 'pending', n = 0 RETURN NONE;")
+        .await;
+    assert_eq!(version_of(t, "job:j0").await, Some(7));
+    let rows = t
+        .last("RETURN (SELECT VALUE id FROM _00_version WHERE record_id = job:j0);")
+        .await;
+    assert_eq!(
+        rows.as_array().map(Vec::len),
+        Some(1),
+        "one ledger row: {rows}"
+    );
+}
+
 /// A multi-threaded runtime with the stack embedded SurrealDB 4 needs.
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
@@ -598,6 +639,11 @@ fn embedded_4_synced_writes_stay_cheap_on_a_large_ledger() {
 #[test]
 fn embedded_4_version_projection_stays_cheap_on_a_large_ledger() {
     runtime().block_on(async { version_projection_stays_cheap(&Target::embedded().await).await });
+}
+
+#[test]
+fn embedded_4_a_recreated_record_continues_its_version() {
+    runtime().block_on(async { recreate_continues_the_version(&Target::embedded().await).await });
 }
 
 #[test]

@@ -1,6 +1,7 @@
 //! Shared maintenance plane for the scheduler and standalone SSP.
 //!
-//! Backup/restore of the main SurrealDB (export → gzip → S3, and the inverse)
+//! Backup/restore of the main SurrealDB (export streamed through gzip → S3,
+//! and the inverse)
 //! and backend health monitoring are host-independent: the scheduler and a
 //! standalone SSP expose the exact same HTTP surface. Host-specific concerns
 //! (the scheduler's replica/WAL drain, the SSP's circuit re-bootstrap) are
@@ -11,6 +12,7 @@ pub mod backend_health;
 pub mod backup;
 pub mod changefeed;
 pub mod db;
+pub mod disk;
 pub mod doorbell;
 pub mod export;
 pub mod host;

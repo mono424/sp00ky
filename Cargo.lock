@@ -4362,6 +4362,7 @@ dependencies = [
  "chrono",
  "flate2",
  "futures-util",
+ "libc",
  "reqwest 0.12.28",
  "rust-s3",
  "serde",

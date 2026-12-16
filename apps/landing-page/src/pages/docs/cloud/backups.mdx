@@ -135,6 +135,14 @@ Two kinds of access cannot get their key back. Admin impersonation (`_00_imperso
 
 SurrealDB 4.0.1 can leave rows in a table that it still reads but refuses to export, and its export then stops partway. When that happens to one of sp00ky's own edge tables (`_00_list_ref*`), the backup keeps the table's definition and leaves its rows out, and the scheduler log names the table. Nothing is lost: the SSP writes those rows again from the registered views when it registers after a restore. A table of your own that SurrealDB refuses to export still fails the backup.
 
+### Disk space
+
+The scheduler gzips the export as SurrealDB sends it, so a backup needs room on the scheduler's disk for the packed file only, about the size of the last backup (the unpacked export is several times bigger and never touches the disk). Before it starts, it checks for the last backup's size plus a quarter free, and fails at once with the disk and its free space in the error when that is missing.
+
+A restore unpacks the backup as it downloads. Before the database is wiped it checks that the disk has room for the scheduler's own copy as well (about half the unpacked dump), so a full disk stops a restore while nothing has changed yet.
+
+On projects with their own machines, Sp00ky Cloud removes images no container uses (keeping the two newest of each for a rollback), mails the owner when a machine's disk passes 80%, and mails the owner when a scheduled backup fails, at most once a day.
+
 <Note>
 If the main database gets wiped but the snapshot replica fails to import, the scheduler stays in the `restoring` state on purpose. That blocks reads until someone re-runs the restore. Serving traffic from a half-restored cluster would give back wrong data.
 </Note>

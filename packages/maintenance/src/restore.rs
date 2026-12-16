@@ -4,10 +4,10 @@ use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
 use tracing::{error, info, warn};
 
@@ -391,54 +391,39 @@ async fn execute_restore(
     registry: &RestoreRegistry,
     progress: &mut RestoreProgress,
 ) -> Result<RestoreOutcome> {
-    // 1. Download the gzipped dump from S3.
+    // 1. Download the gzipped dump from S3 and unpack it as it arrives: the
+    //    packed copy never touches the disk, and neither copy is ever held in
+    //    memory whole.
     let bucket = s3_config
         .get_bucket()
         .context("Failed to build S3 bucket client")?;
-    //    Streamed to disk: a large project's dump does not fit in the host's
-    //    memory limit, packed or unpacked.
-    let gz = tempfile::NamedTempFile::new().context("Failed to create tempfile for download")?;
-    {
-        let mut file = tokio::fs::File::create(gz.path())
-            .await
-            .context("Failed to open download tempfile")?;
-        let status = bucket
-            .get_object_to_writer(job.storage_path.as_str(), &mut file)
-            .await
-            .with_context(|| format!("Failed to download {} from S3", job.storage_path))?;
-        if status != 200 {
-            anyhow::bail!(
-                "S3 download returned status {} for {}",
-                status,
-                job.storage_path
-            );
-        }
-        file.flush().await.context("Failed to write download tempfile")?;
-    }
-
-    // 2. Gunzip file to file.
+    let scratch = crate::disk::scratch_dir();
     let tmp = tempfile::NamedTempFile::new().context("Failed to create tempfile for dump")?;
-    let (src, dst) = (gz.path().to_path_buf(), tmp.path().to_path_buf());
-    let dropped = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
-        let input = File::open(&src).context("Failed to open downloaded dump")?;
-        let decoder = BufReader::new(GzDecoder::new(BufReader::new(input)));
-        let mut output =
-            BufWriter::new(File::create(&dst).context("Failed to create dump tempfile")?);
-        let dropped =
-            copy_sanitized(decoder, &mut output).context("Failed to decompress S3 artifact")?;
-        output.flush().context("Failed to write dump tempfile")?;
-        Ok(dropped)
-    })
-    .await
-    .context("Gunzip task panicked")??;
+    let dropped = download_unpacked(&bucket, &job.storage_path, tmp.path())
+        .await
+        .map_err(|e| crate::disk::explain(e, &scratch))?;
     for name in &dropped {
         info!(restore_id = %job.restore_id, access = %name, "DEFINE ACCESS carried a redacted key and was left out of the restore; define it again afterwards");
     }
-    drop(gz);
     let dump_path = tmp.path().to_path_buf();
 
-    // 3. Serialize with the backup worker — only one DB-mutating op at a time.
+    // 2. Serialize with the backup worker — only one DB-mutating op at a time.
     let _guard = lock.lock().await;
+
+    // 3. Room for the host's own copy, checked under the lock (a backup cannot
+    //    take the space after this) and while nothing is wiped yet: a restore
+    //    that runs out of disk halfway leaves the main database restored and
+    //    the host's state behind it.
+    let dump_bytes = tmp
+        .as_file()
+        .metadata()
+        .context("Failed to stat the unpacked dump")?
+        .len();
+    crate::disk::ensure_free(
+        &scratch,
+        host.restore_space_needed(dump_bytes),
+        "the host's copy of the restored database",
+    )?;
 
     // 4. Host gate: refuse unless restorable, block ingest while restoring.
     host.begin_restore()
@@ -478,6 +463,7 @@ async fn execute_restore(
         let outcome = host
             .post_restore(&dump_path)
             .await
+            .map_err(|e| crate::disk::explain(e, &scratch))
             .context("Host post-restore step failed")?;
         progress.host_state_restored = outcome.host_state_restored;
         return Ok(outcome);
@@ -507,7 +493,7 @@ async fn execute_restore(
         .await
         .context("Failed to connect to main SurrealDB after the replay")?;
     let export = tempfile::NamedTempFile::new().context("Failed to create tempfile for export")?;
-    crate::export::export_database(&remote, export.path())
+    crate::export::export_database(&remote, export.path(), crate::export::Encoding::Plain)
         .await
         .context("Failed to export main SurrealDB after the replay")?;
     drop(remote);
@@ -596,6 +582,105 @@ fn drop_clause(line: &str, prefix: &str, algorithm_first: bool) -> String {
         }
     }
     out
+}
+
+/// Download `key` and unpack it into `dst` as it arrives, leaving out the
+/// accesses whose keys the export redacted (see [`copy_sanitized`]); returns
+/// the names of those accesses.
+///
+/// The download feeds a blocking thread that gunzips and writes, so the
+/// packed copy is never stored. A download that breaks off fails the whole
+/// call even when what arrived unpacked cleanly.
+async fn download_unpacked(
+    bucket: &s3::bucket::Bucket,
+    key: &str,
+    dst: &Path,
+) -> Result<Vec<String>> {
+    use futures_util::StreamExt as _;
+
+    let mut response = bucket
+        .get_object_stream(key)
+        .await
+        .with_context(|| format!("Failed to download {key} from S3"))?;
+    if response.status_code != 200 {
+        anyhow::bail!(
+            "S3 download returned status {} for {key}",
+            response.status_code
+        );
+    }
+
+    let (tx, rx) = mpsc::channel::<Vec<u8>>(DOWNLOAD_QUEUE);
+    let target = dst.to_path_buf();
+    let unpack = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
+        let decoder = BufReader::new(GzDecoder::new(ChunkReader::new(rx)));
+        let mut output =
+            BufWriter::new(File::create(&target).context("Failed to create dump tempfile")?);
+        let dropped =
+            copy_sanitized(decoder, &mut output).context("Failed to decompress S3 artifact")?;
+        output.flush().context("Failed to write dump tempfile")?;
+        Ok(dropped)
+    });
+
+    let mut download = Ok(());
+    while let Some(chunk) = response.bytes().next().await {
+        match chunk {
+            Ok(bytes) => {
+                if tx.send(bytes.to_vec()).await.is_err() {
+                    break; // the unpacker stopped; its own error says why
+                }
+            }
+            Err(e) => {
+                download = Err(anyhow::Error::new(e))
+                    .with_context(|| format!("Failed to download {key} from S3"));
+                break;
+            }
+        }
+    }
+    drop(response);
+    drop(tx);
+
+    let unpacked = unpack.await.context("Gunzip task panicked")?;
+    download?;
+    unpacked
+}
+
+/// Chunks of a download waiting for the unpacker: at most a few MB.
+const DOWNLOAD_QUEUE: usize = 64;
+
+/// A blocking [`Read`] over chunks sent from async code, for the gzip decoder.
+/// The sender going away is the end of the input.
+struct ChunkReader {
+    rx: mpsc::Receiver<Vec<u8>>,
+    chunk: Vec<u8>,
+    pos: usize,
+}
+
+impl ChunkReader {
+    fn new(rx: mpsc::Receiver<Vec<u8>>) -> Self {
+        Self {
+            rx,
+            chunk: Vec::new(),
+            pos: 0,
+        }
+    }
+}
+
+impl Read for ChunkReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        while self.pos == self.chunk.len() {
+            match self.rx.blocking_recv() {
+                Some(chunk) => {
+                    self.chunk = chunk;
+                    self.pos = 0;
+                }
+                None => return Ok(0),
+            }
+        }
+        let n = buf.len().min(self.chunk.len() - self.pos);
+        buf[..n].copy_from_slice(&self.chunk[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
 }
 
 /// Copies a dump line by line through [`sanitize_access`]; returns the names
@@ -730,5 +815,114 @@ mod sanitize_tests {
         for keep in ["OPTION IMPORT;", "ACCESS jwks", "INSERT [ { id: note:1"] {
             assert!(out.contains(keep), "lost {keep}: {out}");
         }
+    }
+}
+
+#[cfg(test)]
+mod download_tests {
+    use super::*;
+    use flate2::write::GzEncoder;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const OBJECT: &str = "/backups/whitepawn/b.surql.gz";
+
+    fn bucket(server: &MockServer) -> Box<s3::bucket::Bucket> {
+        BackupConfig {
+            s3_endpoint: server.uri(),
+            s3_access_key: "k".into(),
+            s3_secret_key: "s".into(),
+            s3_bucket: "backups".into(),
+            s3_region: "auto".into(),
+        }
+        .get_bucket()
+        .unwrap()
+    }
+
+    /// A dump of a few MB, so the download arrives in many chunks.
+    fn dump() -> String {
+        let mut dump = String::from(
+            "OPTION IMPORT;\n\
+             DEFINE ACCESS partner ON DATABASE TYPE JWT ALGORITHM HS256 KEY '[REDACTED]' DURATION FOR SESSION 1h;\n",
+        );
+        for i in 0..60_000 {
+            dump.push_str(&format!(
+                "INSERT [ {{ id: game:{i}, moves: 'e4 e5 Nf3 Nc6 Bb5 a6' }} ];\n"
+            ));
+        }
+        dump
+    }
+
+    fn gzip(data: &[u8]) -> Vec<u8> {
+        let mut encoder = GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(data).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    async fn serve(server: &MockServer, status: u16, body: Vec<u8>) {
+        Mock::given(method("GET"))
+            .and(path(OBJECT))
+            .respond_with(ResponseTemplate::new(status).set_body_bytes(body))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_dump_is_unpacked_and_sanitized_as_it_downloads() {
+        let server = MockServer::start().await;
+        let dump = dump();
+        serve(&server, 200, gzip(dump.as_bytes())).await;
+
+        let out = tempfile::NamedTempFile::new().unwrap();
+        let dropped = download_unpacked(&bucket(&server), "whitepawn/b.surql.gz", out.path())
+            .await
+            .unwrap();
+        assert_eq!(dropped, vec!["partner".to_string()]);
+        let text = std::fs::read_to_string(out.path()).unwrap();
+        assert!(!text.contains("ACCESS partner"));
+        let expected: String = dump
+            .lines()
+            .filter(|l| !l.contains("ACCESS partner"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert_eq!(text.len(), expected.len());
+        assert!(
+            text == expected,
+            "the unpacked dump differs from what was packed"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cut_archive_fails_the_restore() {
+        let server = MockServer::start().await;
+        let packed = gzip(dump().as_bytes());
+        serve(&server, 200, packed[..packed.len() / 2].to_vec()).await;
+
+        let out = tempfile::NamedTempFile::new().unwrap();
+        let err = download_unpacked(&bucket(&server), "whitepawn/b.surql.gz", out.path())
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Failed to decompress S3 artifact"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_object_fails_the_restore() {
+        let server = MockServer::start().await;
+        serve(
+            &server,
+            404,
+            b"<Error><Code>NoSuchKey</Code></Error>".to_vec(),
+        )
+        .await;
+
+        let out = tempfile::NamedTempFile::new().unwrap();
+        assert!(
+            download_unpacked(&bucket(&server), "whitepawn/b.surql.gz", out.path())
+                .await
+                .is_err()
+        );
     }
 }

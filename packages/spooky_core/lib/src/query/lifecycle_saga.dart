@@ -10,6 +10,7 @@ import '../state/client_state.dart';
 import '../state/lifecycle.dart';
 import '../state/reducers.dart' as r;
 import '../state/selectors.dart' show evictable, retained, shortestTtlMs;
+import '../types.dart' show MutationEventType;
 import '../utils/record_id_utils.dart';
 import 'env.dart';
 import 'membership.dart' show ViewIndexRow, parseViewIndexRow;
@@ -78,9 +79,19 @@ Future<void> evictQuery(Ctx ctx, String hash) async {
 }
 
 /// Drop acked outbox items membership never named within the grace window.
+///
+/// An acked DELETE held its id out of the fetch plan for the window. When
+/// another client created the id again meanwhile, membership already names
+/// the new row and nothing else would pull it: dropping the delete fetches.
 Future<void> ackPrune(Ctx ctx) async {
   final now = await ctx(Fx.now());
+  final deleteExpires = await ctx(Fx.stateRead((s) => s.outbox.any((i) =>
+      i.type == MutationEventType.delete &&
+      i.status == OutboxStatus.acked &&
+      i.ackedAt != null &&
+      now - i.ackedAt! >= ackGraceMs)));
   await ctx(Fx.stateUpdate(r.outboxPruneAcked(now, ackGraceMs)));
+  if (deleteExpires) await ctx(Fx.dispatch(const FetchRows()));
   final stillAcked = await ctx(Fx.stateRead(
       (s) => s.outbox.any((i) => i.status == OutboxStatus.acked)));
   if (stillAcked) {

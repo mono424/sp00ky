@@ -373,7 +373,8 @@ Reducer outboxPruneAcked(int now, int graceMs) => (s) {
       return next;
     };
 
-/// Merge a debounced update into its pending write (the first `before` wins).
+/// Merge a debounced update into its pending write (the first `before` and
+/// the first outbox row id win).
 Reducer mergePendingWrite(PendingWrite write) => (s) {
       final prev = s.pendingWrites[write.key];
       final merged = prev == null
@@ -385,9 +386,27 @@ Reducer mergePendingWrite(PendingWrite write) => (s) {
               data: {...prev.data, ...write.data},
               before: prev.before,
               firstAt: prev.firstAt,
+              mutationId: prev.mutationId,
             );
       return s.copyWith(pendingWrites: {...s.pendingWrites, write.key: merged});
     };
+
+/// Set what the next UPDATE of [id] is built on, or forget it with null.
+Reducer setUpdateBase(String id, int? base) => (s) {
+      if (base == null) {
+        return s.updateBases.containsKey(id)
+            ? s.copyWith(updateBases: {...s.updateBases}..remove(id))
+            : s;
+      }
+      return s.updateBases[id] == base
+          ? s
+          : s.copyWith(updateBases: {...s.updateBases, id: base});
+    };
+
+/// The server refused `_00_client`: push without acks from now on.
+Reducer markClientAcksUnsupported() => (s) => s.clientAcksUnsupported
+    ? s
+    : s.copyWith(clientAcksUnsupported: true);
 
 Reducer clearPendingWrite(String key) => (s) =>
     s.pendingWrites.containsKey(key)
@@ -496,6 +515,7 @@ Reducer clearBucketState() => (s) => s.copyWith(
       versions: const {},
       outbox: const [],
       pendingWrites: const {},
+      updateBases: const {},
       peerWrites: const {},
       dirty: const {},
       membershipDirty: const {},

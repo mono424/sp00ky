@@ -75,9 +75,13 @@ RouteTarget route(SagaEnv env, RuntimeEvent event) => switch (event) {
           (ctx) => drain(ctx, env),
           const Lane.serial('outbox'),
         ),
+      // On the writes' own lane: a write flushes the record's pending
+      // debounced writes inline and a debounced write merges into one, and
+      // every effect here is an await, so a timer's flush running beside
+      // either could queue a patch twice or one the write is still rewriting.
       FlushWrite(:final key) => RouteTarget(
           (ctx) => flushWrite(ctx, env, key),
-          const Lane.serial('outbox-write'),
+          const Lane.serial('write'),
         ),
       PeerWriteExpired(:final id) => RouteTarget(
           (ctx) => peerWriteExpired(ctx, id),

@@ -126,14 +126,27 @@ class FakeRemote implements RemoteSurrealClient, StatementAwareRemote {
       } else if (pushed.group(1) != null && !out.last.isOk) {
         out.add(const StatementResult.err('An error occurred: $batchSkipped'));
       } else {
-        out.add(_answer(pushed.group(2)!, vars ?? const {}));
+        out.add(_answer(_applied(pushed.group(2)!), vars ?? const {}));
       }
     }
     return out;
   }
 
+  /// What a pushed row runs: an in-doubt row with acks (`LET $last = ...; IF
+  /// ... { <skip> } ELSE { <row> }`) runs its ELSE branch, as this fake keeps
+  /// no `_00_client` and so never takes a row for already applied. The ack
+  /// UPSERT a row carries is ignored.
+  static String _applied(String body) {
+    if (!body.startsWith(r'LET $last = ')) return body;
+    final start = body.indexOf(' ELSE { ');
+    if (start < 0 || !body.endsWith(' }')) return body;
+    return body.substring(start + ' ELSE { '.length, body.length - 2);
+  }
+
+  /// A pushed row's block: a CREATE or DELETE ends in `; true`, an UPDATE in
+  /// its ledger probe.
   static final _pushed =
-      RegExp(r'^LET \$ok\d+ = \{ (IF [^}]*\}; )?(.*); true \}$');
+      RegExp(r'^LET \$ok\d+ = \{ (IF [^}]*\}; )?(.*?)(?:; true)? \}$');
 
   List<(String, int)> _idsOf(String id) =>
       membership[id] ?? defaultMembership ?? const [];
@@ -215,9 +228,12 @@ class FakeRemote implements RemoteSurrealClient, StatementAwareRemote {
           if (records[id] != null) records[id]!
       ]);
     }
-    // `LET $wasN = ...; IF ... { CREATE ... }` is an in-doubt CREATE.
+    // `LET $wasN = ...; IF ... { CREATE ... }` is an in-doubt CREATE, and
+    // `LET $vk = ...; LET $vb = ...; UPDATE ...` an UPDATE reading the ledger
+    // around it.
     if (sql.startsWith('CREATE ONLY') ||
         sql.startsWith(r'LET $was') ||
+        sql.startsWith(r'LET $vk') ||
         sql.startsWith('UPDATE') ||
         sql.startsWith('DELETE')) {
       if (blockMutations) {

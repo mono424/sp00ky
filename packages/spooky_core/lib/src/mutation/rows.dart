@@ -6,7 +6,7 @@ import '../surreal/value.dart';
 import '../types.dart';
 import '../utils/parser.dart';
 import '../utils/record_id_utils.dart';
-import 'mutation_id.dart' show pendingTable;
+import 'mutation_id.dart' show mutationOwnerClientId, pendingTable;
 
 const String failedTable = '_00_failed_mutations';
 const int pendingRowVersion = 2;
@@ -343,7 +343,8 @@ List<LocalOp> planPeerCreateTx(
 List<LocalOp> planPeerUndoTx(String table, String recordId) =>
     [DeleteOp(table, recordId)];
 
-/// Debounced update: bump `_00_rv` and merge now; the outbox row comes later.
+/// Debounced update: bump `_00_rv` and merge now; the outbox row is
+/// [planDeferredOutboxRowTx], queued only when the delay ends.
 List<LocalOp> planLocalOnlyUpdateTx(
         String table, String recordId, Map<String, dynamic> data) =>
     [
@@ -351,7 +352,8 @@ List<LocalOp> planLocalOnlyUpdateTx(
       PutOp(table, recordId, data, mode: WriteMode.merge),
     ];
 
-/// The outbox row of a flushed debounced update, on its own.
+/// The outbox row of a debounced update, with its whole merged patch: written
+/// (and rewritten on every merge) in the local apply's transaction.
 List<LocalOp> planDeferredOutboxRowTx(WritePlanInput input) => [
       _outboxOp(_pendingRow(input, MutationEventType.update,
           withData: true, withBefore: true)),
@@ -393,8 +395,11 @@ List<String>? _matchFields(
   ];
 }
 
-String _remoteStatement(List<PendingMutationRow> rows, int i,
-    Map<String, dynamic> vars, Set<String> inDoubt) {
+/// Row [i]'s statement as its body and the value its block answers (see
+/// [remoteBatch]): `true`, or an UPDATE's [UpdateProbe].
+({String body, String value}) _remoteStatement(List<PendingMutationRow> rows,
+    int i, Map<String, dynamic> vars, Set<String> inDoubt) {
+  const done = 'true';
   final row = rows[i];
   vars['id$i'] = parseRecordIdString(row.recordId);
   switch (row.mutationType) {
@@ -407,21 +412,102 @@ String _remoteStatement(List<PendingMutationRow> rows, int i,
       }
       final create = 'CREATE ONLY \$id$i SET ${sets.join(', ')}';
       final match = _matchFields(rows, i, inDoubt);
-      if (match == null) return create;
+      if (match == null) return (body: create, value: done);
       // The CREATE runs unless the row is there and matches; on a mismatch it
       // fails with SurrealDB's own "already exists", a rejection as before.
       final differs = [
         '(\$was$i = NONE)',
         for (final key in match) '(\$was$i.$key != \$d${i}_$key)',
       ];
-      return 'LET \$was$i = (SELECT * FROM ONLY \$id$i); '
-          'IF ${differs.join(' OR ')} { $create }';
+      return (
+        body: 'LET \$was$i = (SELECT * FROM ONLY \$id$i); '
+            'IF ${differs.join(' OR ')} { $create }',
+        value: done,
+      );
     case MutationEventType.update:
       vars['data$i'] = row.data ?? const <String, dynamic>{};
-      return 'UPDATE \$id$i MERGE \$data$i';
+      // The ledger version on either side of the write, and whether the row
+      // is there after it, read in its transaction: see [UpdateProbe].
+      // Guarded, as a database without the `_00_version` table throws on
+      // reading it, which would fail the block before the UPDATE ran and roll
+      // the write back as rejected.
+      const version = r'IF record::exists($vk) { $vk.version }';
+      return (
+        body: "LET \$vk = type::record('_00_version', [\$id$i]); "
+            'LET \$vb = $version; '
+            'UPDATE \$id$i MERGE \$data$i RETURN NONE',
+        value: '{ ok: true, vb: \$vb, va: $version, '
+            'ex: record::exists(\$id$i) }',
+      );
     case MutationEventType.delete:
-      return 'DELETE \$id$i';
+      return (body: 'DELETE \$id$i', value: done);
   }
+}
+
+/// A number read from a store or server value as an int, or null.
+int? numInt(Object? v) => switch (v) {
+      final int i => i,
+      final double d when d.isFinite => d.toInt(),
+      _ => null,
+    };
+
+/// What the server's `_00_version` ledger read around one UPDATE of a
+/// [remoteBatch], in the UPDATE's own transaction: the version it found
+/// ([before]) and the one it left ([after]). Null where the ledger had no
+/// keyed row the caller may read.
+///
+/// [exists] is whether the row is there after the UPDATE (null when not
+/// known): an UPDATE of a row another client deleted changes nothing, and
+/// whatever version the client guessed for it may be the one a later
+/// re-create of the id gets.
+///
+/// The client takes `held + 1` as the version its write will produce, and
+/// stops fetching once membership reaches it. That guess is wrong when the
+/// write was built on an older body than the server's (another client wrote
+/// in between) or changed nothing (SurrealDB writes no unchanged record, so
+/// no event bumps the ledger, and the SSP publishes no content-identical
+/// body): the server's version can then reach the guess while holding a body
+/// the client never saw. The probe tells the client which happened.
+class UpdateProbe {
+  const UpdateProbe({this.before, this.after, this.exists});
+
+  final int? before;
+  final int? after;
+  final bool? exists;
+
+  @override
+  bool operator ==(Object other) =>
+      other is UpdateProbe &&
+      other.before == before &&
+      other.after == after &&
+      other.exists == exists;
+
+  @override
+  int get hashCode => Object.hash(before, after, exists);
+
+  @override
+  String toString() =>
+      'UpdateProbe(before: $before, after: $after, exists: $exists)';
+}
+
+/// The per-row probes from the last statement of a [remoteBatch] answer:
+/// `probes[i]` for row `i`, null for a row that is no UPDATE, did not run, or
+/// an answer without the statement.
+List<UpdateProbe?> updateProbes(List<StatementResult> results, int rows) {
+  final last = rows < results.length ? results[rows] : null;
+  final items = last != null && last.isOk ? last.result : null;
+  if (items is! List) return List<UpdateProbe?>.filled(rows, null);
+  return [
+    for (var i = 0; i < rows; i++)
+      switch (i < items.length ? items[i] : null) {
+        final Map o => UpdateProbe(
+            before: numInt(o['vb']),
+            after: numInt(o['va']),
+            exists: switch (o['ex']) { final bool b => b, _ => null },
+          ),
+        _ => null,
+      },
+  ];
 }
 
 /// Many outbox rows as ONE multi-statement request. Statement `i` answers row
@@ -439,23 +525,83 @@ String _remoteStatement(List<PendingMutationRow> rows, int i,
 ///
 /// The chain cannot help when the answer itself is lost: the request may have
 /// committed any prefix of the batch. Rows named in [inDoubt] (mutation ids)
-/// are such rows. An UPDATE MERGE or a DELETE is safe to run twice, a CREATE
-/// is not, so an in-doubt CREATE checks the row already there first (see
-/// [_matchFields]) and is a no-op when it is its own: the batch goes on in
-/// order, with no "already exists" to cut it.
+/// are such rows. Applied a second time, any of them can undo what another
+/// client wrote since: a CREATE brings back a row that was deleted, an UPDATE
+/// puts old values back, a DELETE removes a row created again.
+///
+/// With [acks] (a signed-in client on a server that has `_00_client`), every
+/// row also records its mutation id as the last one applied for the client
+/// that minted it, in its own transaction. An in-doubt row then carries the
+/// in-doubt ids of that client from itself on, in order; the server skips it
+/// when the last applied id is among them, as it already committed. Committed
+/// rows always form a prefix, so this needs no order on the ids themselves.
+/// Without [acks], an in-doubt CREATE checks the row already there instead
+/// (see [_matchFields]) and is a no-op when it is its own, and an in-doubt
+/// UPDATE or DELETE runs again.
+///
+/// The last statement answers every row's block value: `true`, an UPDATE's
+/// [UpdateProbe], or NONE for a row that did not run.
 ({String sql, Map<String, dynamic> vars}) remoteBatch(
     List<PendingMutationRow> rows,
-    {Set<String> inDoubt = const {}}) {
+    {Set<String> inDoubt = const {},
+    bool acks = false}) {
   final vars = <String, dynamic>{};
   final stmts = <String>[];
   for (var i = 0; i < rows.length; i++) {
     final guard =
         i == 0 ? '' : 'IF !\$ok${i - 1} { THROW "$batchSkipped" }; ';
-    final statement = _remoteStatement(rows, i, vars, inDoubt);
-    stmts.add('LET \$ok$i = { $guard$statement; true }');
+    final (:body, :value) = _remoteStatement(rows, i, vars, inDoubt);
+    final row = rows[i];
+    final client = acks ? mutationOwnerClientId(row.id) : null;
+    final String statement;
+    if (client == null) {
+      statement = '$body; $value';
+    } else {
+      vars['m$i'] = row.id;
+      vars['c$i'] = client;
+      final acked = _clientAck(i);
+      // Checked: on a database without `_00_client`, a record user's UPSERT
+      // creates a table it may not write and drops the row without an error,
+      // so an empty answer is the refusal.
+      final ack = 'IF array::len((UPSERT $acked SET last = \$m$i, '
+          'at = time::now() RETURN VALUE id)) = 0 { THROW "$ackRefused" }';
+      if (inDoubt.contains(row.id)) {
+        vars['a$i'] = [
+          for (final later in rows.skip(i))
+            if (inDoubt.contains(later.id) &&
+                mutationOwnerClientId(later.id) == client)
+              later.id,
+        ];
+        final skipped = row.mutationType == MutationEventType.update
+            ? '{ ok: true, applied: true }'
+            : 'true';
+        statement = 'LET \$last = $acked.last; '
+            'IF \$last != NONE AND \$a$i CONTAINS \$last { $skipped } '
+            'ELSE { $body; $ack; $value }';
+      } else {
+        statement = '$body; $ack; $value';
+      }
+    }
+    stmts.add('LET \$ok$i = { $guard$statement }');
   }
+  final oks = [for (var i = 0; i < rows.length; i++) '\$ok$i'];
+  stmts.add('RETURN [${oks.join(', ')}]');
   return (sql: stmts.join(';\n'), vars: vars);
 }
+
+/// The server row naming the last mutation applied for the client that minted
+/// row [i] (`$c<i>`, the client id its mutation id carries), of the signed-in
+/// user.
+String _clientAck(int i) =>
+    "type::record('_00_client', [\$auth.id, \$c$i])";
+
+/// What a row's `_00_client` ack throws when the server wrote no ack row.
+const ackRefused = 'sp00ky: the server refused the _00_client ack';
+
+/// Whether a statement error came from `_00_client` itself (a server whose
+/// schema predates it, or one that refuses it): the push goes out again
+/// without acks rather than taking the row for rejected.
+bool isClientAckError(String message) => message.contains('_00_client');
 
 // ---- rollback ----------------------------------------------------------------
 

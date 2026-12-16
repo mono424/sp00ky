@@ -257,8 +257,14 @@ class OutboxItem {
 /// process, so the Dart runtime never leaves [TabRole.solo].
 enum TabRole { solo, leader, follower }
 
-/// A debounced update accumulating locally until its flush writes the outbox
-/// row.
+/// A [ClientState.updateBases] entry no server version equals.
+const int noBase = -9223372036854775808;
+
+/// A debounced update accumulating locally until its flush queues it.
+///
+/// Its outbox row is written with the first local apply and rewritten with
+/// every merge, so a restart inside the delay still pushes the patch; the
+/// flush only hands [mutationId] to the drain.
 class PendingWrite {
   const PendingWrite({
     required this.key,
@@ -267,6 +273,7 @@ class PendingWrite {
     required this.data,
     required this.before,
     required this.firstAt,
+    required this.mutationId,
   });
 
   final String key;
@@ -275,6 +282,9 @@ class PendingWrite {
   final Map<String, dynamic> data;
   final Map<String, dynamic>? before;
   final int firstAt;
+
+  /// The id of the outbox row every merge rewrites: the first write's.
+  final String mutationId;
 }
 
 /// A create or delete a channel peer sent, applied here before the server has
@@ -373,6 +383,8 @@ class ClientState {
     required this.versions,
     required this.outbox,
     required this.pendingWrites,
+    this.updateBases = const {},
+    this.clientAcksUnsupported = false,
     this.peerWrites = const {},
     required this.failedCount,
     required this.dirty,
@@ -414,6 +426,15 @@ class ClientState {
   final List<OutboxItem> outbox;
   final Map<String, PendingWrite> pendingWrites;
 
+  /// Per record with writes still pending: the server version the next UPDATE
+  /// of it was built on, as the last acknowledged one left it, or [noBase]
+  /// once that is unknown. See `_settleUpdateVersion` in `push_saga.dart`.
+  final Map<String, int> updateBases;
+
+  /// The server refused `_00_client` (its schema predates it): pushes go out
+  /// without acks for the rest of the session.
+  final bool clientAcksUnsupported;
+
   /// Channel peers' unconfirmed creates and deletes, by record id.
   final Map<String, PeerWrite> peerWrites;
   final int failedCount;
@@ -447,6 +468,8 @@ class ClientState {
     Map<String, int>? versions,
     List<OutboxItem>? outbox,
     Map<String, PendingWrite>? pendingWrites,
+    Map<String, int>? updateBases,
+    bool? clientAcksUnsupported,
     Map<String, PeerWrite>? peerWrites,
     int? failedCount,
     Set<QueryHash>? dirty,
@@ -471,6 +494,9 @@ class ClientState {
         versions: versions ?? this.versions,
         outbox: outbox ?? this.outbox,
         pendingWrites: pendingWrites ?? this.pendingWrites,
+        updateBases: updateBases ?? this.updateBases,
+        clientAcksUnsupported:
+            clientAcksUnsupported ?? this.clientAcksUnsupported,
         peerWrites: peerWrites ?? this.peerWrites,
         failedCount: failedCount ?? this.failedCount,
         dirty: dirty ?? this.dirty,

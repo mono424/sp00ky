@@ -13,7 +13,8 @@ import 'policy.dart';
 /// Transport state changes. A drop invalidates the live query and arms a
 /// resubscribe. The next `connected` restarts LIVE and drains the outbox;
 /// outside the burst cooldown it also drops every remote registration so
-/// `ensureRegistered` rebuilds them behind the `$auth.id` gate.
+/// `ensureRegistered` rebuilds them behind the `$auth.id` gate. Inside it, only
+/// the registrations that gave up while the client was away start over.
 Future<void> connectionChanged(
     Ctx ctx, SagaEnv env, ConnectionState connection) async {
   final state = await ctx(Fx.stateRead((s) => s));
@@ -35,7 +36,25 @@ Future<void> connectionChanged(
     // the last refetch registered are still on the server, but LIVE died with
     // the socket and nothing else restarts it: skipping it here left the
     // client on the membership poll until a reconnect outside the window.
-    await ctx(Fx.stateUpdate(r.patchSync(needsResubscribe: false)));
+    //
+    // A registration that gave up while the client was away is the exception:
+    // it is on no server, and nothing else re-drives it while other sync
+    // rounds succeed, so its query stayed empty until a reconnect outside the
+    // window. It starts over here.
+    final failed = await ctx(Fx.stateRead((s) => [
+          for (final e in s.queries.values)
+            if (e.lifecycle.remote == RemotePhase.failed) e.def.hash
+        ]));
+    await ctx(Fx.stateUpdate(r.compose([
+      r.patchSync(needsResubscribe: false),
+      for (final hash in failed) ...[
+        r.applyLifecycle(hash, const RemoteDroppedEvent()),
+        r.resetRegisterAttempts(hash),
+      ],
+    ])));
+    if (failed.isNotEmpty) {
+      await ctx(Fx.dispatch(const EnsureRegistered(requireAuth: true)));
+    }
   } else {
     await ctx(Fx.stateUpdate(r.compose([
       r.patchSync(needsResubscribe: false, lastReconnectRefetchAt: now),

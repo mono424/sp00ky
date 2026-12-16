@@ -165,10 +165,20 @@ void main() {
       ]);
       // Chained: each statement runs only if the one before it committed.
       String skip(int prev) => 'IF !\$ok$prev { THROW "$batchSkipped" }; ';
+      // An UPDATE also reads the ledger version on either side of it, guarded
+      // for a database without the ledger table, and the last statement
+      // answers every row's block value.
       expect(batch.sql.split(';\n'), [
         'LET \$ok0 = { CREATE ONLY \$id0 SET x = \$d0_x; true }',
-        'LET \$ok1 = { ${skip(0)}UPDATE \$id1 MERGE \$data1; true }',
+        'LET \$ok1 = { ${skip(0)}'
+            "LET \$vk = type::record('_00_version', [\$id1]); "
+            'LET \$vb = IF record::exists(\$vk) { \$vk.version }; '
+            'UPDATE \$id1 MERGE \$data1 RETURN NONE; '
+            '{ ok: true, vb: \$vb, '
+            'va: IF record::exists(\$vk) { \$vk.version }, '
+            'ex: record::exists(\$id1) } }',
         'LET \$ok2 = { ${skip(1)}DELETE \$id2; true }',
+        'RETURN [\$ok0, \$ok1, \$ok2]',
       ]);
       expect(batch.vars['d0_x'], 1);
       expect(batch.vars['data1'], {'y': 2});
@@ -226,6 +236,166 @@ void main() {
       expect(statement(batch.sql, 9),
           'LET \$was9 = (SELECT * FROM ONLY \$id9); IF (\$was9 = NONE) '
           '{ CREATE ONLY \$id9 SET  }');
+    });
+  });
+
+  group('remoteBatch with acks', () {
+    test(
+        'every row records itself, and an in-doubt row skips once its client '
+        'applied it or a later one', () {
+      String id(String n, String client) =>
+          '$pendingTable:1700000000000_000${n}_$client';
+      final a = id('1', 'ca');
+      final b = id('2', 'ca');
+      final c = id('3', 'ca');
+      const legacy = '$pendingTable:m9';
+      PendingMutationRow row(String id, MutationEventType type,
+              String recordId, [Map<String, dynamic>? data]) =>
+          PendingMutationRow(
+            id: id,
+            mutationType: type,
+            recordId: recordId,
+            tableName: 'thing',
+            data: data,
+            createdAt: 0,
+            v: 2,
+          );
+      final batch = remoteBatch([
+        row(a, MutationEventType.update, 'thing:1', {'x': 1}),
+        row(b, MutationEventType.delete, 'thing:2'),
+        row(c, MutationEventType.create, 'thing:3', {'x': 1}),
+        row(legacy, MutationEventType.delete, 'thing:4'),
+      ], inDoubt: {
+        a,
+        b
+      }, acks: true);
+      String skip(int prev) => 'IF !\$ok$prev { THROW "$batchSkipped" }; ';
+      String acked(int i) => "type::record('_00_client', [\$auth.id, \$c$i])";
+      String ack(int i) =>
+          'IF array::len((UPSERT ${acked(i)} SET last = \$m$i, '
+          'at = time::now() RETURN VALUE id)) = 0 { THROW "$ackRefused" }';
+      String inDoubt(int i, String skipped, String run) =>
+          'LET \$last = ${acked(i)}.last; '
+          'IF \$last != NONE AND \$a$i CONTAINS \$last { $skipped } '
+          'ELSE { $run }';
+      expect(batch.sql.split(';\n'), [
+        // In doubt: skipped when the last applied id is it or a later one of
+        // the same client's in-doubt rows.
+        'LET \$ok0 = { ${inDoubt(0, '{ ok: true, applied: true }', ''
+            "LET \$vk = type::record('_00_version', [\$id0]); "
+            'LET \$vb = IF record::exists(\$vk) { \$vk.version }; '
+            'UPDATE \$id0 MERGE \$data0 RETURN NONE; ${ack(0)}; '
+            '{ ok: true, vb: \$vb, '
+            'va: IF record::exists(\$vk) { \$vk.version }, '
+            'ex: record::exists(\$id0) }')} }',
+        'LET \$ok1 = { ${skip(0)}'
+            '${inDoubt(1, 'true', 'DELETE \$id1; ${ack(1)}; true')} }',
+        // Not in doubt: it records itself and runs.
+        'LET \$ok2 = { ${skip(1)}CREATE ONLY \$id2 SET x = \$d2_x; '
+            '${ack(2)}; true }',
+        // A legacy id names no client: no ack.
+        'LET \$ok3 = { ${skip(2)}DELETE \$id3; true }',
+        'RETURN [\$ok0, \$ok1, \$ok2, \$ok3]',
+      ]);
+      expect(batch.vars['a0'], [a, b]);
+      expect(batch.vars['a1'], [b]);
+      expect(batch.vars['c0'], 'ca');
+      expect(batch.vars['m2'], c);
+      expect(batch.vars.containsKey('m3'), isFalse);
+      expect(batch.vars.containsKey('a2'), isFalse);
+    });
+
+    test('an in-doubt row lists only its own client\'s in-doubt ids', () {
+      PendingMutationRow row(String id) => PendingMutationRow(
+            id: id,
+            mutationType: MutationEventType.delete,
+            recordId: 'thing:1',
+            tableName: 'thing',
+            createdAt: 0,
+            v: 2,
+          );
+      const mine = '$pendingTable:1700000000000_0001_ca';
+      const other = '$pendingTable:1700000000000_0002_cb';
+      const later = '$pendingTable:1700000000000_0003_ca';
+      const notInDoubt = '$pendingTable:1700000000000_0004_ca';
+      final batch = remoteBatch(
+          [row(mine), row(other), row(later), row(notInDoubt)],
+          inDoubt: {mine, other, later},
+          acks: true);
+      expect(batch.vars['a0'], [mine, later]);
+      expect(batch.vars['a1'], [other]);
+      expect(batch.vars['a2'], [later]);
+    });
+
+    test('without acks nothing names _00_client', () {
+      final batch = remoteBatch([
+        const PendingMutationRow(
+          id: '$pendingTable:1700000000000_0001_ca',
+          mutationType: MutationEventType.delete,
+          recordId: 'thing:1',
+          tableName: 'thing',
+          createdAt: 0,
+          v: 2,
+        ),
+      ], inDoubt: {
+        '$pendingTable:1700000000000_0001_ca'
+      });
+      expect(batch.sql, isNot(contains('_00_client')));
+      expect(batch.sql.split(';\n').first,
+          'LET \$ok0 = { DELETE \$id0; true }');
+    });
+
+    test('isClientAckError', () {
+      expect(isClientAckError("The table '_00_client' does not exist"), isTrue);
+      expect(ackRefused, 'sp00ky: the server refused the _00_client ack');
+      expect(isClientAckError('An error occurred: $ackRefused'), isTrue);
+      expect(isClientAckError('Database record `thing:1` already exists'),
+          isFalse);
+    });
+  });
+
+  group('updateProbes', () {
+    test('read the last statement per row', () {
+      Map<String, dynamic> probe(int? vb, int? va) => {
+            'ok': true,
+            if (vb != null) 'vb': vb,
+            if (va != null) 'va': va,
+            'ex': vb != null,
+          };
+      const ok = StatementResult.ok(null);
+      final results = [
+        ok,
+        ok,
+        ok,
+        StatementResult.ok([true, probe(1, 2), probe(null, null)]),
+      ];
+      expect(updateProbes(results, 3), [
+        null,
+        const UpdateProbe(before: 1, after: 2, exists: true),
+        const UpdateProbe(exists: false),
+      ]);
+      // No last statement (a cut answer), or an error in it: nothing known.
+      expect(updateProbes(results.sublist(0, 3), 3), [null, null, null]);
+      final failed = [
+        ...results.sublist(0, 3),
+        const StatementResult.err('boom'),
+      ];
+      expect(updateProbes(failed, 3), [null, null, null]);
+    });
+
+    test('a whole float reads as its int, anything else as nothing', () {
+      final probes = updateProbes([
+        const StatementResult.ok(null),
+        const StatementResult.ok(null),
+        const StatementResult.ok([
+          {'vb': 3.0, 'va': 4},
+          {'vb': 'x', 'va': double.nan, 'ex': 'yes'},
+        ]),
+      ], 2);
+      expect(probes, [
+        const UpdateProbe(before: 3, after: 4),
+        const UpdateProbe(),
+      ]);
     });
   });
 

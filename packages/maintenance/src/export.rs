@@ -19,12 +19,24 @@
 //! definitions (fields, permissions) are appended without their rows. A
 //! failure anywhere else still fails the export: an application table is
 //! never left out of a backup.
+//!
+//! The export streams into its file and, for a backup, is gzipped on the way
+//! ([`Encoding::Gzip`]): the unpacked export never touches the disk. Writing
+//! it whole first and packing it after needed both copies at once, about
+//! 24 GB for whitepawn's 3.8 GB backup, and filled the scheduler's disk
+//! (2026-12-15).
 
+use std::fs::File;
+use std::future::IntoFuture;
+use std::io::{BufWriter, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use futures_util::{Stream, StreamExt};
+use surrealdb::method::Backup;
 use surrealdb_rpc::export::{ExcludedTables, TableConfig};
-use tokio::io::AsyncWriteExt as _;
 use tracing::{info, warn};
 
 use crate::db::HttpDb;
@@ -38,15 +50,31 @@ pub fn is_rebuildable(table: &str) -> bool {
     table.starts_with(REBUILDABLE_TABLE_PREFIX)
 }
 
-/// Export the database `db` has selected into `path`.
+/// How an export file is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Encoding {
+    /// SurrealQL as SurrealDB sends it, for a host that imports the file.
+    Plain,
+    /// Gzip (one member), compressed as the export streams in.
+    Gzip,
+}
+
+/// Chunks of an export waiting for the writer thread. SurrealDB's chunks are
+/// small, so this is a few MB at most.
+const WRITE_QUEUE: usize = 64;
+
+/// Export the database `db` has selected into `path`, written as `encoding`.
 ///
 /// Returns the tables whose rows were left out because SurrealDB refused to
 /// export them (empty for a complete export). Their definitions are in the
 /// file.
-pub async fn export_database(db: &HttpDb, path: &Path) -> Result<Vec<String>> {
-    let first = match db.export(path).await {
+pub async fn export_database(db: &HttpDb, path: &Path, encoding: Encoding) -> Result<Vec<String>> {
+    let first = match write_export(db.export(()), path, encoding, &[]).await {
         Ok(()) => return Ok(Vec::new()),
-        Err(e) => anyhow::Error::new(e),
+        // This host could not write the file (a full disk, most likely):
+        // probing SurrealDB's tables cannot help with that.
+        Err(Failure::Sink(e)) => return Err(e),
+        Err(Failure::Source(e)) => e,
     };
     warn!(error = %format!("{first:#}"), "Export failed; probing sp00ky's edge tables for rows SurrealDB refuses to export");
 
@@ -69,7 +97,7 @@ pub async fn export_database(db: &HttpDb, path: &Path) -> Result<Vec<String>> {
          (the SSP writes them again when it registers after a restore)"
     );
 
-    export_without_rows_of(db, path, &refused).await?;
+    export_without_rows_of(db, path, &refused, encoding).await?;
     info!(tables = ?refused, "Export complete without the rows of the refused edge tables");
     Ok(refused)
 }
@@ -77,20 +105,35 @@ pub async fn export_database(db: &HttpDb, path: &Path) -> Result<Vec<String>> {
 /// Export the database into `path` without the rows of `tables`, keeping
 /// their definitions: a restore must still have the tables, with their
 /// permissions, before the SSP writes their edges again.
-pub async fn export_without_rows_of(db: &HttpDb, path: &Path, tables: &[String]) -> Result<()> {
-    db.export(path)
+pub async fn export_without_rows_of(
+    db: &HttpDb,
+    path: &Path,
+    tables: &[String],
+    encoding: Encoding,
+) -> Result<()> {
+    // The definitions first, in memory: a few statements per table. They go
+    // at the end of the same stream, so a gzipped export stays one member.
+    let definitions =
+        collect(only_tables(db.export(()).with_config(), tables.to_vec()).records(false))
+            .await
+            .with_context(|| format!("Failed to export the definitions of {tables:?}"))?;
+    let definitions =
+        String::from_utf8(definitions).context("The table definitions are not UTF-8")?;
+    let export = db
+        .export(())
         .with_config()
         .tables(TableConfig::Exclude(ExcludedTables {
             exclude: tables.to_vec(),
-        }))
-        .await
-        .with_context(|| format!("Export without the rows of {tables:?} failed"))?;
-    let definitions = tempfile::NamedTempFile::new()
-        .context("Failed to create tempfile for table definitions")?;
-    definitions_only(db, definitions.path(), tables.to_vec())
-        .await
-        .with_context(|| format!("Failed to export the definitions of {tables:?}"))?;
-    append(definitions.path(), path).await
+        }));
+    write_export(
+        export,
+        path,
+        encoding,
+        without_import_option(&definitions).as_bytes(),
+    )
+    .await
+    .map_err(Failure::into_error)
+    .with_context(|| format!("Export without the rows of {tables:?} failed"))
 }
 
 /// The edge tables whose own export SurrealDB refuses, in name order.
@@ -104,14 +147,11 @@ async fn refused_rebuildable_tables(db: &HttpDb) -> Result<Vec<String>> {
     let mut candidates = rebuildable_tables(&tables.into_json_value());
     candidates.sort();
 
-    let scratch =
-        tempfile::NamedTempFile::new().context("Failed to create tempfile for the probe")?;
     let mut refused = Vec::new();
     for table in candidates {
-        let probe =
-            only_tables(db.export(scratch.path()).with_config(), vec![table.clone()]).records(true);
-        if let Err(e) = probe.await {
-            warn!(table = %table, error = %e, "SurrealDB refuses to export this table's rows");
+        let probe = only_tables(db.export(()).with_config(), vec![table.clone()]).records(true);
+        if let Err(e) = drain(probe).await {
+            warn!(table = %table, error = %format!("{e:#}"), "SurrealDB refuses to export this table's rows");
             refused.push(table);
         }
     }
@@ -130,19 +170,10 @@ fn rebuildable_tables(tables: &serde_json::Value) -> Vec<String> {
         .collect()
 }
 
-/// The `DEFINE TABLE` / `DEFINE FIELD` / `DEFINE INDEX` statements of
-/// `tables`, without rows or anything database-wide.
-async fn definitions_only(db: &HttpDb, path: &Path, tables: Vec<String>) -> Result<()> {
-    only_tables(db.export(path).with_config(), tables)
-        .records(false)
-        .await?;
-    Ok(())
-}
-
 type ExportWithConfig<'r> = surrealdb::method::Export<
     'r,
     surrealdb::engine::remote::http::Client,
-    std::path::PathBuf,
+    (),
     surrealdb::method::ExportConfig,
 >;
 
@@ -166,25 +197,149 @@ fn only_tables(export: ExportWithConfig<'_>, tables: Vec<String>) -> ExportWithC
         .tables(tables)
 }
 
-/// Append the table definitions at `from` to the export at `to`, without the
-/// `OPTION IMPORT;` their own export opens with: the export already set it,
-/// and `/import` refuses a second one.
-async fn append(from: &Path, to: &Path) -> Result<()> {
-    let definitions = tokio::fs::read_to_string(from)
+/// Why writing an export into its file failed.
+enum Failure {
+    /// SurrealDB refused the export or cut it short.
+    Source(anyhow::Error),
+    /// Writing the file failed: this host's problem, which another export
+    /// cannot fix.
+    Sink(anyhow::Error),
+}
+
+impl Failure {
+    fn into_error(self) -> anyhow::Error {
+        match self {
+            Failure::Source(e) | Failure::Sink(e) => e,
+        }
+    }
+}
+
+/// Stream `export` into `path` as `encoding`, then `tail`.
+async fn write_export<F>(
+    export: F,
+    path: &Path,
+    encoding: Encoding,
+    tail: &[u8],
+) -> Result<(), Failure>
+where
+    F: IntoFuture<Output = surrealdb::Result<Backup>>,
+{
+    let backup = export
         .await
-        .context("Failed to read the table definitions")?;
-    let mut dst = tokio::fs::OpenOptions::new()
-        .append(true)
-        .open(to)
+        .map_err(|e| Failure::Source(anyhow::Error::new(e)))?;
+    write_stream(backup, path, encoding, tail).await
+}
+
+/// Write `chunks` into `path` as `encoding`, then `tail` once every chunk
+/// arrived. Compression and file I/O run on a blocking thread, so the async
+/// side only moves chunks along.
+///
+/// A chunk that is an error means the export was cut short: the file is then
+/// incomplete and the error is the answer, whatever the writer did. When the
+/// writer fails first, the stream is dropped, which closes the export's HTTP
+/// response and ends it on SurrealDB's side too.
+async fn write_stream<S, E>(
+    mut chunks: S,
+    path: &Path,
+    encoding: Encoding,
+    tail: &[u8],
+) -> Result<(), Failure>
+where
+    S: Stream<Item = std::result::Result<Vec<u8>, E>> + Unpin,
+    E: Into<anyhow::Error>,
+{
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(WRITE_QUEUE);
+    let target = path.to_path_buf();
+    let writer = tokio::task::spawn_blocking(move || write_file(&target, encoding, &mut rx));
+
+    let mut source = Ok(());
+    while let Some(chunk) = chunks.next().await {
+        match chunk {
+            Ok(bytes) => {
+                if tx.send(bytes).await.is_err() {
+                    break; // the writer stopped; its own error says why
+                }
+            }
+            Err(e) => {
+                source = Err(e.into());
+                break;
+            }
+        }
+    }
+    drop(chunks);
+    if source.is_ok() && !tail.is_empty() {
+        let _ = tx.send(tail.to_vec()).await;
+    }
+    drop(tx);
+
+    let written = writer
         .await
-        .context("Failed to open the export to append to")?;
-    dst.write_all(without_import_option(&definitions).as_bytes())
-        .await
-        .context("Failed to append the table definitions")?;
-    dst.flush().await.context("Failed to write the export")?;
+        .map_err(|e| Failure::Sink(anyhow::anyhow!("The export writer panicked: {e}")))?;
+    source.map_err(Failure::Source)?;
+    written.map_err(Failure::Sink)
+}
+
+/// The blocking half of [`write_stream`]: everything `rx` delivers, into a
+/// new file at `path`.
+fn write_file(
+    path: &Path,
+    encoding: Encoding,
+    rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
+) -> Result<()> {
+    let file =
+        File::create(path).with_context(|| format!("Failed to create {}", path.display()))?;
+    let buffered = BufWriter::with_capacity(1 << 20, file);
+    match encoding {
+        Encoding::Plain => {
+            let mut out = buffered;
+            while let Some(chunk) = rx.blocking_recv() {
+                out.write_all(&chunk)
+                    .context("Failed to write the export")?;
+            }
+            out.flush().context("Failed to write the export")?;
+        }
+        Encoding::Gzip => {
+            let mut out = GzEncoder::new(buffered, Compression::default());
+            while let Some(chunk) = rx.blocking_recv() {
+                out.write_all(&chunk).context("Failed to gzip the export")?;
+            }
+            out.finish()
+                .context("Failed to finish the gzipped export")?
+                .flush()
+                .context("Failed to write the gzipped export")?;
+        }
+    }
     Ok(())
 }
 
+/// Read an export to its end without keeping it: does SurrealDB finish it?
+async fn drain<F>(export: F) -> Result<()>
+where
+    F: IntoFuture<Output = surrealdb::Result<Backup>>,
+{
+    let mut backup = export.await?;
+    while let Some(chunk) = backup.next().await {
+        chunk?;
+    }
+    Ok(())
+}
+
+/// A small export, whole, in memory.
+async fn collect<F>(export: F) -> Result<Vec<u8>>
+where
+    F: IntoFuture<Output = surrealdb::Result<Backup>>,
+{
+    let mut backup = export.await?;
+    let mut out = Vec::new();
+    while let Some(chunk) = backup.next().await {
+        out.extend_from_slice(&chunk?);
+    }
+    Ok(out)
+}
+
+/// The table definitions of a definitions-only export, ready to follow a full
+/// export: without the `OPTION IMPORT;` their own export opens with, since
+/// the full export already set it and `/import` refuses a second one.
 fn without_import_option(export: &str) -> String {
     let mut out = String::from("\n");
     for line in export.lines().filter(|l| l.trim() != "OPTION IMPORT;") {
@@ -218,6 +373,84 @@ mod tests {
             ]
         );
         assert!(rebuildable_tables(&json!(null)).is_empty());
+    }
+
+    fn chunks(
+        items: Vec<std::result::Result<&'static str, &'static str>>,
+    ) -> impl Stream<Item = std::result::Result<Vec<u8>, anyhow::Error>> + Unpin {
+        futures_util::stream::iter(items.into_iter().map(|item| {
+            item.map(|s| s.as_bytes().to_vec())
+                .map_err(anyhow::Error::msg)
+        }))
+    }
+
+    fn gunzip(path: &Path) -> String {
+        use std::io::Read;
+        // One member: a plain GzDecoder (what a restore uses) reads it all.
+        let mut out = String::new();
+        flate2::read::GzDecoder::new(File::open(path).unwrap())
+            .read_to_string(&mut out)
+            .unwrap();
+        out
+    }
+
+    #[tokio::test]
+    async fn an_export_is_gzipped_as_it_streams_with_its_tail_in_the_same_member() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let stream = chunks(vec![
+            Ok("OPTION IMPORT;\n"),
+            Ok("UPDATE game:a CONTENT {};\n"),
+        ]);
+        let tail = without_import_option("OPTION IMPORT;\nDEFINE TABLE t SCHEMALESS;\n");
+        assert!(
+            write_stream(stream, file.path(), Encoding::Gzip, tail.as_bytes())
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            gunzip(file.path()),
+            "OPTION IMPORT;\nUPDATE game:a CONTENT {};\n\nDEFINE TABLE t SCHEMALESS;\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_plain_export_is_written_as_it_came() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let stream = chunks(vec![Ok("a"), Ok("b")]);
+        assert!(write_stream(stream, file.path(), Encoding::Plain, b"c")
+            .await
+            .is_ok());
+        assert_eq!(std::fs::read_to_string(file.path()).unwrap(), "abc");
+    }
+
+    #[tokio::test]
+    async fn an_export_cut_short_is_a_source_failure_without_its_tail() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let stream = chunks(vec![
+            Ok("a"),
+            Err("error decoding response body"),
+            Ok("never"),
+        ]);
+        match write_stream(stream, file.path(), Encoding::Plain, b"tail").await {
+            Err(Failure::Source(e)) => assert!(e.to_string().contains("decoding"), "{e}"),
+            Err(Failure::Sink(e)) => panic!("a cut export is SurrealDB's failure, got sink: {e}"),
+            Ok(()) => panic!("a cut export must fail"),
+        }
+        assert_eq!(std::fs::read_to_string(file.path()).unwrap(), "a");
+    }
+
+    #[tokio::test]
+    async fn a_file_that_cannot_be_written_is_a_sink_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("no-such-dir").join("export.surql.gz");
+        let stream = chunks(vec![Ok("a"), Ok("b")]);
+        match write_stream(stream, &missing, Encoding::Gzip, &[]).await {
+            Err(Failure::Sink(e)) => {
+                assert!(format!("{e:#}").contains("Failed to create"), "{e:#}")
+            }
+            Err(Failure::Source(e)) => panic!("expected a sink failure, got source: {e}"),
+            Ok(()) => panic!("writing into a missing directory must fail"),
+        }
     }
 
     #[test]

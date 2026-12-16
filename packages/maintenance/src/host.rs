@@ -26,6 +26,14 @@ pub trait MaintenanceHost: Send + Sync + 'static {
     /// SSP eviction; SSP: circuit wipe + re-bootstrap).
     async fn post_restore(&self, dump_path: &Path) -> Result<RestoreOutcome>;
 
+    /// Free disk the host needs beside an unpacked dump of `dump_bytes` for
+    /// its own part of a restore. Checked before the main database is wiped,
+    /// on the disk the dump was unpacked to. Default: none.
+    fn restore_space_needed(&self, dump_bytes: u64) -> u64 {
+        let _ = dump_bytes;
+        0
+    }
+
     /// Terminal status transition after a restore attempt. Only called when
     /// `begin_restore` succeeded (`progress.gate_entered`). The host decides
     /// whether it is safe to serve traffic again given how far the restore got.

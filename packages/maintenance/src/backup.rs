@@ -1,17 +1,14 @@
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use flate2::write::GzEncoder;
-use flate2::Compression;
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
-use std::fs::File;
-use std::io::{BufWriter, Write};
-use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::{mpsc, Mutex, RwLock};
 use tracing::{error, info, warn};
 
 use crate::db::{connect_http, DbConfig};
+use crate::disk;
+use crate::export::Encoding;
 use crate::host::MaintenanceHost;
 use crate::s3::{ensure_bucket, upload_file, BackupConfig};
 
@@ -19,6 +16,9 @@ use crate::s3::{ensure_bucket, upload_file, BackupConfig};
 const RECENT_JOB_LIMIT: usize = 50;
 /// Bounded queue capacity for pending backup jobs.
 const BACKUP_QUEUE_CAPACITY: usize = 64;
+/// Free space a backup asks for when no earlier backup says how big it will
+/// be (the first one after the scheduler started).
+const MIN_BACKUP_FREE_BYTES: u64 = 1 << 30;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -151,6 +151,18 @@ impl BackupRegistry {
         }
     }
 
+    /// Size of the newest completed backup this process took, if any: what
+    /// the next one will need on disk, give or take its growth.
+    pub async fn last_completed_size(&self) -> Option<u64> {
+        self.jobs
+            .read()
+            .await
+            .values()
+            .filter(|s| matches!(s.status, BackupStatus::Completed))
+            .max_by_key(|s| s.finished_at)
+            .and_then(|s| s.size_bytes)
+    }
+
     pub async fn get(&self, id: &str) -> Option<BackupJobState> {
         self.jobs.read().await.get(id).cloned()
     }
@@ -210,7 +222,8 @@ pub async fn run_backup_worker(
         // Serialize with the restore worker — never back up mid-restore.
         let _guard = lock.lock().await;
 
-        match execute_backup(&job, host.as_ref(), &config, &db_config).await {
+        let expected = registry.last_completed_size().await;
+        match execute_backup(&job, host.as_ref(), &config, &db_config, expected).await {
             Ok((size_bytes, snapshot_seq, storage_path)) => {
                 registry
                     .mark_completed(&job.backup_id, size_bytes, snapshot_seq, storage_path.clone())
@@ -238,7 +251,13 @@ async fn execute_backup(
     host: &dyn MaintenanceHost,
     config: &BackupConfig,
     db_config: &DbConfig,
+    expected_bytes: Option<u64>,
 ) -> Result<(u64, Option<u64>, String)> {
+    // 0. Room for the gzipped export, before anything slow starts: a full
+    //    disk used to show only after the whole export had been read.
+    let scratch = disk::scratch_dir();
+    disk::ensure_free(&scratch, space_needed(expected_bytes), "the backup")?;
+
     // 1. Host-specific preparation. The scheduler drains in-memory events into
     //    its replica (keeping snapshot_seq current for SSP bootstrap) and
     //    reports the seq; a standalone SSP has nothing to prepare.
@@ -247,7 +266,10 @@ async fn execute_backup(
         .await
         .context("Host pre-backup step failed")?;
 
-    // 2. Export the MAIN SurrealDB directly over HTTP.
+    // 2. Export the MAIN SurrealDB directly over HTTP, gzipped as it streams
+    //    in. The unpacked export is several times the packed one (about
+    //    20 GB against 3.8 GB on whitepawn) and never touches the disk; the
+    //    file is also never read into RAM whole.
     //
     //    Exporting main is authoritative — whatever the user sees in SurrealDB
     //    is what lands in the backup.
@@ -255,13 +277,14 @@ async fn execute_backup(
     //    Note: SurrealDB's native export does NOT include bucket file contents;
     //    only the `DEFINE BUCKET` statements. Backing up bucket-backed files
     //    requires a separate copy step from the bucket's backing store.
-    let export = tempfile::NamedTempFile::new().context("Failed to create tempfile for export")?;
+    let gz = tempfile::NamedTempFile::new().context("Failed to create tempfile for export")?;
 
     let remote = connect_http(db_config)
         .await
         .context("Failed to connect to main SurrealDB for backup export")?;
-    let rows_left_out = crate::export::export_database(&remote, export.path())
+    let rows_left_out = crate::export::export_database(&remote, gz.path(), Encoding::Gzip)
         .await
+        .map_err(|e| disk::explain(e, &scratch))
         .context("Failed to export main SurrealDB")?;
     if !rows_left_out.is_empty() {
         warn!(
@@ -270,22 +293,14 @@ async fn execute_backup(
             "Backup holds these edge tables without their rows: SurrealDB refuses to export them"
         );
     }
-
-    // 3. Gzip file to file. A large project's export is several GB, more than
-    //    the host's memory limit, so it must never be read into RAM whole.
-    let gz = tempfile::NamedTempFile::new().context("Failed to create tempfile for gzip")?;
-    let (src, dst) = (export.path().to_path_buf(), gz.path().to_path_buf());
-    tokio::task::spawn_blocking(move || gzip_file(&src, &dst))
-        .await
-        .context("Gzip task panicked")??;
-    drop(export); // free the larger file's disk before the upload
+    drop(remote);
     let size_bytes = gz
         .as_file()
         .metadata()
         .context("Failed to stat gzipped export")?
         .len();
 
-    // 4. Upload to S3, one part at a time.
+    // 3. Upload to S3, one part at a time.
     ensure_bucket(config).await;
     let bucket = config.get_bucket().context("Failed to build S3 bucket client")?;
     let storage_path = format!("{}/{}.surql.gz", job.project_slug, job.backup_id);
@@ -296,15 +311,48 @@ async fn execute_backup(
     Ok((size_bytes, snapshot_seq, storage_path))
 }
 
-fn gzip_file(src: &Path, dst: &Path) -> Result<()> {
-    let mut input = File::open(src).context("Failed to open exported file")?;
-    let output = File::create(dst).context("Failed to create gzip file")?;
-    let mut encoder = GzEncoder::new(BufWriter::new(output), Compression::default());
-    std::io::copy(&mut input, &mut encoder).context("Failed to gzip export")?;
-    encoder
-        .finish()
-        .context("Failed to finalize gzip")?
-        .flush()
-        .context("Failed to write gzip file")?;
-    Ok(())
+/// Free space to ask for before a backup: the last one's size and a quarter
+/// for growth, or a floor when no backup ran since the process started.
+fn space_needed(expected_bytes: Option<u64>) -> u64 {
+    expected_bytes
+        .map(|b| b.saturating_add(b / 4))
+        .unwrap_or(0)
+        .max(MIN_BACKUP_FREE_BYTES)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_backup_asks_for_the_last_ones_size_and_a_quarter() {
+        assert_eq!(space_needed(Some(4_000_000_000)), 5_000_000_000);
+        assert_eq!(space_needed(None), MIN_BACKUP_FREE_BYTES);
+        assert_eq!(
+            space_needed(Some(10)),
+            MIN_BACKUP_FREE_BYTES,
+            "never below the floor"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_expected_size_is_the_newest_completed_backups() {
+        let reg = BackupRegistry::new();
+        assert_eq!(reg.last_completed_size().await, None);
+        reg.enqueue("a".into(), "p".into()).await;
+        reg.mark_completed("a", 100, None, "p/a.surql.gz".into())
+            .await;
+        reg.enqueue("b".into(), "p".into()).await;
+        reg.mark_failed("b", "No space left on device".into()).await;
+        assert_eq!(
+            reg.last_completed_size().await,
+            Some(100),
+            "a failed one says nothing"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        reg.enqueue("c".into(), "p".into()).await;
+        reg.mark_completed("c", 120, None, "p/c.surql.gz".into())
+            .await;
+        assert_eq!(reg.last_completed_size().await, Some(120));
+    }
 }

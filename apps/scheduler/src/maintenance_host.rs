@@ -86,6 +86,13 @@ impl MaintenanceHost for SchedulerHost {
         Ok(())
     }
 
+    /// The replica imports the dump on the same disk. whitepawn's replica
+    /// volume is about half its unpacked dump (10.9 GB against roughly
+    /// 20 GB), and resetting the old replica frees its space on top.
+    fn restore_space_needed(&self, dump_bytes: u64) -> u64 {
+        dump_bytes / 2
+    }
+
     /// The worker already wiped and re-imported the main DB. Bring every piece
     /// of scheduler state in line with it: replica, seq counter, WAL, event
     /// buffer, and the SSP pool.

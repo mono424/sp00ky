@@ -137,7 +137,7 @@ SurrealDB 4.0.1 can leave rows in a table that it still reads but refuses to exp
 
 ### Disk space
 
-The scheduler gzips the export as SurrealDB sends it, so a backup needs room on the scheduler's disk for the packed file only, about the size of the last backup (the unpacked export is several times bigger and never touches the disk). Before it starts, it checks for the last backup's size plus a quarter free, and fails at once with the disk and its free space in the error when that is missing.
+The scheduler gzips the export as SurrealDB sends it, so a backup needs room on the scheduler's disk for little more than the packed file, about the size of the last backup (the unpacked export is several times bigger and is never on the disk whole). The export is still read at full speed: it goes through small spool files that are packed and deleted right behind it, so SurrealDB never holds an export open longer than it takes to send it. Before it starts, the backup checks for the last backup's size and half again free, and fails at once with the disk and its free space in the error when that is missing.
 
 A restore unpacks the backup as it downloads. Before the database is wiped it checks that the disk has room for the scheduler's own copy as well (about half the unpacked dump), so a full disk stops a restore while nothing has changed yet.
 

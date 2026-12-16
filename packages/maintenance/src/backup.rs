@@ -267,9 +267,10 @@ async fn execute_backup(
         .context("Host pre-backup step failed")?;
 
     // 2. Export the MAIN SurrealDB directly over HTTP, gzipped as it streams
-    //    in. The unpacked export is several times the packed one (about
-    //    20 GB against 3.8 GB on whitepawn) and never touches the disk; the
-    //    file is also never read into RAM whole.
+    //    in behind a small spool (export.rs says why the reader never waits
+    //    on the compressor). The unpacked export is several times the packed
+    //    one (about 20 GB against 3.8 GB on whitepawn) and is never on the
+    //    disk whole; the file is also never read into RAM whole.
     //
     //    Exporting main is authoritative — whatever the user sees in SurrealDB
     //    is what lands in the backup.
@@ -311,11 +312,12 @@ async fn execute_backup(
     Ok((size_bytes, snapshot_seq, storage_path))
 }
 
-/// Free space to ask for before a backup: the last one's size and a quarter
-/// for growth, or a floor when no backup ran since the process started.
+/// Free space to ask for before a backup: the last one's size and half again,
+/// for growth and the spool segments the compressor has not reached yet, or a
+/// floor when no backup ran since the process started.
 fn space_needed(expected_bytes: Option<u64>) -> u64 {
     expected_bytes
-        .map(|b| b.saturating_add(b / 4))
+        .map(|b| b.saturating_add(b / 2))
         .unwrap_or(0)
         .max(MIN_BACKUP_FREE_BYTES)
 }
@@ -325,8 +327,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_backup_asks_for_the_last_ones_size_and_a_quarter() {
-        assert_eq!(space_needed(Some(4_000_000_000)), 5_000_000_000);
+    fn a_backup_asks_for_the_last_ones_size_and_half_again() {
+        assert_eq!(space_needed(Some(4_000_000_000)), 6_000_000_000);
         assert_eq!(space_needed(None), MIN_BACKUP_FREE_BYTES);
         assert_eq!(
             space_needed(Some(10)),

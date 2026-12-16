@@ -266,7 +266,14 @@ describe('drain: an acked UPDATE settles the version the client holds', () => {
     rows: PendingMutationRow[],
     local: number,
     probes: Array<Record<string, unknown>>,
-    opts: { role?: ClientState['tabRole']; extra?: Parameters<typeof buildState>[1]; inDoubt?: boolean; state?: ClientState } = {}
+    opts: {
+      role?: ClientState['tabRole'];
+      extra?: Parameters<typeof buildState>[1];
+      inDoubt?: boolean;
+      state?: ClientState;
+      /** The stored row instead of one at `local`; null: not stored. */
+      localRow?: Record<string, unknown> | null;
+    } = {}
   ) {
     let localRv = local;
     const merged: number[] = [];
@@ -287,6 +294,7 @@ describe('drain: an acked UPDATE settles the version the client holds', () => {
           if (e.sql === 'SELECT * FROM ONLY $id') {
             expect(e.vars.id).toEqual(thing1);
             reads.push(localRv);
+            if (opts.localRow !== undefined) return opts.localRow === null ? [] : [opts.localRow];
             return [{ id: thing1, a: 1, _00_rv: localRv }];
           }
           return [];
@@ -355,6 +363,25 @@ describe('drain: an acked UPDATE settles the version the client holds', () => {
     const there = await pushProbed([update(1, 1)], 2, [{ vb: 1, va: 1, ex: true }]);
     expect(there.out.state.versions.get('thing:1')).toBe(1);
     expect(there.localRv).toBe(1);
+  });
+
+  it('reads a row the client does not store, or stores without a version, as no version to correct', async () => {
+    // Not stored: nothing to reset, the held version still goes.
+    const gone = await pushProbed([update(1, 2)], 3, [{ ex: false }], { localRow: null });
+    expect(gone.out.state.versions.has('thing:1')).toBe(false);
+    expect(gone.merged).toEqual([]);
+    // Stored without `_00_rv`: read as 0, nothing above the server's to lower.
+    const bare = await pushProbed([update(1, 1)], 2, [{ vb: 1, va: 1, ex: true }], { localRow: { id: thing1, a: 1 } });
+    expect(bare.out.state.versions.get('thing:1')).toBe(1);
+    expect(bare.merged).toEqual([]);
+  });
+
+  it('an UPDATE whose stored row records no base leaves the guess as it is', async () => {
+    const noBase = pendingRow(1, 'update', { recordId: 'thing:1', data: { a: 1 }, beforeRecord: { id: 'thing:1', a: 0 } });
+    const { out, merged, fetched } = await pushProbed([noBase], 2, [{ vb: 5, va: 6, ex: true }]);
+    expect(out.state.versions.get('thing:1')).toBe(2);
+    expect(merged).toEqual([]);
+    expect(fetched).toBe(0);
   });
 
   it('the next update is judged against what the last one left, across drains', async () => {

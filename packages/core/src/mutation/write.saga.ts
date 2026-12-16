@@ -231,10 +231,11 @@ export function* flushWrite(env: SagaEnv, key: string): Saga<void> {
  * mirrored patch out of `_00_pending_writes` in its outbox tx.
  */
 function* flushPendingFor(env: SagaEnv, recordId: string, pick: (w: PendingWrite) => boolean): Saga<void> {
+  // Oldest first; the sort is stable, so ties keep Map (first-apply) order.
   const due = (yield fx.state.read((s) =>
     [...s.pendingWrites.values()]
       .filter((w) => w.recordId === recordId && pick(w))
-      .sort((a, b) => a.firstAt - b.firstAt || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+      .sort((a, b) => a.firstAt - b.firstAt)
       .map((w) => w.key)
   )) as string[];
   for (const key of due) {

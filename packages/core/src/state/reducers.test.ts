@@ -255,6 +255,13 @@ describe('outbox', () => {
     expect(R.setUpdateBase('thing:9', null)(s0)).toBe(s0);
     expect(R.clearBucketState()(s2).updateBases.size).toBe(0);
   });
+  it('client acks: marking them unsupported once, again is the same state', () => {
+    const s0 = buildState([]);
+    const s1 = R.markClientAcksUnsupported()(s0);
+    expect(s1.clientAcksUnsupported).toBe(true);
+    expect(R.markClientAcksUnsupported()(s1)).toBe(s1);
+  });
+
   it('setFailedCount', () => {
     const s0 = buildState();
     const s1 = R.setFailedCount(2)(s0);

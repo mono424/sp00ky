@@ -297,15 +297,14 @@ function* settleUpdateVersion(row: PendingMutationRow, probe: UpdateProbe, inDou
     return false;
   }
   const stored = row.beforeRecord?._00_rv;
-  const base = known ?? (typeof stored === 'number' && Number.isFinite(stored) ? Math.trunc(stored) : undefined);
+  const base = known ?? (Number.isInteger(stored) ? (stored as number) : undefined);
   yield setBase(after);
   if (base !== undefined && base !== before) {
     yield* dropGuess(id);
     return true;
   }
   if (base === undefined || pending) return false;
-  const local = yield* readLocalRow(id);
-  const localRv = local ? (typeof local._00_rv === 'number' ? local._00_rv : 0) : null;
+  const localRv = yield* readLocalRv(id);
   const [held, role] = (yield fx.state.read((s) => [s.versions.get(id), s.tabRole])) as [number | undefined, ClientState['tabRole']];
   if (localRv !== null && localRv > after) yield* setLocalRv(id, after);
   if (held !== undefined && held > after) yield fx.state.update(R.setVersions([[id, after]]));
@@ -318,18 +317,19 @@ function* settleUpdateVersion(row: PendingMutationRow, probe: UpdateProbe, inDou
  * to 0, drop the held version, and have a leader's followers drop theirs.
  */
 function* dropGuess(id: string): Saga<void> {
-  const local = yield* readLocalRow(id);
-  const localRv = local ? (typeof local._00_rv === 'number' ? local._00_rv : 0) : null;
+  const localRv = yield* readLocalRv(id);
   if (localRv !== null && localRv !== 0) yield* setLocalRv(id, 0);
   const role = (yield fx.state.read((s) => s.tabRole)) as ClientState['tabRole'];
   yield fx.state.update(R.deleteVersions([id]));
   if (role === 'leader') yield fx.emit({ type: 'tabs:broadcast', message: { type: 'version-settled', recordId: id, version: null } });
 }
 
-function* readLocalRow(id: string): Saga<Record<string, unknown> | null> {
-  const res = (yield fx.local.query('SELECT * FROM ONLY $id', { id: parseRecordIdString(id) })) as unknown[];
-  const row = Array.isArray(res) ? res[0] : null;
-  return row && typeof row === 'object' && !Array.isArray(row) ? (row as Record<string, unknown>) : null;
+/** The stored row's `_00_rv` (0 when it carries none), or null when the row is not stored. */
+function* readLocalRv(id: string): Saga<number | null> {
+  const res = (yield fx.local.query('SELECT * FROM ONLY $id', { id: parseRecordIdString(id) })) as Array<{ _00_rv?: unknown } | null | undefined>;
+  const row = res[0];
+  if (!row) return null;
+  return typeof row._00_rv === 'number' ? row._00_rv : 0;
 }
 
 /** Correct the stored row's `_00_rv`; a failure is logged, the push already stands. */

@@ -407,9 +407,13 @@ async fn execute_restore(
     }
     let dump_path = tmp.path().to_path_buf();
 
-    // 2. Room for the host's own copy, checked while nothing is wiped yet: a
-    //    restore that runs out of disk halfway leaves the main database
-    //    restored and the host's state behind it.
+    // 2. Serialize with the backup worker — only one DB-mutating op at a time.
+    let _guard = lock.lock().await;
+
+    // 3. Room for the host's own copy, checked under the lock (a backup cannot
+    //    take the space after this) and while nothing is wiped yet: a restore
+    //    that runs out of disk halfway leaves the main database restored and
+    //    the host's state behind it.
     let dump_bytes = tmp
         .as_file()
         .metadata()
@@ -420,9 +424,6 @@ async fn execute_restore(
         host.restore_space_needed(dump_bytes),
         "the host's copy of the restored database",
     )?;
-
-    // 3. Serialize with the backup worker — only one DB-mutating op at a time.
-    let _guard = lock.lock().await;
 
     // 4. Host gate: refuse unless restorable, block ingest while restoring.
     host.begin_restore()

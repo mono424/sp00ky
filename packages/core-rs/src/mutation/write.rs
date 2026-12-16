@@ -29,8 +29,8 @@ pub struct WriteInput {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct WriteResult {
-    /// The outbox row's id; empty for a debounced update (its row is written
-    /// on flush).
+    /// The outbox row's id; empty for a debounced update (it is queued on
+    /// flush).
     pub mutation_id: String,
     /// The row as the local store holds it after the write; `None` for a
     /// delete.
@@ -87,9 +87,19 @@ pub async fn write(ctx: &Ctx, env: &SagaEnv, input: WriteInput) -> Result<WriteR
         .transpose()?;
     if input.kind == MutationEventType::Update {
         if let Some(key) = debounce_key(&input) {
-            return debounced_update(ctx, &input, key, &table, params.unwrap_or_default()).await;
+            let params = params.unwrap_or_default();
+            // A pending write under another key that sets one of these fields
+            // goes first, or its older value would land after this one.
+            flush_pending_for(ctx, env, &input.record_id, |w| {
+                w.key != key && w.data.keys().any(|f| params.contains_key(f))
+            })
+            .await?;
+            return debounced_update(ctx, &input, key, &table, params).await;
         }
     }
+    // Every pending debounced write of this row goes first: flushed later, it
+    // would overwrite this write on the server with the older value.
+    flush_pending_for(ctx, env, &input.record_id, |_| true).await?;
     let mutation_id = ctx.id(IdScope::Mutation)?;
     let now = ctx.now()?;
     let before = if input.kind == MutationEventType::Create {
@@ -192,7 +202,10 @@ pub async fn write(ctx: &Ctx, env: &SagaEnv, input: WriteInput) -> Result<WriteR
     })
 }
 
-/// Apply locally now, remember the merged patch, write the outbox row on flush.
+/// Apply locally now and remember the merged patch. Its outbox row is written
+/// in the same transaction as the local apply (and rewritten with every
+/// merge), so a restart inside the delay loses nothing: boot loads the row like
+/// any other. The flush only queues it.
 async fn debounced_update(
     ctx: &Ctx,
     input: &WriteInput,
@@ -200,21 +213,31 @@ async fn debounced_update(
     table: &str,
     params: Object,
 ) -> Result<WriteResult> {
-    let existing = ctx.read(|s| {
-        s.pending_writes
-            .get(&key)
-            .map(|w| (w.before.clone(), w.first_at))
-    })?;
+    let existing = ctx.read(|s| s.pending_writes.get(&key).cloned())?;
     let now = ctx.now()?;
     // A merged write never re-reads the before row: the first one wins.
-    let (before, first_at) = match existing {
-        Some((before, first_at)) => (before, first_at),
-        None => (ctx.local_get(table, &input.record_id)?, now),
+    let (before, first_at, mutation_id, mut data) = match existing {
+        Some(w) => (w.before, w.first_at, w.mutation_id, w.data),
+        None => (
+            ctx.local_get(table, &input.record_id)?,
+            now,
+            ctx.id(IdScope::Mutation)?,
+            Object::new(),
+        ),
     };
-    ctx.local_tx(
-        plan_local_only_update_tx(table, &input.record_id, params.clone()),
-        None,
-    )?;
+    for (k, v) in &params {
+        data.insert(k.clone(), v.clone());
+    }
+    let mut ops = plan_local_only_update_tx(table, &input.record_id, params.clone());
+    ops.extend(plan_deferred_outbox_row_tx(&WritePlanInput {
+        record_id: input.record_id.clone(),
+        mutation_id: mutation_id.clone(),
+        table: table.to_string(),
+        data: Some(data),
+        before: before.clone(),
+        now: first_at,
+    }));
+    ctx.local_tx(ops, None)?;
     let record = ctx.local_get(table, &input.record_id)?;
     ctx.update(|s| {
         r::merge_pending_write(
@@ -226,6 +249,7 @@ async fn debounced_update(
                 data: params,
                 before,
                 first_at,
+                mutation_id,
             },
         )
     })?;
@@ -259,30 +283,19 @@ async fn debounced_update(
     })
 }
 
-/// Timer target: turn the accumulated patch into one outbox row and drain.
+/// Timer target: queue the accumulated patch (its outbox row is already
+/// written) and drain.
 pub async fn flush_write(ctx: &Ctx, _env: &SagaEnv, key: &str) -> Result<()> {
     let Some(pending) = ctx.read(|s| s.pending_writes.get(key).cloned())? else {
         return Ok(());
     };
     ctx.update(|s| r::clear_pending_write(s, key))?;
-    let mutation_id = ctx.id(IdScope::Mutation)?;
     let now = ctx.now()?;
-    ctx.local_tx(
-        plan_deferred_outbox_row_tx(&WritePlanInput {
-            record_id: pending.record_id.clone(),
-            mutation_id: mutation_id.clone(),
-            table: pending.table.clone(),
-            data: Some(pending.data.clone()),
-            before: pending.before.clone(),
-            now,
-        }),
-        None,
-    )?;
     ctx.update(|s| {
         r::outbox_push(
             s,
             OutboxItem {
-                id: mutation_id.clone(),
+                id: pending.mutation_id.clone(),
                 kind: MutationEventType::Update,
                 record_id: pending.record_id.clone(),
                 table: pending.table.clone(),
@@ -295,13 +308,36 @@ pub async fn flush_write(ctx: &Ctx, _env: &SagaEnv, key: &str) -> Result<()> {
     })?;
     ctx.emit(OutEvent::MutationEmitted(MutationEvent {
         kind: MutationEventType::Update,
-        mutation_id,
+        mutation_id: pending.mutation_id,
         record_id: pending.record_id,
         data: Some(pending.data),
         record: None,
         created_at: now,
     }))?;
     ctx.dispatch(RuntimeEvent::Drain)?;
+    Ok(())
+}
+
+/// Flush, in mint order, the pending debounced writes of `record_id` that
+/// `pick` selects, ahead of a write that must not overtake them.
+async fn flush_pending_for(
+    ctx: &Ctx,
+    env: &SagaEnv,
+    record_id: &str,
+    pick: impl Fn(&PendingWrite) -> bool,
+) -> Result<()> {
+    let mut due: Vec<(String, String)> = ctx.read(|s| {
+        s.pending_writes
+            .values()
+            .filter(|w| w.record_id == record_id && pick(w))
+            .map(|w| (w.mutation_id.clone(), w.key.clone()))
+            .collect()
+    })?;
+    due.sort();
+    for (_, key) in due {
+        ctx.timer_clear(&format!("debounce:{key}"))?;
+        flush_write(ctx, env, &key).await?;
+    }
     Ok(())
 }
 
@@ -677,10 +713,15 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(first.mutation_id, "");
-            // The outbox row is written on flush, not now.
+            // The outbox row is written now, with the local apply, but only
+            // queued on flush.
             assert!(rig.state().outbox.is_empty());
             let key = rig.state().pending_writes.keys().next().cloned().unwrap();
             assert_eq!(key, "thing:1::title");
+            let id = rig.state().pending_writes[&key].mutation_id.clone();
+            let doc = rig.local.row(PENDING_TABLE, &id).unwrap();
+            assert_eq!(doc["data"], Value::Object(row(json!({"title": "a"}))));
+            assert_eq!(rig.log.count("local.tx"), 1);
             assert_eq!(rig.timers.delay(&format!("debounce:{key}")), Some(300));
             assert_eq!(rig.state().versions.get("thing:1"), Some(&2));
 
@@ -730,6 +771,13 @@ mod tests {
                 Value::from("original")
             );
             assert_eq!(pending.data["title"], Value::from("b"));
+            // The merge rewrote the one outbox row in place.
+            let doc = rig.local.row(PENDING_TABLE, &pending.mutation_id).unwrap();
+            assert_eq!(doc["data"], Value::Object(row(json!({"title": "b"}))));
+            assert_eq!(
+                doc["beforeRecord"],
+                Value::Object(row(json!({"id": "thing:1", "title": "original"})))
+            );
             // The only read is the post-write read-back: a merged write never
             // re-reads the before row, which is what keeps the original.
             let names = rig.log.names();
@@ -741,38 +789,142 @@ mod tests {
         .await;
     }
 
+    fn by_record() -> Option<UpdateOptions> {
+        Some(UpdateOptions {
+            debounced: Some(DebounceOptions {
+                key: DebounceKey::RecordId,
+                delay_ms: None,
+            }),
+        })
+    }
+
     #[tokio::test]
-    async fn flush_writes_exactly_one_outbox_row_and_drains() {
+    async fn flush_queues_the_written_row_without_another_tx_and_drains() {
         run_local(async {
-            let mut state = ClientState::empty("tab");
-            r::merge_pending_write(
-                &mut state,
-                PendingWrite {
-                    key: "k".into(),
-                    table: "thing".into(),
-                    record_id: "thing:1".into(),
-                    data: row(json!({"title": "final"})),
-                    before: Some(row(json!({"title": "original"}))),
-                    first_at: 1,
-                },
+            let (rig, _) = new_rig(test_env(), ClientState::empty("tab"));
+            rig.local.seed(
+                "thing",
+                "thing:1",
+                row(json!({"id": "thing:1", "title": "original"})),
             );
-            let (rig, _) = new_rig(test_env(), state);
-            rig.run(|ctx| async move { flush_write(&ctx, &test_env(), "k").await })
+            run_write(&rig, update("thing:1", json!({"title": "a"}), by_record()))
+                .await
+                .unwrap();
+            run_write(
+                &rig,
+                update("thing:1", json!({"title": "final"}), by_record()),
+            )
+            .await
+            .unwrap();
+            let id = rig.state().pending_writes["thing:1"].mutation_id.clone();
+            rig.log.clear();
+            rig.run(|ctx| async move { flush_write(&ctx, &test_env(), "thing:1").await })
                 .await
                 .unwrap();
             let st = rig.state();
             assert!(st.pending_writes.is_empty());
-            let txs = rig.log.named("local.tx");
-            assert_eq!(txs.len(), 1);
-            let doc = rig.local.row(PENDING_TABLE, &st.outbox[0].id).unwrap();
-            assert_eq!(doc["data"], Value::Object(row(json!({"title": "final"}))));
-            assert_eq!(
-                doc["beforeRecord"],
-                Value::Object(row(json!({"title": "original"})))
-            );
+            assert_eq!(rig.log.count("local.tx"), 0);
             assert_eq!(st.outbox.len(), 1);
+            assert_eq!(st.outbox[0].id, id);
             assert_eq!(st.outbox[0].kind, MutationEventType::Update);
+            let doc = rig.local.row(PENDING_TABLE, &id).unwrap();
+            assert_eq!(doc["data"], Value::Object(row(json!({"title": "final"}))));
             assert!(drained(&rig).await);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_debounced_write_survives_a_restart_inside_the_delay() {
+        run_local(async {
+            let (rig, _) = new_rig(test_env(), ClientState::empty("tab"));
+            rig.local.seed(
+                "thing",
+                "thing:1",
+                row(json!({"id": "thing:1", "title": "original"})),
+            );
+            run_write(
+                &rig,
+                update("thing:1", json!({"title": "typed"}), by_record()),
+            )
+            .await
+            .unwrap();
+            // A restart drops the in-memory pending write and its timer; boot
+            // loads the outbox table.
+            let (booted, _) = new_rig(test_env(), ClientState::empty("tab"));
+            let written = rig.local.tables.borrow()[PENDING_TABLE].clone();
+            for (id, doc) in written {
+                booted.local.seed(PENDING_TABLE, &id, doc);
+            }
+            booted
+                .run(|ctx| async move {
+                    crate::mutation::push::load_outbox(&ctx, &test_env()).await
+                })
+                .await
+                .unwrap();
+            let st = booted.state();
+            assert_eq!(st.outbox.len(), 1);
+            assert_eq!(st.outbox[0].record_id, "thing:1");
+            assert_eq!(st.outbox[0].kind, MutationEventType::Update);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_plain_write_flushes_the_rows_pending_debounced_writes_first() {
+        run_local(async {
+            let (rig, _) = new_rig(test_env(), ClientState::empty("tab"));
+            rig.local.seed(
+                "thing",
+                "thing:1",
+                row(json!({"id": "thing:1", "title": "original"})),
+            );
+            run_write(
+                &rig,
+                update("thing:1", json!({"title": "debounced"}), by_record()),
+            )
+            .await
+            .unwrap();
+            let debounced = rig.state().pending_writes["thing:1"].mutation_id.clone();
+            let plain = run_write(&rig, update("thing:1", json!({"title": "plain"}), None))
+                .await
+                .unwrap();
+            let st = rig.state();
+            assert!(st.pending_writes.is_empty());
+            assert!(!rig.timers.has("debounce:thing:1"));
+            let order: Vec<&str> = st.outbox.iter().map(|o| o.id.as_str()).collect();
+            assert_eq!(order, vec![debounced.as_str(), plain.mutation_id.as_str()]);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_overlapping_debounced_write_under_another_key_flushes_the_older_one() {
+        run_local(async {
+            let (rig, _) = new_rig(test_env(), ClientState::empty("tab"));
+            rig.local.seed(
+                "thing",
+                "thing:1",
+                row(json!({"id": "thing:1", "title": "original"})),
+            );
+            // Keyed by record id, then by field set: both set `title`.
+            run_write(&rig, update("thing:1", json!({"title": "a"}), by_record()))
+                .await
+                .unwrap();
+            run_write(
+                &rig,
+                update(
+                    "thing:1",
+                    json!({"title": "b"}),
+                    Some(UpdateOptions::debounced()),
+                ),
+            )
+            .await
+            .unwrap();
+            let st = rig.state();
+            assert_eq!(st.outbox.len(), 1);
+            assert!(!st.pending_writes.contains_key("thing:1"));
+            assert!(st.pending_writes.contains_key("thing:1::title"));
         })
         .await;
     }

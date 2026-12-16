@@ -464,6 +464,7 @@ pub fn clear_bucket_state(s: &mut ClientState) {
     s.versions.clear();
     s.outbox.clear();
     s.pending_writes.clear();
+    s.update_bases.clear();
     s.peer_writes.clear();
     s.dirty.clear();
     s.membership_dirty.clear();

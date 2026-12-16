@@ -59,6 +59,18 @@ pub async fn connection_changed(ctx: &Ctx, env: &SagaEnv, state: ConnectionState
         // died with the socket and nothing else restarts it: skipping it here
         // left the client on the membership poll until a reconnect outside the
         // window.
+        //
+        // A registration that gave up while the client was away is the
+        // exception: it is on no server, and nothing else re-drives it while
+        // other sync rounds succeed, so its query stayed empty until a
+        // reconnect outside the window. It starts over here.
+        let failed: Vec<QueryHash> = ctx.read(|s| {
+            s.queries
+                .values()
+                .filter(|e| e.lifecycle.remote == RemotePhase::Failed)
+                .map(|e| e.def.hash.clone())
+                .collect()
+        })?;
         ctx.update(|s| {
             r::patch_sync(
                 s,
@@ -66,8 +78,18 @@ pub async fn connection_changed(ctx: &Ctx, env: &SagaEnv, state: ConnectionState
                     needs_resubscribe: Some(false),
                     ..Default::default()
                 },
-            )
+            );
+            for hash in &failed {
+                r::apply_lifecycle(s, hash, LifecycleEvent::RemoteDropped);
+                r::reset_register_attempts(s, hash);
+            }
         })?;
+        if !failed.is_empty() {
+            ctx.dispatch(RuntimeEvent::EnsureRegistered {
+                require_auth: true,
+                attempt: 0,
+            })?;
+        }
     } else {
         ctx.update(|s| {
             r::patch_sync(

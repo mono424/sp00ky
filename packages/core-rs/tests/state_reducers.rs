@@ -362,6 +362,7 @@ fn pending_writes_merge_per_key_and_clear() {
             data: row(json!({"a": 1})),
             before: Some(row(json!({"a": 0}))),
             first_at: 1,
+            mutation_id: "m1".into(),
         },
     );
     r::merge_pending_write(
@@ -373,12 +374,15 @@ fn pending_writes_merge_per_key_and_clear() {
             data: row(json!({"b": 2})),
             before: None,
             first_at: 9,
+            mutation_id: "m9".into(),
         },
     );
     let merged = &s.pending_writes["k"];
     assert_eq!(merged.data, row(json!({"a": 1, "b": 2})));
     assert_eq!(merged.before, Some(row(json!({"a": 0}))));
     assert_eq!(merged.first_at, 1);
+    // The first write's outbox row is the one every merge rewrites.
+    assert_eq!(merged.mutation_id, "m1");
     r::clear_pending_write(&mut s, "k");
     assert!(s.pending_writes.is_empty());
     no_op(&s, |s| r::clear_pending_write(s, "k"));

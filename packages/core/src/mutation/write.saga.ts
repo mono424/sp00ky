@@ -59,7 +59,8 @@ const flushOnHide = (input: WriteInput): boolean => {
  * transaction that writes the row AND its outbox entry, publish the outbox
  * item (which puts the id into the overlay and dirties the table's queries),
  * feed the circuit, and start a drain. A debounced update applies locally at
- * once but accumulates into one outbox row written on flush.
+ * once but accumulates into one outbox row written on flush; a later write of
+ * the same row flushes it first (`flushPendingFor`).
  */
 export function* write(env: SagaEnv, input: WriteInput): Saga<WriteResult> {
   const table = extractTablePart(input.recordId);
@@ -68,7 +69,16 @@ export function* write(env: SagaEnv, input: WriteInput): Saga<WriteResult> {
   const rid = parseRecordIdString(input.recordId);
   const params = input.data ? parseParams(columns as never, input.data) : undefined;
   const key = input.kind === 'update' ? debounceKey(input) : null;
-  if (key !== null) return yield* debouncedUpdate(input, key, rid, table, params ?? {});
+  if (key !== null) {
+    const patch = params ?? {};
+    // A pending write under another key that sets one of these fields goes
+    // first, or its older value would land after this one.
+    yield* flushPendingFor(env, input.recordId, (w) => w.key !== key && Object.keys(w.data).some((f) => Object.prototype.hasOwnProperty.call(patch, f)));
+    return yield* debouncedUpdate(input, key, rid, table, patch);
+  }
+  // Every pending debounced write of this row goes first: flushed later, it
+  // would overwrite this write on the server with the older value.
+  yield* flushPendingFor(env, input.recordId, () => true);
   const mutationId = (yield fx.id('mutation')) as string;
   const now = (yield fx.now()) as number;
   let before: Record<string, unknown> | null = null;
@@ -165,11 +175,22 @@ function* debouncedUpdate(
   return { mutationId: '', record };
 }
 
-/** Timer target: turn the accumulated patch into one outbox row and drain. */
+/**
+ * Timer target: turn the accumulated patch into one outbox row and drain.
+ * Also run inline by a write that must not overtake it (`flushPendingFor`).
+ * Runs on `WRITE_LANE` either way, so no write mints its outbox id between
+ * this flush taking the patch and queueing it.
+ */
 export function* flushWrite(env: SagaEnv, key: string): Saga<void> {
-  const pending = (yield fx.state.read((s) => s.pendingWrites.get(key))) as PendingWrite | undefined;
+  // Taken and cleared in one step, so a patch is never queued twice even by
+  // a caller off the writes' lane.
+  const claimed: { write?: PendingWrite } = {};
+  yield fx.state.update((s) => {
+    claimed.write = s.pendingWrites.get(key);
+    return R.clearPendingWrite(key)(s);
+  });
+  const pending = claimed.write;
   if (!pending) return;
-  yield fx.state.update(R.clearPendingWrite(key));
   const mutationId = (yield fx.id('mutation')) as string;
   const now = (yield fx.now()) as number;
   const rid = parseRecordIdString(pending.recordId);
@@ -197,6 +218,29 @@ export function* flushWrite(env: SagaEnv, key: string): Saga<void> {
   const role = (yield fx.state.read((s) => s.tabRole)) as ClientState['tabRole'];
   if (role === 'follower') yield fx.emit({ type: 'tabs:broadcast', message: { type: 'outbox-changed', mutationId } });
   else yield fx.dispatch({ type: 'Drain' });
+}
+
+/**
+ * Flush the pending debounced writes of `recordId` that `pick` selects, oldest
+ * first, ahead of a write that must not overtake them. A debounced write is
+ * applied locally at once but queued only on flush, so a write of the same
+ * row made inside its delay would otherwise reach the server first and then
+ * be overwritten by the older value. Each flush mints and queues its outbox
+ * row before the caller mints its own, so the drain (outbox order, and id
+ * order once reloaded from the store) sends it first. The flush also moves a
+ * mirrored patch out of `_00_pending_writes` in its outbox tx.
+ */
+function* flushPendingFor(env: SagaEnv, recordId: string, pick: (w: PendingWrite) => boolean): Saga<void> {
+  const due = (yield fx.state.read((s) =>
+    [...s.pendingWrites.values()]
+      .filter((w) => w.recordId === recordId && pick(w))
+      .sort((a, b) => a.firstAt - b.firstAt || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+      .map((w) => w.key)
+  )) as string[];
+  for (const key of due) {
+    yield fx.timer.clear(`debounce:${key}`);
+    yield* flushWrite(env, key);
+  }
 }
 
 /**

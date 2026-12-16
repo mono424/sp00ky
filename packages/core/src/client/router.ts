@@ -25,6 +25,16 @@ export interface RouteTarget {
 const serial = (key: string): Lane => ({ kind: 'serial', key });
 const dedupe = (key: string): Lane => ({ kind: 'dedupe', key });
 
+/**
+ * The lane every local write runs on (`write`, a tray retry), and with them
+ * every debounced flush and the adoption of abandoned patches. A write
+ * flushes its record's pending debounced writes inline before it mints its
+ * own outbox id; a flush the timer started on another lane could take the
+ * pending write first and still be inserting its outbox row while the write
+ * queues its own, so the older value would reach the server last.
+ */
+export const WRITE_LANE: Lane = serial('write');
+
 function* materializeDirty(): Saga<void> {
   const dirty = (yield fx.state.read((s) => [...s.dirty])) as string[];
   for (const hash of dirty) yield fx.dispatch({ type: 'Materialize', hash });
@@ -65,13 +75,13 @@ export function route(env: SagaEnv, event: RuntimeEvent): RouteTarget {
     case 'Drain':
       return { saga: drain(env), lane: serial('outbox') };
     case 'FlushWrite':
-      return { saga: flushWrite(env, event.key), lane: serial('outbox-write') };
+      return { saga: flushWrite(env, event.key), lane: WRITE_LANE };
     case 'PeerWriteExpired':
       return { saga: peerWriteExpired(event.id), lane: serial(`peer:${event.id}`) };
     case 'FlushPendingWrites':
       return { saga: flushPendingWrites() };
     case 'AdoptPendingWrites':
-      return { saga: adoptPendingWrites(), lane: serial('outbox-write') };
+      return { saga: adoptPendingWrites(), lane: WRITE_LANE };
     case 'PollTick':
       return { saga: pollTick(env), lane: dedupe('poll') };
     case 'SelfHealTick':

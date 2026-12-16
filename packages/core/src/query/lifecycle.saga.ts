@@ -98,7 +98,14 @@ export function* evictIfUnused(hash: string): Saga<void> {
 /** Drop acked outbox items membership never named within the grace window. */
 export function* ackPrune(): Saga<void> {
   const now = (yield fx.now()) as number;
+  // An acked DELETE held its id out of the fetch plan for the window. When
+  // another client created the id again meanwhile, membership already names
+  // the new row and nothing else would pull it: dropping the delete fetches.
+  const deleteExpires = (yield fx.state.read((s) =>
+    s.outbox.some((i) => i.type === 'delete' && i.status === 'acked' && i.ackedAt !== null && now - i.ackedAt >= ACK_GRACE_MS)
+  )) as boolean;
   yield fx.state.update(R.outboxPruneAcked(now, ACK_GRACE_MS));
+  if (deleteExpires) yield fx.dispatch({ type: 'FetchRows' });
   const stillAcked = (yield fx.state.read((s) => s.outbox.some((i) => i.status === 'acked'))) as boolean;
   if (stillAcked) yield fx.timer.set('ack-prune', ACK_GRACE_MS, { type: 'AckPrune' });
 }

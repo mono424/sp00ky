@@ -2,16 +2,20 @@ import type { Saga } from '../kernel/saga';
 import type { StatementResult } from '../kernel/effects';
 import { fx } from '../kernel/effects';
 import { ACK_GRACE_MS, backoffMs } from '../kernel/constants';
-import type { ClientState, OutboxItem } from '../state/client-state';
+import { NO_BASE, type ClientState, type OutboxItem } from '../state/client-state';
 import * as R from '../state/reducers';
+import { hasPendingWrite } from '../state/selectors';
 import { classifySyncError } from '../utils/error-classification';
 import type { SagaEnv } from '../query/env';
 import { columnsFor } from '../query/env';
+import { parseRecordIdString } from '../utils/index';
+import { surql } from '../utils/surql';
 import { mutationOwnerTabId } from './mutation-id';
 import {
   buildFailedRow,
   deletePendingRow,
   hydrateRowData,
+  isClientAckError,
   loadPendingRows,
   moveToFailedTx,
   parsePendingRow,
@@ -19,17 +23,26 @@ import {
   planRevert,
   remoteBatch,
   toOutboxItem,
+  updateProbes,
   BATCH_SKIPPED,
   FAILED_TABLE,
   type PendingMutationRow,
+  type UpdateProbe,
 } from './rows';
 
 /**
- * Boot / bucket switch: mirror the outbox table into state. Rows that can
- * never be replayed (a create without its payload) go straight to the tray.
- * Debounced patches a dead page left in `_00_pending_writes` are adopted next.
+ * Boot / bucket switch / leader takeover: mirror the outbox table into state.
+ * Rows that can never be replayed (a create without its payload) go straight
+ * to the tray. Debounced patches a dead page left in `_00_pending_writes` are
+ * adopted next.
+ *
+ * Every row is in doubt (`toOutboxItem`): another session may have sent it.
+ * Not so with `reload`, a leader picking up what a follower queued: only the
+ * leader sends, so a row it already holds keeps its flag and a row it has not
+ * seen was never sent. Marked in doubt, such a row would have no trusted base
+ * (`settleUpdateVersion`) and every follower UPDATE would cost a refetch.
  */
-export function* loadOutbox(env: SagaEnv): Saga<void> {
+export function* loadOutbox(env: SagaEnv, opts: { reload?: boolean } = {}): Saga<void> {
   const res = (yield fx.local.query(loadPendingRows())) as unknown[];
   const raw = Array.isArray(res?.[0]) ? (res[0] as unknown[]) : [];
   const items: OutboxItem[] = [];
@@ -39,7 +52,13 @@ export function* loadOutbox(env: SagaEnv): Saga<void> {
     if (parsed) items.push(toOutboxItem(parsed));
     else if (row && typeof row === 'object') unreplayable.push(row as Record<string, unknown>);
   }
-  yield fx.state.update(R.outboxReplace(items));
+  // The flags are read in the same step that replaces the outbox, so a drain
+  // marking rows in doubt meanwhile is never undone.
+  yield fx.state.update((s) => {
+    if (!opts.reload) return R.outboxReplace(items)(s);
+    const inDoubt = new Set(s.outbox.filter((i) => i.inDoubt).map((i) => i.id));
+    return R.outboxReplace(items.map(({ inDoubt: _loaded, ...item }) => (inDoubt.has(item.id) ? { ...item, inDoubt: true } : item)))(s);
+  });
   for (const row of unreplayable) {
     const stub: PendingMutationRow = {
       id: String(row.id ?? ''),
@@ -116,7 +135,9 @@ export function* drain(env: SagaEnv): Saga<void> {
     }
     if (rows.length === 0) continue;
 
-    const req = remoteBatch(rows, new Set(batch.filter((i) => i.inDoubt).map((i) => i.id)));
+    const inDoubt = new Set(batch.filter((i) => i.inDoubt).map((i) => i.id));
+    const acks = state.userId !== null && !state.clientAcksUnsupported;
+    const req = remoteBatch(rows, inDoubt, acks);
     let results: StatementResult[];
     try {
       const raw = (yield fx.remote.query(req.sql, req.vars, env.pushTimeoutMs, 'high')) as unknown;
@@ -124,6 +145,12 @@ export function* drain(env: SagaEnv): Saga<void> {
       // row stays queued, in doubt (handled as `!r` below).
       results = Array.isArray(raw) ? (raw as StatementResult[]) : [];
     } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (acks && isClientAckError(message)) {
+        // Nothing ran; the next round sends the batch again without acks.
+        yield* acksUnsupported(message);
+        continue;
+      }
       if (classifySyncError(error) === 'application') {
         // The whole request was rejected before any statement ran: treat the
         // head as rejected, keep the rest for the next round.
@@ -140,6 +167,8 @@ export function* drain(env: SagaEnv): Saga<void> {
     }
 
     const now = (yield fx.now()) as number;
+    const probes = updateProbes(results, rows.length);
+    let refetch = false;
     let cutAt: number | null = null;
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i];
@@ -162,17 +191,34 @@ export function* drain(env: SagaEnv): Saga<void> {
         yield fx.state.update(R.outboxAck(row.id, now));
         yield fx.emit({ type: 'mutation:settled', mutationId: row.id, recordId: row.recordId, eventType: row.mutationType });
         yield fx.emit({ type: 'tabs:broadcast', message: { type: 'mutation-settled', mutationId: row.id, recordId: row.recordId, eventType: row.mutationType } });
+        const probe = probes[i];
+        if (probe) {
+          if (yield* settleUpdateVersion(row, probe, inDoubt.has(row.id))) refetch = true;
+        } else {
+          // A CREATE or DELETE starts the record over: no UPDATE after it is
+          // built on what an earlier one left. An UPDATE whose probe never
+          // came leaves no trusted base.
+          const keep = row.mutationType === 'update' && ((yield fx.state.read((s) => hasPendingWrite(s, row.recordId))) as boolean);
+          yield fx.state.update(R.setUpdateBase(row.recordId, keep ? NO_BASE : null));
+        }
         continue;
       }
       // An earlier statement in this batch was rejected (or was a repeated
       // log row), so this one never ran: the next round sends it again.
       if (err.includes(BATCH_SKIPPED)) break;
+      // The server has no `_00_client`: nothing of this row ran, and the next
+      // round sends it again without acks.
+      if (acks && isClientAckError(err)) {
+        yield* acksUnsupported(err);
+        break;
+      }
       if (classifySyncError(new Error(err)) === 'network') {
         cutAt = i;
         break;
       }
       yield* rollback(env, row, { message: err, kind: 'application' });
     }
+    if (refetch) yield fx.dispatch({ type: 'FetchRows' });
     yield fx.timer.set('ack-prune', ACK_GRACE_MS, { type: 'AckPrune' });
     yield fx.dispatch({ type: 'SyncOutcome', ok: cutAt === null, error: cutAt === null ? undefined : 'push interrupted' });
     if (cutAt !== null) {
@@ -182,6 +228,117 @@ export function* drain(env: SagaEnv): Saga<void> {
       yield fx.timer.set('outbox', backoffMs(attempts), { type: 'Drain' });
       return;
     }
+  }
+}
+
+/** Push without `_00_client` acks from now on (see `remoteBatch`). */
+function* acksUnsupported(message: string): Saga<void> {
+  yield fx.state.update(R.markClientAcksUnsupported());
+  yield fx.emit({
+    type: 'log',
+    level: 'warn',
+    message: 'the server has no _00_client; pushing without acks (migrate the server schema)',
+    data: { error: message },
+  });
+}
+
+/**
+ * Settle what the client holds for a row after the server acknowledged an
+ * UPDATE of it, from what the UPDATE read in its transaction (see
+ * `UpdateProbe`). Answers whether a fetch is due.
+ *
+ * The write was built on `base`: the version the last acknowledged UPDATE of
+ * the row left while writes of it stayed pending (`ClientState.updateBases`,
+ * which outlives one drain), else the local row's `_00_rv` when the write was
+ * made. An in-doubt row has no trusted base: an earlier attempt may have
+ * committed, and a row loaded at boot carries the guesses of a run whose
+ * bases are gone.
+ * - The row was not there after the UPDATE (another client deleted it): the
+ *   write changed nothing, and the guessed version may be the one a later
+ *   re-create of the id gets. The row's `_00_rv` is reset to 0 and its held
+ *   version dropped. No fetch: no membership names a missing row.
+ * - The row was in doubt: an earlier attempt may have committed (with acks
+ *   the server skipped this one and read no versions), or it was loaded at
+ *   boot with a guess whose base is gone. Reset as above, and fetch.
+ * - The server held another version (`before !== base`): another client
+ *   wrote in between. The local body is not the server's at any version:
+ *   reset as above, and fetch. A later write of the row, built on 0, lands
+ *   here again until a fetch has brought the server's body.
+ * - The server built on `base`: the local body is the server's at `after`.
+ *   Once no other write of the row is pending, the held version and the
+ *   row's `_00_rv` come down to `after` where the client guessed higher: an
+ *   UPDATE that changed nothing on the server left the ledger where it was,
+ *   and a debounced write bumped the local row once per merge.
+ *
+ * Versions only ever come down here. A low one costs at most a fetch; a high
+ * one hides a newer body for good. A leader relays the outcome so its
+ * followers, which took the same guess from the write's `ingest`, settle
+ * their own held version (the store, and so `_00_rv`, is shared).
+ */
+function* settleUpdateVersion(row: PendingMutationRow, probe: UpdateProbe, inDoubt: boolean): Saga<boolean> {
+  const id = row.recordId;
+  const [pending, known] = (yield fx.state.read((s) => [hasPendingWrite(s, id), s.updateBases.get(id)])) as [boolean, number | undefined];
+  // What the next UPDATE of the row is built on, while one is pending.
+  const setBase = (base: number) => fx.state.update(R.setUpdateBase(id, pending ? base : null));
+  if (probe.exists === false) {
+    yield setBase(NO_BASE);
+    yield* dropGuess(id);
+    return false;
+  }
+  if (inDoubt) {
+    // A skipped in-doubt UPDATE (`remoteBatch` with acks) answers no versions.
+    yield setBase(probe.after ?? NO_BASE);
+    yield* dropGuess(id);
+    return true;
+  }
+  const { before, after } = probe;
+  if (before === null || after === null) {
+    yield setBase(NO_BASE);
+    return false;
+  }
+  const stored = row.beforeRecord?._00_rv;
+  const base = known ?? (typeof stored === 'number' && Number.isFinite(stored) ? Math.trunc(stored) : undefined);
+  yield setBase(after);
+  if (base !== undefined && base !== before) {
+    yield* dropGuess(id);
+    return true;
+  }
+  if (base === undefined || pending) return false;
+  const local = yield* readLocalRow(id);
+  const localRv = local ? (typeof local._00_rv === 'number' ? local._00_rv : 0) : null;
+  const [held, role] = (yield fx.state.read((s) => [s.versions.get(id), s.tabRole])) as [number | undefined, ClientState['tabRole']];
+  if (localRv !== null && localRv > after) yield* setLocalRv(id, after);
+  if (held !== undefined && held > after) yield fx.state.update(R.setVersions([[id, after]]));
+  if (role === 'leader') yield fx.emit({ type: 'tabs:broadcast', message: { type: 'version-settled', recordId: id, version: after } });
+  return false;
+}
+
+/**
+ * The local body is not the server's at any version: reset the row's `_00_rv`
+ * to 0, drop the held version, and have a leader's followers drop theirs.
+ */
+function* dropGuess(id: string): Saga<void> {
+  const local = yield* readLocalRow(id);
+  const localRv = local ? (typeof local._00_rv === 'number' ? local._00_rv : 0) : null;
+  if (localRv !== null && localRv !== 0) yield* setLocalRv(id, 0);
+  const role = (yield fx.state.read((s) => s.tabRole)) as ClientState['tabRole'];
+  yield fx.state.update(R.deleteVersions([id]));
+  if (role === 'leader') yield fx.emit({ type: 'tabs:broadcast', message: { type: 'version-settled', recordId: id, version: null } });
+}
+
+function* readLocalRow(id: string): Saga<Record<string, unknown> | null> {
+  const res = (yield fx.local.query('SELECT * FROM ONLY $id', { id: parseRecordIdString(id) })) as unknown[];
+  const row = Array.isArray(res) ? res[0] : null;
+  return row && typeof row === 'object' && !Array.isArray(row) ? (row as Record<string, unknown>) : null;
+}
+
+/** Correct the stored row's `_00_rv`; a failure is logged, the push already stands. */
+function* setLocalRv(id: string, rv: number): Saga<void> {
+  try {
+    const tx = surql.seal<unknown>(surql.tx([surql.updateMerge('id', 'patch')]));
+    yield fx.local.execute(tx, { id: parseRecordIdString(id), patch: { _00_rv: rv } });
+  } catch (error) {
+    yield fx.emit({ type: 'log', level: 'warn', message: "could not correct a row's version after a push", data: { id, error } });
   }
 }
 
@@ -234,6 +391,10 @@ export function* rollback(
   if (plan.circuit.op === 'DELETE') yield fx.state.update(R.deleteVersions([row.recordId]));
   else if (before && typeof before._00_rv === 'number') yield fx.state.update(R.setVersions([[row.recordId, before._00_rv]]));
   yield fx.state.update(R.markTableDirty(row.tableName));
+  // The revert can leave a stale body, or none, under an id the server holds
+  // (a rejected create of an id another client won): with the version
+  // dropped or lowered, the fetcher pulls the server's row.
+  yield fx.dispatch({ type: 'FetchRows' });
   const rolledBack = { type: 'mutation-rolled-back', mutationId: row.id, recordId: row.recordId, eventType: row.mutationType, error: error.message };
   yield fx.emit({ type: 'mutation:rolled-back', mutationId: row.id, recordId: row.recordId, eventType: row.mutationType, error: error.message });
   const [tabId, role] = (yield fx.state.read((s) => [s.tabId, s.tabRole])) as [string, ClientState['tabRole']];

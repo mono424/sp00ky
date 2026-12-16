@@ -98,6 +98,9 @@ export interface OutboxItem {
 
 export type TabRole = 'solo' | 'leader' | 'follower';
 
+/** An `updateBases` entry no server version equals. */
+export const NO_BASE = Number.NEGATIVE_INFINITY;
+
 /** A debounced update accumulating locally until its flush writes the outbox row. */
 export interface PendingWrite {
   readonly key: string;
@@ -170,6 +173,17 @@ export interface ClientState {
   readonly views: ReadonlyMap<string, ReadonlyArray<string>>;
   readonly outbox: ReadonlyArray<OutboxItem>;
   readonly pendingWrites: ReadonlyMap<string, PendingWrite>;
+  /**
+   * Per record with writes still pending: the server version the next UPDATE
+   * of it was built on, as the last acknowledged one left it, or `NO_BASE`
+   * once that is unknown. See `settleUpdateVersion` (mutation/push.saga).
+   */
+  readonly updateBases: ReadonlyMap<string, number>;
+  /**
+   * The server refused `_00_client` (its schema predates it): pushes go out
+   * without acks from then on. See `remoteBatch` (mutation/rows).
+   */
+  readonly clientAcksUnsupported: boolean;
   /** Channel peers' unconfirmed creates and deletes, by record id. */
   readonly peerWrites: ReadonlyMap<string, PeerWrite>;
   readonly failedCount: number;
@@ -224,6 +238,8 @@ export function emptyState(init: { tabId: string }): ClientState {
     views: new Map(),
     outbox: [],
     pendingWrites: new Map(),
+    updateBases: new Map(),
+    clientAcksUnsupported: false,
     peerWrites: new Map(),
     failedCount: 0,
     dirty: new Set(),

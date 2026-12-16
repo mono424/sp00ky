@@ -3,6 +3,7 @@ import { fx } from '../kernel/effects';
 import type { IngestRecord } from '../services/stream-processor/index';
 import type { ClientState, TabRole } from '../state/client-state';
 import * as R from '../state/reducers';
+import { hasPendingWrite } from '../state/selectors';
 import type { SagaEnv } from '../query/env';
 import { loadOutbox } from '../mutation/push.saga';
 import { liveChange } from './live.saga';
@@ -41,6 +42,7 @@ type TabMessage =
   | { type: 'outbox-changed'; mutationId: string }
   | { type: 'mutation-settled'; mutationId: string; recordId: string; eventType: string }
   | { type: 'mutation-rolled-back'; mutationId: string; recordId: string; eventType: string; error: string }
+  | { type: 'version-settled'; recordId: string; version: number | null }
   | { type: 'failed-mutations-changed'; count: number };
 
 /** A message from another tab of the same origin. */
@@ -78,7 +80,7 @@ export function* tabMessage(env: SagaEnv, raw: unknown): Saga<void> {
       return;
     case 'outbox-changed':
       if (role !== 'leader') return;
-      yield* loadOutbox(env);
+      yield* loadOutbox(env, { reload: true });
       return;
     case 'mutation-settled': {
       const now = (yield fx.now()) as number;
@@ -89,7 +91,30 @@ export function* tabMessage(env: SagaEnv, raw: unknown): Saga<void> {
     case 'mutation-rolled-back': {
       const table = msg.recordId.slice(0, msg.recordId.indexOf(':'));
       yield fx.state.update(R.compose(R.outboxRemove(msg.mutationId), R.markTableDirty(table)));
+      // As the leader's own rollback does: pull the server's row back over
+      // the reverted one.
+      yield fx.dispatch({ type: 'FetchRows' });
       yield fx.emit({ type: 'mutation:rolled-back', mutationId: msg.mutationId, recordId: msg.recordId, eventType: msg.eventType, error: msg.error });
+      return;
+    }
+    case 'version-settled': {
+      // The leader checked an acked UPDATE against the server's ledger (see
+      // `settleUpdateVersion`): this tab took the same guess from the write's
+      // `ingest`, so it settles it the same way. `null` means the body is not
+      // the server's at any version; a number only ever lowers the guess.
+      if (typeof msg.recordId !== 'string') return;
+      if (msg.version === null) {
+        yield fx.state.update(R.deleteVersions([msg.recordId]));
+        yield fx.dispatch({ type: 'FetchRows' });
+        return;
+      }
+      if (typeof msg.version !== 'number') return;
+      const version = msg.version;
+      const [held, pending] = (yield fx.state.read((s) => [s.versions.get(msg.recordId), hasPendingWrite(s, msg.recordId)])) as [
+        number | undefined,
+        boolean,
+      ];
+      if (!pending && held !== undefined && held > version) yield fx.state.update(R.setVersions([[msg.recordId, version]]));
       return;
     }
     case 'failed-mutations-changed':

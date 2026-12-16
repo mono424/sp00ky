@@ -29,9 +29,21 @@ describe('setRole', () => {
 describe('tabMessage', () => {
   const s = () => buildState([buildEntry({ def: { hash: 'a', tableName: 'thing' } })], R.outboxReplace([buildOutboxItem({ id: 'm1', recordId: 'thing:1' })]));
   it('ignores junk', async () => {
-    for (const junk of [null, 'x', {}, { type: 'weird' }, { type: 'ingest', records: [] }, { type: 'membership-dirty' }, { type: 'failed-mutations-changed' }]) {
-      const out = await runPure(tabMessage(env, junk), { state: s() });
+    for (const junk of [
+      null,
+      'x',
+      {},
+      { type: 'weird' },
+      { type: 'ingest', records: [] },
+      { type: 'membership-dirty' },
+      { type: 'failed-mutations-changed' },
+      { type: 'version-settled' },
+      { type: 'version-settled', recordId: 'thing:1', version: '2' },
+    ]) {
+      const out = await runPure(tabMessage(env, junk), { state: R.setVersions([['thing:1', 5]])(s()) });
       expect(out.emitted).toEqual([]);
+      expect(out.dispatched).toEqual([]);
+      expect(out.state.versions.get('thing:1')).toBe(5);
     }
   });
   it('ingest: feeds the circuit, tracks versions, dirties tables; a failing ingest is logged', async () => {
@@ -76,8 +88,32 @@ describe('tabMessage', () => {
     expect(rolled.state.outbox).toEqual([]);
     expect(rolled.state.dirty.has('a')).toBe(true);
     expect(rolled.emitted[0]).toMatchObject({ type: 'mutation:rolled-back', error: 'denied' });
+    // As the leader's own rollback: the server's row comes back over the reverted one.
+    expect(rolled.dispatched).toEqual([{ type: 'FetchRows' }]);
     const tray = await runPure(tabMessage(env, { type: 'failed-mutations-changed', count: 4 }), { state: s() });
     expect(tray.state.failedCount).toBe(4);
     expect(tray.emitted).toEqual([{ type: 'tray:changed', count: 4 }]);
+  });
+  it("version-settled: the leader's check of an acked UPDATE settles this tab's guess the same way", async () => {
+    const guessed = (extra = R.outboxReplace([])) => R.compose(R.setVersions([['thing:1', 3]]), extra)(s());
+    const msg = (version: number | null) => ({ type: 'version-settled', recordId: 'thing:1', version });
+    // Not the server's body at any version: drop it and fetch.
+    const dropped = await runPure(tabMessage(env, msg(null)), { state: guessed() });
+    expect(dropped.state.versions.has('thing:1')).toBe(false);
+    expect(dropped.dispatched).toEqual([{ type: 'FetchRows' }]);
+    // The server's body at 2: a higher guess comes down, never up.
+    const lowered = await runPure(tabMessage(env, msg(2)), { state: guessed() });
+    expect(lowered.state.versions.get('thing:1')).toBe(2);
+    expect(lowered.dispatched).toEqual([]);
+    const higher = await runPure(tabMessage(env, msg(4)), { state: guessed() });
+    expect(higher.state.versions.get('thing:1')).toBe(3);
+    const unknown = await runPure(tabMessage(env, { ...msg(1), recordId: 'thing:9' }), { state: guessed() });
+    expect(unknown.state.versions.has('thing:9')).toBe(false);
+    // A write of the row still pending here keeps the guess.
+    const pendingItem = await runPure(tabMessage(env, msg(2)), { state: guessed(R.outboxReplace([buildOutboxItem({ id: 'm2', type: 'update', recordId: 'thing:1' })])) });
+    expect(pendingItem.state.versions.get('thing:1')).toBe(3);
+    const debounced = R.mergePendingWrite({ key: 'thing:1', table: 'thing', recordId: 'thing:1', data: { a: 1 }, before: null, firstAt: 0, mirrorId: null });
+    const pendingPatch = await runPure(tabMessage(env, msg(2)), { state: guessed(R.compose(R.outboxReplace([]), debounced)) });
+    expect(pendingPatch.state.versions.get('thing:1')).toBe(3);
   });
 });

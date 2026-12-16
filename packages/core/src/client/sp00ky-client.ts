@@ -56,6 +56,7 @@ import { registerLocal, type RegisterInput } from '../query/register.saga';
 import { evictIfUnused } from '../query/lifecycle.saga';
 import { peerCreate, peerDelete, readRow, write } from '../mutation/write.saga';
 import { discardFailed, listFailed, retryFailed } from '../mutation/tray.saga';
+import { WRITE_LANE } from './router';
 import type { FailedMutationRow } from '../mutation/rows';
 import { buildJobRecord } from '../mutation/jobs';
 import { boot } from '../boot/boot.saga';
@@ -668,13 +669,14 @@ export class Sp00kyClient<S extends SchemaStructure> {
   }
 
   // Peers go first in all three: the local write costs a transaction they need
-  // not wait for. `@ephemeral` fields never reach the database.
+  // not wait for. `@ephemeral` fields never reach the database. The write runs
+  // on `WRITE_LANE`, one at a time and in call order, with debounced flushes.
 
   private async writeCreate(id: string, data: Record<string, unknown>, scope?: ChannelHandle): Promise<Record<string, unknown>> {
     const table = id.slice(0, id.indexOf(':'));
     const { persistent, ephemeral } = this.channels.split(table, data);
     this.channels.localCreate(table, id, data, scope);
-    const out = await this.runtime.run(write(this.env, { kind: 'create', recordId: id, data: persistent }));
+    const out = await this.runtime.run(write(this.env, { kind: 'create', recordId: id, data: persistent }), { lane: WRITE_LANE });
     return { ...(out.record ?? persistent), ...(ephemeral ?? {}) };
   }
 
@@ -689,14 +691,14 @@ export class Sp00kyClient<S extends SchemaStructure> {
     const { persistent, ephemeral } = this.channels.split(tableName, data);
     this.channels.local(tableName, id, persistent, ephemeral, scope);
     if (ephemeral && Object.keys(persistent).length === 0) return data;
-    const out = await this.runtime.run(write(this.env, { kind: 'update', recordId: id, data: persistent, options }));
+    const out = await this.runtime.run(write(this.env, { kind: 'update', recordId: id, data: persistent, options }), { lane: WRITE_LANE });
     return { ...(out.record ?? persistent), ...(ephemeral ?? {}) };
   }
 
   private async writeDelete(table: string, id: string, scope?: ChannelHandle): Promise<void> {
     // Awaited: the filter is checked against the row, which the delete removes.
     await this.channels.localDelete(table || id.slice(0, id.indexOf(':')), id, scope);
-    await this.runtime.run(write(this.env, { kind: 'delete', recordId: id }));
+    await this.runtime.run(write(this.env, { kind: 'delete', recordId: id }), { lane: WRITE_LANE });
   }
 
   async run<B extends BackendNames<S>, R extends BackendRoutes<S, B>>(backend: B, path: R, payload: RoutePayload<S, B, R>, options?: RunOptions): Promise<void> {
@@ -721,12 +723,14 @@ export class Sp00kyClient<S extends SchemaStructure> {
     return this.runtime.run(listFailed());
   }
 
+  // A retry is a write, so it runs on the writes' lane; a discard shares it so
+  // the two never act on the same tray row at once.
   async retryFailedMutation(mutationId: string): Promise<boolean> {
-    return this.runtime.run(retryFailed(this.env, mutationId), { lane: { kind: 'serial', key: 'tray' } });
+    return this.runtime.run(retryFailed(this.env, mutationId), { lane: WRITE_LANE });
   }
 
   async discardFailedMutation(mutationId: string): Promise<boolean> {
-    return this.runtime.run(discardFailed(mutationId), { lane: { kind: 'serial', key: 'tray' } });
+    return this.runtime.run(discardFailed(mutationId), { lane: WRITE_LANE });
   }
 
   // ---- observability -----------------------------------------------------------

@@ -480,6 +480,23 @@ export const mergePendingWrite =
     return { ...s, pendingWrites };
   };
 
+/**
+ * Record the server version the next UPDATE of `id` is built on, or forget it
+ * (`null`). See `ClientState.updateBases`.
+ */
+export const setUpdateBase =
+  (id: string, base: number | null): Reducer =>
+  (s) => {
+    if (base === null ? !s.updateBases.has(id) : s.updateBases.get(id) === base) return s;
+    const updateBases = new Map(s.updateBases);
+    if (base === null) updateBases.delete(id);
+    else updateBases.set(id, base);
+    return { ...s, updateBases };
+  };
+
+/** Push without `_00_client` acks from now on (the server has no such table). */
+export const markClientAcksUnsupported = (): Reducer => (s) => (s.clientAcksUnsupported ? s : { ...s, clientAcksUnsupported: true });
+
 export const clearPendingWrite =
   (key: string): Reducer =>
   (s) => {
@@ -544,6 +561,7 @@ export const clearBucketState = (): Reducer => (s) => ({
   views: new Map(),
   outbox: [],
   pendingWrites: new Map(),
+  updateBases: new Map(),
   peerWrites: new Map(),
   dirty: new Set(),
   membershipDirty: new Set(),

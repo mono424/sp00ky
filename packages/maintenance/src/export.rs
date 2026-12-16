@@ -21,15 +21,19 @@
 //! never left out of a backup.
 //!
 //! The export streams into its file and, for a backup, is gzipped on the way
-//! ([`Encoding::Gzip`]): the unpacked export never touches the disk. Writing
-//! it whole first and packing it after needed both copies at once, about
-//! 24 GB for whitepawn's 3.8 GB backup, and filled the scheduler's disk
-//! (2026-12-15).
+//! ([`Encoding::Gzip`]). Writing it whole first and packing it after needed
+//! both copies at once, about 24 GB for whitepawn's 3.8 GB backup, and filled
+//! the scheduler's disk (2026-12-15). The export is still read at disk speed,
+//! never at the compressor's: it lands in raw spool segments that a second
+//! thread packs and deletes behind it. SurrealDB's export handler is
+//! backpressured, so a reader that waited on gzip stretched the export, and
+//! its read snapshot, to twice its length: whitepawn's SurrealDB ran out of
+//! memory near the end of the first such export (2026-12-16).
 
 use std::fs::File;
 use std::future::IntoFuture;
 use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use flate2::write::GzEncoder;
@@ -62,6 +66,16 @@ pub enum Encoding {
 /// Chunks of an export waiting for the writer thread. SurrealDB's chunks are
 /// small, so this is a few MB at most.
 const WRITE_QUEUE: usize = 64;
+
+/// Raw export bytes per spool segment ([`write_gzip_spooled`]). The disk holds
+/// the segments the compressor has not reached yet, so this is also roughly
+/// the smallest backlog that can build up.
+const SPOOL_SEGMENT_BYTES: usize = 128 << 20;
+
+/// Gzip level of a backup. The fastest: it keeps up with the export on a
+/// small VM, so spool segments hardly pile up, at about a third more bytes
+/// than the default level (measured: 750 MB/s against 160 MB/s here).
+const BACKUP_COMPRESSION: Compression = Compression::fast();
 
 /// Export the database `db` has selected into `path`, written as `encoding`.
 ///
@@ -231,8 +245,9 @@ where
 }
 
 /// Write `chunks` into `path` as `encoding`, then `tail` once every chunk
-/// arrived. Compression and file I/O run on a blocking thread, so the async
-/// side only moves chunks along.
+/// arrived. File I/O runs on a blocking thread, so the async side only moves
+/// chunks along, and compression on another one behind the spool
+/// ([`write_gzip_spooled`]), so the export is read at disk speed.
 ///
 /// A chunk that is an error means the export was cut short: the file is then
 /// incomplete and the error is the answer, whatever the writer did. When the
@@ -250,7 +265,10 @@ where
 {
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(WRITE_QUEUE);
     let target = path.to_path_buf();
-    let writer = tokio::task::spawn_blocking(move || write_file(&target, encoding, &mut rx));
+    let writer = tokio::task::spawn_blocking(move || match encoding {
+        Encoding::Plain => write_plain(&target, &mut rx),
+        Encoding::Gzip => write_gzip_spooled(&target, &mut rx, SPOOL_SEGMENT_BYTES),
+    });
 
     let mut source = Ok(());
     while let Some(chunk) = chunks.next().await {
@@ -279,35 +297,109 @@ where
     written.map_err(Failure::Sink)
 }
 
-/// The blocking half of [`write_stream`]: everything `rx` delivers, into a
-/// new file at `path`.
-fn write_file(
-    path: &Path,
-    encoding: Encoding,
-    rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
-) -> Result<()> {
+/// The blocking half of [`write_stream`] for a plain export: everything `rx`
+/// delivers, into a new file at `path`.
+fn write_plain(path: &Path, rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>) -> Result<()> {
     let file =
         File::create(path).with_context(|| format!("Failed to create {}", path.display()))?;
-    let buffered = BufWriter::with_capacity(1 << 20, file);
-    match encoding {
-        Encoding::Plain => {
-            let mut out = buffered;
-            while let Some(chunk) = rx.blocking_recv() {
-                out.write_all(&chunk)
-                    .context("Failed to write the export")?;
-            }
-            out.flush().context("Failed to write the export")?;
+    let mut out = BufWriter::with_capacity(1 << 20, file);
+    while let Some(chunk) = rx.blocking_recv() {
+        out.write_all(&chunk)
+            .context("Failed to write the export")?;
+    }
+    out.flush().context("Failed to write the export")?;
+    Ok(())
+}
+
+/// The blocking half of [`write_stream`] for a backup: everything `rx`
+/// delivers, gzipped into one member at `path`, without the export ever
+/// waiting on the compressor.
+///
+/// This thread writes the raw chunks into spool segments of `segment_bytes`
+/// next to `path`, at disk speed. A second thread packs each finished segment
+/// into the gzip stream, in order, and deletes it. The disk holds the packed
+/// file plus whatever the compressor has not reached yet; at
+/// [`BACKUP_COMPRESSION`] that is a segment or two.
+///
+/// Whichever side fails first stops the other: a compressor that stopped makes
+/// the next hand-over fail, and a spool that failed closes `rx`, so the
+/// export's reader stops at its next chunk. The compressor's error wins, as it
+/// is what made the spool stop.
+fn write_gzip_spooled(
+    path: &Path,
+    rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
+    segment_bytes: usize,
+) -> Result<()> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let spool = tempfile::Builder::new()
+        .prefix(".export-spool-")
+        .tempdir_in(dir)
+        .context("Failed to create the export spool")?;
+    let file =
+        File::create(path).with_context(|| format!("Failed to create {}", path.display()))?;
+    let (segments, ready) = std::sync::mpsc::channel::<PathBuf>();
+    let compressor = std::thread::spawn(move || -> Result<()> {
+        let mut out = GzEncoder::new(BufWriter::with_capacity(1 << 20, file), BACKUP_COMPRESSION);
+        for segment in ready {
+            let mut input = File::open(&segment).context("Failed to open a spool segment")?;
+            std::io::copy(&mut input, &mut out).context("Failed to gzip the export")?;
+            drop(input);
+            let _ = std::fs::remove_file(&segment);
         }
-        Encoding::Gzip => {
-            let mut out = GzEncoder::new(buffered, Compression::default());
-            while let Some(chunk) = rx.blocking_recv() {
-                out.write_all(&chunk).context("Failed to gzip the export")?;
-            }
-            out.finish()
-                .context("Failed to finish the gzipped export")?
-                .flush()
-                .context("Failed to write the gzipped export")?;
+        out.finish()
+            .context("Failed to finish the gzipped export")?
+            .flush()
+            .context("Failed to write the gzipped export")?;
+        Ok(())
+    });
+
+    let spooled = spool_segments(spool.path(), rx, segment_bytes, &segments);
+    if spooled.is_err() {
+        rx.close();
+    }
+    drop(segments);
+    let compressed = compressor
+        .join()
+        .map_err(|_| anyhow::anyhow!("The export compressor panicked"))?;
+    compressed?;
+    spooled
+}
+
+/// Write what `rx` delivers into numbered files of about `segment_bytes` in
+/// `dir`, handing each one to `segments` once it is complete.
+fn spool_segments(
+    dir: &Path,
+    rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
+    segment_bytes: usize,
+    segments: &std::sync::mpsc::Sender<PathBuf>,
+) -> Result<()> {
+    let mut current: Option<(PathBuf, BufWriter<File>, usize)> = None;
+    let mut next = 0u64;
+    let hand_over = |path: PathBuf, mut out: BufWriter<File>| -> Result<()> {
+        out.flush().context("Failed to write a spool segment")?;
+        drop(out);
+        segments
+            .send(path)
+            .map_err(|_| anyhow::anyhow!("The export compressor stopped"))
+    };
+    while let Some(chunk) = rx.blocking_recv() {
+        if current.is_none() {
+            let path = dir.join(format!("{next:06}"));
+            next += 1;
+            let file = File::create(&path).context("Failed to create a spool segment")?;
+            current = Some((path, BufWriter::with_capacity(1 << 20, file), 0));
         }
+        let (_, out, written) = current.as_mut().expect("a segment is open");
+        out.write_all(&chunk)
+            .context("Failed to write a spool segment")?;
+        *written += chunk.len();
+        if *written >= segment_bytes {
+            let (path, out, _) = current.take().expect("a segment is open");
+            hand_over(path, out)?;
+        }
+    }
+    if let Some((path, out, _)) = current.take() {
+        hand_over(path, out)?;
     }
     Ok(())
 }
@@ -451,6 +543,50 @@ mod tests {
             Err(Failure::Source(e)) => panic!("expected a sink failure, got source: {e}"),
             Ok(()) => panic!("writing into a missing directory must fail"),
         }
+    }
+
+    /// Spool segments are packed in order into one gzip member and deleted;
+    /// nothing of the spool is left beside the file.
+    #[tokio::test]
+    async fn a_spooled_export_packs_every_segment_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("backup.surql.gz");
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+        let path = target.clone();
+        let writer = tokio::task::spawn_blocking(move || write_gzip_spooled(&path, &mut rx, 10));
+        let mut expected = String::new();
+        for i in 0..50 {
+            let line = format!("UPDATE game:{i} CONTENT {{ n: {i} }};\n");
+            expected.push_str(&line);
+            tx.send(line.into_bytes()).await.unwrap();
+        }
+        drop(tx);
+        writer.await.unwrap().unwrap();
+        assert_eq!(gunzip(&target), expected);
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("backup.surql.gz")]);
+    }
+
+    /// A compressor that cannot write stops the spool, and the spool stops
+    /// taking chunks, so the export's reader stops too.
+    #[tokio::test]
+    async fn a_failed_compressor_stops_the_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory where the packed file should be: creating it fails.
+        let target = dir.path().join("taken");
+        std::fs::create_dir(&target).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+        let path = target.clone();
+        let writer = tokio::task::spawn_blocking(move || write_gzip_spooled(&path, &mut rx, 10));
+        let err = writer.await.unwrap().unwrap_err();
+        assert!(format!("{err:#}").contains("Failed to create"), "{err:#}");
+        assert!(
+            tx.send(b"more".to_vec()).await.is_err(),
+            "nobody takes chunks any more"
+        );
     }
 
     #[test]

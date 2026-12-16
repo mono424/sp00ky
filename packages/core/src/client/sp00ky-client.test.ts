@@ -400,6 +400,52 @@ describe('Sp00kyClient facade', () => {
   });
 });
 
+describe('Sp00kyClient facade (write ordering)', () => {
+  it("a debounced flush the timer started is queued before a plain write of the row made meanwhile", async () => {
+    // The flush's outbox insert is slow (a busy store); the plain write's
+    // transaction is quick. Both run on the writes' lane, so the plain write
+    // waits for the flush instead of reaching the outbox, and so the server,
+    // ahead of the older debounced value.
+    let release!: () => void;
+    const slow = new Promise<void>((r) => (release = r));
+    const queued: unknown[] = [];
+    const dataOf = new Map<string, unknown>();
+    const { client, a } = makeClient({
+      local: {
+        execute: (async (q: { sql: string }, vars: any) => {
+          const deferredInsert = q.sql.includes("mutationType = 'update'") && !q.sql.includes('_00_rv += 1');
+          if (deferredInsert) await slow;
+          if (q.sql.includes("mutationType = 'update'")) {
+            queued.push(vars.data);
+            dataOf.set(`${vars.mid.table.name}:${vars.mid.id}`, vars.data);
+          }
+          return q.sql.includes('_00_rv += 1') ? { target: { id: new RecordId('thing', '1'), ...vars.data, _00_rv: 2 } } : undefined;
+        }) as any,
+        // The drain reads the pending rows back; the (empty) push answer then
+        // keeps them queued, in order, instead of dropping them as gone.
+        query: (async (sql: string, vars: any) =>
+          sql === 'SELECT * FROM $ids' ? [vars.ids.map((id: unknown) => ({ id: String(id), mutationType: 'delete', recordId: 'thing:1' }))] : []) as any,
+      },
+    });
+    await client.init();
+    await client.update('thing', 'thing:1', { a: 1 }, { debounced: { key: 'recordId', flushOnHide: false } });
+    expect(a.timers.pending.has('debounce:thing:1')).toBe(true);
+    a.timers.fire('debounce:thing:1');
+    const plain = client.update('thing', 'thing:1', { a: 2 });
+    await flush();
+    release();
+    await plain;
+    await flush();
+    expect(queued).toEqual([{ a: 1 }, { a: 2 }]);
+    // The drain sends in outbox order, and a reloaded outbox in id order: both
+    // put the debounced value first.
+    const updates = client.state.outbox.filter((i) => i.recordId === 'thing:1');
+    expect(updates.map((i) => dataOf.get(i.id))).toEqual([{ a: 1 }, { a: 2 }]);
+    expect(updates[0].id < updates[1].id).toBe(true);
+    expect(client.state.pendingWrites.size).toBe(0);
+  });
+});
+
 describe('Sp00kyClient facade (builder, devtools source, event fan-out)', () => {
   it('query() builds through the QueryBuilder and registers locally; dispatch feeds the engine; DevTools reads state', async () => {
     const { client, runtime } = makeClient();
@@ -484,7 +530,10 @@ describe('Sp00kyClient facade (channels)', () => {
     const a = fakeAdapters({
       local: {
         execute: (async (_q: unknown, vars: any) => ({ id: vars?.id ?? new RecordId('room', '1'), a: 1 })) as any,
-        query: (async () => []) as any,
+        // The drain reads the pending rows back; hand it delete rows so the
+        // (empty) push answer keeps them queued instead of dropping them as gone.
+        query: (async (sql: string, vars: any) =>
+          sql === 'SELECT * FROM $ids' ? [vars.ids.map((id: unknown) => ({ id: String(id), mutationType: 'delete', recordId: 'room:2' }))] : []) as any,
       },
       services: {
         'hint.read': () => 'u1',

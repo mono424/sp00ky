@@ -54,7 +54,7 @@ int _debounceDelay(WriteInput input) {
 /// transaction that writes the row AND its outbox entry, publish the outbox
 /// item (which puts the id into the overlay and dirties the table's queries),
 /// feed the circuit, and start a drain. A debounced update applies locally at
-/// once but accumulates into one outbox row written on flush.
+/// once and accumulates into one outbox row, queued for the drain on flush.
 Future<WriteResult> write(Ctx ctx, SagaEnv env, WriteInput input) async {
   final table = extractTablePart(input.recordId);
   final columns = columnsFor(env, table);
@@ -64,8 +64,16 @@ Future<WriteResult> write(Ctx ctx, SagaEnv env, WriteInput input) async {
   final key =
       input.kind == MutationEventType.update ? _debounceKey(input) : null;
   if (key != null) {
-    return _debouncedUpdate(ctx, input, key, table, params ?? const {});
+    final patch = params ?? const <String, dynamic>{};
+    // A pending write under another key that sets one of these fields goes
+    // first, or its older value would land after this one.
+    await _flushPendingFor(ctx, env, input.recordId,
+        (w) => w.key != key && w.data.keys.any(patch.containsKey));
+    return _debouncedUpdate(ctx, input, key, table, patch);
   }
+  // Every pending debounced write of this row goes first: flushed later, it
+  // would overwrite this write on the server with the older value.
+  await _flushPendingFor(ctx, env, input.recordId, (_) => true);
   final mutationId = await ctx(Fx.id(IdScope.mutation));
   final now = await ctx(Fx.now());
   Map<String, dynamic>? before;
@@ -144,7 +152,10 @@ Future<WriteResult> write(Ctx ctx, SagaEnv env, WriteInput input) async {
   return WriteResult(mutationId: mutationId, record: record);
 }
 
-/// Apply locally now, remember the merged patch, write the outbox row on flush.
+/// Apply locally now and remember the merged patch. Its outbox row is written
+/// in the same transaction as the local apply (and rewritten with every
+/// merge), so a restart inside the delay loses nothing: boot loads the row like
+/// any other. The flush only queues it.
 Future<WriteResult> _debouncedUpdate(
   Ctx ctx,
   WriteInput input,
@@ -154,10 +165,25 @@ Future<WriteResult> _debouncedUpdate(
 ) async {
   final existing = await ctx(Fx.stateRead((s) => s.pendingWrites[key]));
   final now = await ctx(Fx.now());
+  // A merged write never re-reads the before row: the first one wins.
   final before = existing != null
       ? existing.before
       : await ctx(Fx.localGet(table, input.recordId));
-  await ctx(Fx.localTx(planLocalOnlyUpdateTx(table, input.recordId, params)));
+  final firstAt = existing?.firstAt ?? now;
+  final mutationId = existing != null
+      ? existing.mutationId
+      : await ctx(Fx.id(IdScope.mutation));
+  await ctx(Fx.localTx([
+    ...planLocalOnlyUpdateTx(table, input.recordId, params),
+    ...planDeferredOutboxRowTx(WritePlanInput(
+      recordId: input.recordId,
+      mutationId: mutationId,
+      table: table,
+      data: {...?existing?.data, ...params},
+      before: before,
+      now: firstAt,
+    )),
+  ]));
   final record = await ctx(Fx.localGet(table, input.recordId));
   await ctx(Fx.stateUpdate(r.mergePendingWrite(PendingWrite(
     key: key,
@@ -165,7 +191,8 @@ Future<WriteResult> _debouncedUpdate(
     recordId: input.recordId,
     data: params,
     before: before,
-    firstAt: existing?.firstAt ?? now,
+    firstAt: firstAt,
+    mutationId: mutationId,
   ))));
   await ctx(Fx.stateUpdate(r.markTableDirty(table)));
   final version = (record?['_00_rv'] as num?)?.toInt() ?? 0;
@@ -187,38 +214,55 @@ Future<WriteResult> _debouncedUpdate(
   return WriteResult(mutationId: '', record: record);
 }
 
-/// Timer target: turn the accumulated patch into one outbox row and drain.
+/// Timer target: queue the accumulated patch (its outbox row is already
+/// written) and drain.
 Future<void> flushWrite(Ctx ctx, SagaEnv env, String key) async {
   final pending = await ctx(Fx.stateRead((s) => s.pendingWrites[key]));
   if (pending == null) return;
-  await ctx(Fx.stateUpdate(r.clearPendingWrite(key)));
-  final mutationId = await ctx(Fx.id(IdScope.mutation));
+  // One update: the patch is never both pending and queued, nor neither.
+  await ctx(Fx.stateUpdate(r.compose([
+    r.clearPendingWrite(key),
+    r.outboxPush(OutboxItem(
+      id: pending.mutationId,
+      type: MutationEventType.update,
+      recordId: pending.recordId,
+      table: pending.table,
+      status: OutboxStatus.pending,
+      ackedAt: null,
+      attempts: 0,
+    )),
+  ])));
   final now = await ctx(Fx.now());
-  await ctx(Fx.localTx(planDeferredOutboxRowTx(WritePlanInput(
-    recordId: pending.recordId,
-    mutationId: mutationId,
-    table: pending.table,
-    data: {...pending.data},
-    before: pending.before,
-    now: now,
-  ))));
-  await ctx(Fx.stateUpdate(r.outboxPush(OutboxItem(
-    id: mutationId,
-    type: MutationEventType.update,
-    recordId: pending.recordId,
-    table: pending.table,
-    status: OutboxStatus.pending,
-    ackedAt: null,
-    attempts: 0,
-  ))));
   await ctx(Fx.emit(MutationEmittedEvent(MutationEvent(
     type: MutationEventType.update,
-    mutationId: RecordId.parse(mutationId),
+    mutationId: RecordId.parse(pending.mutationId),
     recordId: parseRecordIdString(pending.recordId),
     data: {...pending.data},
     createdAt: DateTime.fromMillisecondsSinceEpoch(now),
   ))));
   await ctx(Fx.dispatch(const Drain()));
+}
+
+/// Flush, in mint order, the pending debounced writes of [recordId] that
+/// [pick] selects, ahead of a write that must not overtake them.
+Future<void> _flushPendingFor(
+  Ctx ctx,
+  SagaEnv env,
+  String recordId,
+  bool Function(PendingWrite) pick,
+) async {
+  final due = await ctx(Fx.stateRead((s) => [
+        for (final w in s.pendingWrites.values)
+          if (w.recordId == recordId && pick(w)) w,
+      ]));
+  due.sort((a, b) {
+    final byId = a.mutationId.compareTo(b.mutationId);
+    return byId != 0 ? byId : a.key.compareTo(b.key);
+  });
+  for (final w in due) {
+    await ctx(Fx.timerClear('debounce:${w.key}'));
+    await flushWrite(ctx, env, w.key);
+  }
 }
 
 /// The local table an outbox row lives in. Exposed so the drain can read rows

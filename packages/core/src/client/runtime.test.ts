@@ -257,6 +257,48 @@ describe('Runtime state hooks', () => {
   });
 });
 
+describe('Runtime reconnect', () => {
+  it('a reconnect inside the cooldown re-registers the query that gave up while away, and only that one', async () => {
+    const ok = (result: unknown) => ({ status: 'OK' as const, result });
+    const registered: string[] = [];
+    const now = 1_700_000_000_000;
+    const { rt } = make(
+      {
+        now,
+        remote: {
+          queryResponses: async (sql: string, vars?: Record<string, any>) => {
+            if (sql === 'RETURN $auth.id') return [ok('user:u1')];
+            if (sql.startsWith('fn::query::register($config)')) {
+              registered.push(String(vars!.config.id));
+              return [ok(null), ok([]), ok({ rowCount: 0, state: 'ready' }), ok([])];
+            }
+            return [];
+          },
+        },
+        services: { 'remote.sessionIds': () => ['s1'] },
+      },
+      {
+        ...buildState([
+          buildEntry({ def: { hash: 'a', tableName: 'thread', surql: 'SELECT * FROM thread' }, lifecycle: { remote: 'registered' } }),
+          buildEntry({ def: { hash: 'b', tableName: 'thread', surql: 'SELECT * FROM thread' }, lifecycle: { remote: 'failed' }, registerAttempts: 1 }),
+        ]),
+        userId: 'user:u1',
+        sessionId: 'salt',
+        bucketId: 'user:u1',
+        primed: true,
+        sync: { ...buildState().sync, lastReconnectRefetchAt: now - 2000 },
+      }
+    );
+    await rt.dispatch({ type: 'ConnectionChanged', state: 'disconnected' });
+    await rt.dispatch({ type: 'ConnectionChanged', state: 'connected' });
+    expect(rt.state.queries.get('b')!.registerAttempts).toBe(0);
+    for (let i = 0; i < 10; i++) await tick();
+    expect(registered).toEqual([String(rt.state.queries.get('b')!.def.id)]);
+    expect(rt.state.queries.get('a')!.lifecycle.remote).toBe('registered');
+    expect(rt.state.queries.get('b')!.lifecycle.remote).toBe('registered');
+  });
+});
+
 describe('Runtime sign-up', () => {
   it('the page ends up owning one remote row per query when its registration races the auth flip', async () => {
     // threads-e2e, canary.350: the list mounts as the sign-up resolves and

@@ -1,3 +1,4 @@
+import 'package:spooky_core/src/client/router.dart' show route;
 import 'package:spooky_core/src/kernel/effects.dart';
 import 'package:spooky_core/src/kernel/events.dart';
 import 'package:spooky_core/src/modules/query_builder.dart' show RelationPlan;
@@ -6,8 +7,10 @@ import 'package:spooky_core/src/query/sql.dart' as sql;
 import 'package:spooky_core/src/state/client_state.dart';
 import 'package:spooky_core/src/state/lifecycle.dart';
 import 'package:spooky_core/src/state/reducers.dart' as r;
+import 'package:spooky_core/src/surreal/value.dart' show RecordId;
 import 'package:spooky_core/src/testing/build.dart';
 import 'package:spooky_core/src/testing/run_pure.dart';
+import 'package:spooky_core/src/types.dart' show MutationEventType;
 import 'package:test/test.dart';
 
 import '../saga_helpers.dart';
@@ -142,6 +145,59 @@ void main() {
       );
       expect(out.state.outbox.map((i) => i.id), ['fresh']);
       expect(out.timers['ack-prune']!.ms, 30000);
+      // Only an expired DELETE held an id out of the fetch plan.
+      expect(out.dispatched.whereType<FetchRows>(), isEmpty);
+    });
+
+    test(
+        'an expired acked delete fetches the row another client created again',
+        () async {
+      // Membership names thing:x again at version 3; the acked delete kept it
+      // out of the fetch plan for the window.
+      final out = await runPure<void>(
+        ackPrune,
+        now: 100000,
+        state: r.setIdentity(primed: true)(buildState([
+          buildEntry(
+            def: buildDefinition(hash: 'a'),
+            lifecycle: const QueryLifecycle(
+                phase: QueryPhase.live,
+                remote: RemotePhase.registered,
+                fetchDepth: 0,
+                notified: false),
+            remoteArray: [('thing:x', 3)],
+          ),
+        ], [
+          r.outboxReplace([
+            buildOutboxItem(
+                id: 'm1',
+                type: MutationEventType.delete,
+                recordId: 'thing:x',
+                status: OutboxStatus.acked,
+                ackedAt: 0),
+          ]),
+        ])),
+        handlers: defaults(),
+      );
+      expect(out.state.outbox, isEmpty);
+      final fetch = out.dispatched.whereType<FetchRows>().single;
+      // The fetch it starts now pulls the body.
+      final fetched = await runPure<void>(
+        (ctx) => route(env(), fetch).saga(ctx),
+        state: out.state,
+        handlers: defaults(over: {
+          'remote.query': (_, __) => [
+                const StatementResult.ok([
+                  {'id': 'thing:x', 'title': 'again'}
+                ])
+              ],
+        }),
+      );
+      final sent = fetched.ofKind('remote.query').cast<RemoteQuery>().single;
+      expect(sent.bodies, isTrue);
+      expect([for (final id in sent.vars!['ids'] as List) (id as RecordId).id],
+          ['x']);
+      expect(fetched.state.versions['thing:x'], 3);
     });
 
     test('nothing acked: no timer', () async {

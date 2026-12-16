@@ -1,3 +1,4 @@
+import 'package:spooky_core/src/client/router.dart' show route;
 import 'package:spooky_core/src/kernel/constants.dart';
 import 'package:spooky_core/src/kernel/effects.dart';
 import 'package:spooky_core/src/kernel/events.dart';
@@ -307,6 +308,72 @@ void main() {
       expect(back.dispatched.whereType<EnsureRegistered>(), isEmpty);
       expect(
           back.state.queries['a']!.lifecycle.remote, RemotePhase.registered);
+    });
+
+    test(
+        'a reconnect inside the cooldown restarts registrations that gave up',
+        () async {
+      // "a" is on the server; "b" ran out of retries while the client was
+      // away, so it is on none.
+      final dropped = await runPure<void>(
+        (ctx) =>
+            connectionChanged(ctx, env(), ConnectionState.disconnected),
+        state: buildState([
+          buildEntry(def: buildDefinition(hash: 'a'), lifecycle: registered),
+          buildEntry(def: buildDefinition(hash: 'b'), lifecycle: registered),
+        ], [
+          r.setIdentity(userId: 'user:u1'),
+          r.patchSync(lastReconnectRefetchAt: 1000),
+          r.applyLifecycle('b', const RemoteFailedEvent()),
+          r.bumpRegisterAttempts('b'),
+        ]),
+        handlers: defaults(),
+      );
+      final back = await runPure<void>(
+        (ctx) => connectionChanged(ctx, env(), ConnectionState.connected),
+        state: dropped.state,
+        now: 3000,
+        handlers: defaults(),
+      );
+      expect(back.state.queries['b']!.registerAttempts, 0);
+      expect(back.dispatched.map((e) => e.type),
+          ['EnsureRegistered', 'LiveStart', 'Drain']);
+      final ensure = back.dispatched.first as EnsureRegistered;
+      expect((ensure.requireAuth, ensure.attempt), (true, 0));
+
+      // Settle: run the registration work the reconnect started, through the
+      // router, as the runtime would.
+      final queue = <RuntimeEvent>[ensure];
+      final settled = await runPure<void>(
+        (ctx) async {
+          while (queue.isNotEmpty) {
+            await route(env(), queue.removeAt(0)).saga(ctx);
+          }
+        },
+        state: back.state,
+        handlers: defaults(over: {
+          'dispatch': (e, __) {
+            final event = (e as DispatchEffect).event;
+            if (event is EnsureRegistered || event is RegisterRemote) {
+              queue.add(event);
+            }
+            return null;
+          },
+          'remote.query': (e, __) =>
+              (e as RemoteQuery).sql == r'RETURN $auth.id'
+                  ? const [StatementResult.ok('user:u1')]
+                  : registerAnswer(primary: const [], meta: readyMeta(0)),
+        }),
+      );
+      final registers = settled
+          .ofKind('remote.query')
+          .cast<RemoteQuery>()
+          .where((q) => q.sql.contains('fn::query::register'));
+      expect(registers, hasLength(1));
+      expect(settled.state.queries['a']!.lifecycle.remote,
+          RemotePhase.registered);
+      expect(settled.state.queries['b']!.lifecycle.remote,
+          RemotePhase.registered);
     });
   });
 

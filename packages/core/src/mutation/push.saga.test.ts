@@ -3,10 +3,11 @@ import { RecordId } from 'surrealdb';
 import { runPure } from '../testing/run-pure';
 import { buildEntry, buildOutboxItem, buildState } from '../testing/build';
 import * as R from '../state/reducers';
+import { NO_BASE, type ClientState } from '../state/client-state';
 import { defaultEnv } from '../query/env';
 import { drain, loadOutbox, refreshFailedCount, rollback } from './push.saga';
 import type { StatementResult } from '../kernel/effects';
-import { BATCH_SKIPPED, type PendingMutationRow } from './rows';
+import { ACK_REFUSED, BATCH_SKIPPED, type PendingMutationRow } from './rows';
 
 const env = defaultEnv({ tables: [{ name: 'thing', columns: {} }] } as any, { outboxBatchSize: 2 });
 const ok = (result: unknown = null): StatementResult => ({ status: 'OK', result });
@@ -64,8 +65,8 @@ describe('drain', () => {
       },
     });
     expect(pushed).toEqual([
-      `LET $ok0 = { CREATE ONLY $id0 SET a = $d0_a; true };\nLET $ok1 = { IF !$ok0 { THROW "${BATCH_SKIPPED}" }; CREATE ONLY $id1 SET a = $d1_a; true }`,
-      'LET $ok0 = { CREATE ONLY $id0 SET a = $d0_a; true }',
+      `LET $ok0 = { CREATE ONLY $id0 SET a = $d0_a; true };\nLET $ok1 = { IF !$ok0 { THROW "${BATCH_SKIPPED}" }; CREATE ONLY $id1 SET a = $d1_a; true };\nRETURN [$ok0, $ok1]`,
+      'LET $ok0 = { CREATE ONLY $id0 SET a = $d0_a; true };\nRETURN [$ok0]',
     ]);
     expect(out.state.outbox.every((i) => i.status === 'acked' && i.ackedAt === 500)).toBe(true);
     expect(out.log.filter((e) => e.kind === 'local.query' && (e as any).sql === 'DELETE $mid')).toHaveLength(3);
@@ -185,7 +186,9 @@ describe('drain', () => {
     const tolerant = (i: number) =>
       `LET $was${i} = (SELECT * FROM ONLY $id${i}); IF ($was${i} = NONE) OR ($was${i}.a != $d${i}_a) { CREATE ONLY $id${i} SET a = $d${i}_a }`;
     expect(pushed[0]).not.toContain('$was');
-    expect(pushed[1]).toBe(`LET $ok0 = { ${tolerant(0)}; true };\nLET $ok1 = { IF !$ok0 { THROW "${BATCH_SKIPPED}" }; ${tolerant(1)}; true }`);
+    expect(pushed[1]).toBe(
+      `LET $ok0 = { ${tolerant(0)}; true };\nLET $ok1 = { IF !$ok0 { THROW "${BATCH_SKIPPED}" }; ${tolerant(1)}; true };\nRETURN [$ok0, $ok1]`
+    );
     expect(again.emitted.filter((e) => e.type === 'mutation:rolled-back')).toEqual([]);
     expect(again.state.outbox.map((i) => i.status)).toEqual(['acked', 'acked']);
   });
@@ -247,6 +250,239 @@ describe('drain', () => {
   });
 });
 
+describe('drain: an acked UPDATE settles the version the client holds', () => {
+  const thing1 = new RecordId('thing', '1');
+  const update = (n: number, base: number) =>
+    pendingRow(n, 'update', { recordId: 'thing:1', data: { a: n }, beforeRecord: { id: 'thing:1', a: 0, _00_rv: base } });
+  const updateItem = (n: number, inDoubt?: boolean) =>
+    buildOutboxItem({ id: `_00_pending_mutations:m${n}`, recordId: 'thing:1', type: 'update', ...(inDoubt ? { inDoubt } : {}) });
+
+  /**
+   * Outbox UPDATEs of `thing:1` (`rows`), the local row at `local` (its
+   * `_00_rv`, also the held version), and the server answering the batch with
+   * one ledger probe per row.
+   */
+  async function pushProbed(
+    rows: PendingMutationRow[],
+    local: number,
+    probes: Array<Record<string, unknown>>,
+    opts: {
+      role?: ClientState['tabRole'];
+      extra?: Parameters<typeof buildState>[1];
+      inDoubt?: boolean;
+      state?: ClientState;
+      /** The stored row instead of one at `local`; null: not stored. */
+      localRow?: Record<string, unknown> | null;
+    } = {}
+  ) {
+    let localRv = local;
+    const merged: number[] = [];
+    const reads: number[] = [];
+    const out = await runPure(drain(env), {
+      state: opts.state ?? {
+        ...buildState(
+          [buildEntry({ def: { hash: 'q', tableName: 'thing' } })],
+          R.outboxReplace(rows.map((r) => updateItem(Number(r.id.slice(r.id.indexOf(':m') + 2)), opts.inDoubt))),
+          R.setVersions([['thing:1', local]]),
+          ...(opts.extra ? [opts.extra] : [])
+        ),
+        tabRole: opts.role ?? 'solo',
+      },
+      handlers: {
+        'local.query': (e: any) => {
+          if (e.sql === 'SELECT * FROM $ids') return [rows];
+          if (e.sql === 'SELECT * FROM ONLY $id') {
+            expect(e.vars.id).toEqual(thing1);
+            reads.push(localRv);
+            if (opts.localRow !== undefined) return opts.localRow === null ? [] : [opts.localRow];
+            return [{ id: thing1, a: 1, _00_rv: localRv }];
+          }
+          return [];
+        },
+        'local.execute': (e: any) => {
+          expect(e.query.sql).toBe('BEGIN TRANSACTION;\nUPDATE ONLY $id MERGE $patch;\nCOMMIT TRANSACTION;');
+          expect(e.vars.id).toEqual(thing1);
+          localRv = e.vars.patch._00_rv;
+          merged.push(localRv);
+        },
+        'remote.query': () => [...rows.map(() => ok()), ok(probes.map((p) => ({ ok: true, ...p })))],
+      },
+    });
+    expect(out.state.outbox.every((i) => i.status === 'acked')).toBe(true);
+    const fetched = out.dispatched.filter((d) => d.type === 'FetchRows').length;
+    return { out, localRv, merged, reads, fetched };
+  }
+
+  it('an UPDATE the server built on the same version keeps the guess', async () => {
+    const { out, localRv, merged, fetched } = await pushProbed([update(1, 1)], 2, [{ vb: 1, va: 2 }]);
+    expect(out.state.versions.get('thing:1')).toBe(2);
+    expect(localRv).toBe(2);
+    expect(merged).toEqual([]);
+    expect(fetched).toBe(0);
+  });
+
+  it('an UPDATE that changed nothing on the server lowers the guess', async () => {
+    // SurrealDB wrote nothing, so the ledger stayed at 1: holding 2 would hide
+    // the next client's write (version 2) for good.
+    const { out, localRv, fetched } = await pushProbed([update(1, 1)], 2, [{ vb: 1, va: 1 }], { role: 'leader' });
+    expect(out.state.versions.get('thing:1')).toBe(1);
+    expect(localRv).toBe(1);
+    expect(fetched).toBe(0);
+    // Followers took the same guess from the write's ingest.
+    expect(out.emitted).toContainEqual({ type: 'tabs:broadcast', message: { type: 'version-settled', recordId: 'thing:1', version: 1 } });
+  });
+
+  it("a debounced write's inflated local version comes down to the server's", async () => {
+    // Five merged keystrokes bumped the local row five times; the server saw one UPDATE.
+    const { out, localRv } = await pushProbed([update(1, 1)], 6, [{ vb: 1, va: 2 }]);
+    expect(out.state.versions.get('thing:1')).toBe(2);
+    expect(localRv).toBe(2);
+  });
+
+  it("an UPDATE built on an older version than the server's drops the row for a fetch", async () => {
+    // Another client's write (version 2) landed first: the local body lacks it
+    // whatever version the server ends at.
+    const { out, localRv, fetched } = await pushProbed([update(1, 1)], 2, [{ vb: 2, va: 2 }], { role: 'leader' });
+    expect(out.state.versions.has('thing:1')).toBe(false);
+    expect(localRv).toBe(0);
+    expect(fetched).toBe(1);
+    expect(out.emitted).toContainEqual({ type: 'tabs:broadcast', message: { type: 'version-settled', recordId: 'thing:1', version: null } });
+  });
+
+  it('an update of a row another client deleted drops the guess', async () => {
+    // The UPDATE found no row and changed nothing; a later re-creation of the
+    // id may reach the guessed version 3 with a body this client never saw.
+    const { out, localRv, merged, fetched } = await pushProbed([update(1, 2)], 3, [{ ex: false }], { role: 'leader' });
+    expect(out.state.versions.has('thing:1')).toBe(false);
+    expect(localRv).toBe(0);
+    expect(merged).toEqual([0]);
+    // No membership names a missing row: nothing to fetch yet.
+    expect(fetched).toBe(0);
+    expect(out.emitted).toContainEqual({ type: 'tabs:broadcast', message: { type: 'version-settled', recordId: 'thing:1', version: null } });
+    // A row that is there with versions reads as before.
+    const there = await pushProbed([update(1, 1)], 2, [{ vb: 1, va: 1, ex: true }]);
+    expect(there.out.state.versions.get('thing:1')).toBe(1);
+    expect(there.localRv).toBe(1);
+  });
+
+  it('reads a row the client does not store, or stores without a version, as no version to correct', async () => {
+    // Not stored: nothing to reset, the held version still goes.
+    const gone = await pushProbed([update(1, 2)], 3, [{ ex: false }], { localRow: null });
+    expect(gone.out.state.versions.has('thing:1')).toBe(false);
+    expect(gone.merged).toEqual([]);
+    // Stored without `_00_rv`: read as 0, nothing above the server's to lower.
+    const bare = await pushProbed([update(1, 1)], 2, [{ vb: 1, va: 1, ex: true }], { localRow: { id: thing1, a: 1 } });
+    expect(bare.out.state.versions.get('thing:1')).toBe(1);
+    expect(bare.merged).toEqual([]);
+  });
+
+  it('an UPDATE whose stored row records no base leaves the guess as it is', async () => {
+    const noBase = pendingRow(1, 'update', { recordId: 'thing:1', data: { a: 1 }, beforeRecord: { id: 'thing:1', a: 0 } });
+    const { out, merged, fetched } = await pushProbed([noBase], 2, [{ vb: 5, va: 6, ex: true }]);
+    expect(out.state.versions.get('thing:1')).toBe(2);
+    expect(merged).toEqual([]);
+    expect(fetched).toBe(0);
+  });
+
+  it('the next update is judged against what the last one left, across drains', async () => {
+    // m1 changed nothing (the server stayed at 1) while a debounced patch of
+    // the row was built on m1's guess (2). Another client then took the server
+    // to 2; the patch flushes in a later drain and must not take that 2 for
+    // its own base.
+    const debounced = R.mergePendingWrite({ key: 'thing:1', table: 'thing', recordId: 'thing:1', data: { a: 9 }, before: { id: 'thing:1', _00_rv: 2 }, firstAt: 0, mirrorId: null });
+    const first = await pushProbed([update(1, 1)], 3, [{ vb: 1, va: 1, ex: true }], { extra: debounced });
+    expect(first.out.state.updateBases.get('thing:1')).toBe(1);
+    expect(first.out.state.versions.get('thing:1')).toBe(3);
+    expect(first.localRv).toBe(3);
+    // The flush queues the patch's row; the next drain pushes it.
+    const flushed = R.compose(R.clearPendingWrite('thing:1'), R.outboxPush(updateItem(2)))(first.out.state);
+    const second = await pushProbed([update(2, 2)], 3, [{ vb: 2, va: 3, ex: true }], { state: flushed });
+    expect(second.out.state.versions.has('thing:1')).toBe(false);
+    expect(second.out.state.updateBases.size).toBe(0);
+    expect(second.localRv).toBe(0);
+    expect(second.fetched).toBe(1);
+  });
+
+  it('an in-doubt update has no trusted base', async () => {
+    // An earlier attempt may have committed, or the row was loaded at boot
+    // with a guess whose base is gone: even a matching base proves nothing.
+    const { out, localRv, fetched } = await pushProbed([update(1, 1)], 2, [{ vb: 1, va: 2, ex: true }], { inDoubt: true });
+    expect(out.state.versions.has('thing:1')).toBe(false);
+    expect(localRv).toBe(0);
+    expect(fetched).toBe(1);
+  });
+
+  it('an in-doubt update the server skipped as already applied drops the guess and fetches', async () => {
+    // With acks the server found this row among its client's applied ids and
+    // answered no versions: the local guess cannot be checked.
+    const { out, localRv, fetched } = await pushProbed([update(1, 1)], 2, [{ applied: true }], { inDoubt: true });
+    expect(out.state.versions.has('thing:1')).toBe(false);
+    expect(localRv).toBe(0);
+    expect(fetched).toBe(1);
+  });
+
+  it('an acked write without a probe: a CREATE or DELETE forgets the base, an UPDATE with writes still pending leaves none trusted', async () => {
+    const based = R.setUpdateBase('thing:1', 5);
+    const ack = (type: PendingMutationRow['mutationType'], extra: Parameters<typeof buildState>[1]) =>
+      runPure(drain(env), {
+        state: buildState([], R.outboxReplace([buildOutboxItem({ id: '_00_pending_mutations:m1', recordId: 'thing:1', type })]), based, extra),
+        handlers: {
+          'local.query': (e: any) => (e.sql === 'SELECT * FROM $ids' ? [[pendingRow(1, type, { recordId: 'thing:1' })]] : []),
+          // No RETURN statement in the answer: no probe.
+          'remote.query': () => [ok()],
+        },
+      });
+    const debounced = R.mergePendingWrite({ key: 'thing:1', table: 'thing', recordId: 'thing:1', data: { a: 9 }, before: null, firstAt: 0, mirrorId: null });
+    expect((await ack('create', debounced)).state.updateBases.size).toBe(0);
+    expect((await ack('delete', debounced)).state.updateBases.size).toBe(0);
+    expect((await ack('update', debounced)).state.updateBases.get('thing:1')).toBe(NO_BASE);
+    expect((await ack('update', R.compose())).state.updateBases.size).toBe(0);
+  });
+
+  it('a probe without ledger versions changes nothing', async () => {
+    const { out, localRv, reads, fetched } = await pushProbed([update(1, 1)], 2, [{}]);
+    expect(out.state.versions.get('thing:1')).toBe(2);
+    expect(localRv).toBe(2);
+    expect(reads).toEqual([]);
+    expect(fetched).toBe(0);
+    expect(out.emitted.some((e) => e.type === 'tabs:broadcast' && (e.message as any).type === 'version-settled')).toBe(false);
+  });
+
+  it("a second UPDATE of the row in the same drain is checked against the first one's result; a pending write keeps the guess", async () => {
+    // m1 changed nothing (ledger stays 1) while m2 was still queued; m2 was
+    // built on the local guess 2 but the server ran it on 1, where m1 left it.
+    const { out, localRv, merged, fetched } = await pushProbed([update(1, 1), update(2, 2)], 3, [
+      { vb: 1, va: 1 },
+      { vb: 1, va: 2 },
+    ]);
+    expect(merged).toEqual([2]);
+    expect(localRv).toBe(2);
+    expect(out.state.versions.get('thing:1')).toBe(2);
+    expect(fetched).toBe(0);
+    // A debounced patch of the row still to flush: the guess stays.
+    const debounced = R.mergePendingWrite({ key: 'thing:1', table: 'thing', recordId: 'thing:1', data: { a: 9 }, before: null, firstAt: 0, mirrorId: null });
+    const held = await pushProbed([update(1, 1)], 2, [{ vb: 1, va: 1 }], { extra: debounced });
+    expect(held.out.state.versions.get('thing:1')).toBe(2);
+    expect(held.localRv).toBe(2);
+  });
+
+  it("a failed local version write is logged, the push still stands", async () => {
+    const out = await runPure(drain(env), {
+      state: buildState([], R.outboxReplace([updateItem(1)]), R.setVersions([['thing:1', 2]])),
+      handlers: {
+        'local.query': (e: any) => (e.sql === 'SELECT * FROM $ids' ? [[update(1, 1)]] : e.sql === 'SELECT * FROM ONLY $id' ? [{ id: thing1, _00_rv: 2 }] : []),
+        'local.execute': () => {
+          throw new Error('locked');
+        },
+        'remote.query': () => [ok(), ok([{ ok: true, vb: 1, va: 1 }])],
+      },
+    });
+    expect(out.state.outbox[0].status).toBe('acked');
+    expect(out.state.versions.get('thing:1')).toBe(1);
+    expect(out.emitted).toContainEqual(expect.objectContaining({ type: 'log', level: 'warn', message: "could not correct a row's version after a push" }));
+  });
+});
+
 describe('rollback', () => {
   it('create: tray move first, local delete, circuit DELETE, version dropped, owner relay when leading', async () => {
     const order: string[] = [];
@@ -261,6 +497,8 @@ describe('rollback', () => {
     });
     expect(order).toEqual(['tray', 'revert', 'circuit:DELETE']);
     expect(out.state.versions.has('thing:1')).toBe(false);
+    // Another client may hold the id: with the version gone, the fetcher pulls its row.
+    expect(out.dispatched).toEqual([{ type: 'FetchRows' }]);
     expect(out.state.failedCount).toBe(1);
     expect(out.state.dirty.has('q')).toBe(true);
     expect(out.emitted).toContainEqual({ type: 'tabs:sendTo', tabId: 'tabz', message: expect.objectContaining({ type: 'mutation-rolled-back' }) });
@@ -274,6 +512,7 @@ describe('rollback', () => {
       handlers: { 'local.execute': () => undefined, 'ssp.ingest': (e: any) => expect(e.records[0].op).toBe('UPDATE') },
     });
     expect(upd.state.versions.get('thing:1')).toBe(7);
+    expect(upd.dispatched).toEqual([{ type: 'FetchRows' }]);
     const del = await runPure(rollback(env, pendingRow(1, 'delete'), { message: 'x', kind: 'application' }), {
       state: stateWith([1]),
       handlers: { 'local.execute': () => undefined, 'ssp.ingest': (e: any) => expect(e.records[0].op).toBe('CREATE') },
@@ -324,6 +563,92 @@ describe('rollback', () => {
   });
 });
 
+describe('drain: client acks', () => {
+  const ackId = '_00_pending_mutations:1700000000000_0001_ca';
+  const signedIn = () =>
+    buildState([], R.outboxReplace([buildOutboxItem({ id: ackId, recordId: 'thing:1', type: 'create' })]), (s) => ({ ...s, userId: 'user:u1' }));
+  const handlers = (remote: (e: any) => unknown) => ({
+    'local.query': (e: any) => (e.sql === 'SELECT * FROM $ids' ? [[pendingRow(1, 'create', { id: ackId, recordId: 'thing:1' })]] : []),
+    'remote.query': remote,
+  });
+
+  it.each([
+    ['a missing table', "The table '_00_client' does not exist"],
+    ['a dropped ack', `An error occurred: ${ACK_REFUSED}`],
+  ])('a server without _00_client (%s) gets the push again without acks: no rollback, no loop', async (_case, refusal) => {
+    const pushed: string[] = [];
+    const out = await runPure(drain(env), {
+      state: signedIn(),
+      handlers: handlers((e: any) => {
+        pushed.push(e.sql);
+        return e.sql.includes('_00_client') ? [err(refusal), ok([null])] : [ok(), ok([true])];
+      }),
+    });
+    expect(pushed).toHaveLength(2);
+    expect(pushed[0]).toContain("UPSERT type::record('_00_client'");
+    expect(pushed[1]).not.toContain('_00_client');
+    expect(out.state.clientAcksUnsupported).toBe(true);
+    expect(out.state.failedCount).toBe(0);
+    expect(out.state.outbox[0].status).toBe('acked');
+    expect(out.emitted).toContainEqual(
+      expect.objectContaining({ type: 'log', level: 'warn', message: 'the server has no _00_client; pushing without acks (migrate the server schema)' })
+    );
+    // Not signed in: no acks at all.
+    const anon = await runPure(drain(env), {
+      state: buildState([], R.outboxReplace([buildOutboxItem({ id: ackId, recordId: 'thing:1', type: 'create' })])),
+      handlers: handlers((e: any) => (pushed.push(e.sql), [ok(), ok([true])])),
+    });
+    expect(pushed[2]).not.toContain('_00_client');
+    expect(anon.state.clientAcksUnsupported).toBe(false);
+  });
+
+  it('a whole request refused over _00_client goes out again without acks', async () => {
+    const pushed: string[] = [];
+    const out = await runPure(drain(env), {
+      state: signedIn(),
+      handlers: handlers((e: any) => {
+        pushed.push(e.sql);
+        if (e.sql.includes('_00_client')) throw new Error("Parse error: the table '_00_client' does not exist");
+        return [ok(), ok([true])];
+      }),
+    });
+    expect(pushed).toHaveLength(2);
+    expect(pushed[1]).not.toContain('_00_client');
+    expect(out.state.clientAcksUnsupported).toBe(true);
+    expect(out.state.failedCount).toBe(0);
+    expect(out.state.outbox[0].status).toBe('acked');
+    // Once off, an error naming `_00_client` is an ordinary rejection.
+    const off = await runPure(drain(env), {
+      state: { ...signedIn(), clientAcksUnsupported: true },
+      handlers: { ...handlers(() => [err("The table '_00_client' does not exist")]), 'local.execute': () => undefined, 'ssp.ingest': () => undefined },
+    });
+    expect(off.state.failedCount).toBe(1);
+  });
+});
+
+describe('loadOutbox (reload)', () => {
+  it("a leader reloading a follower's rows keeps its own in-doubt flags; rows it never saw were never sent", async () => {
+    const stored = [pendingRow(1, 'update'), pendingRow(2, 'update'), pendingRow(3, 'update')];
+    const held = buildState(
+      [],
+      R.outboxReplace([
+        buildOutboxItem({ id: '_00_pending_mutations:m1', recordId: 'thing:1', type: 'update', inDoubt: true }),
+        buildOutboxItem({ id: '_00_pending_mutations:m2', recordId: 'thing:2', type: 'update' }),
+      ])
+    );
+    const handlers = { 'local.query': (e: any) => (e.sql.startsWith('SELECT * FROM _00_pending_mutations') ? [stored] : []) };
+    const reloaded = await runPure(loadOutbox(env, { reload: true }), { state: { ...held, tabRole: 'leader' }, handlers });
+    expect(reloaded.state.outbox.map((i) => [i.id, i.inDoubt])).toEqual([
+      ['_00_pending_mutations:m1', true],
+      ['_00_pending_mutations:m2', undefined],
+      ['_00_pending_mutations:m3', undefined],
+    ]);
+    // Boot, a bucket switch or a takeover: another session may have sent any of them.
+    const loaded = await runPure(loadOutbox(env), { state: held, handlers });
+    expect(loaded.state.outbox.map((i) => i.inDoubt)).toEqual([true, true, true]);
+  });
+});
+
 describe('loadOutbox / refreshFailedCount', () => {
   it('mirrors pending rows, sends unreplayable ones to the tray, refreshes the count, starts a drain', async () => {
     const out = await runPure(loadOutbox(env), {
@@ -343,7 +668,8 @@ describe('loadOutbox / refreshFailedCount', () => {
     expect(out.emitted).toContainEqual(expect.objectContaining({ type: 'mutation:rolled-back', mutationId: '_00_pending_mutations:bad' }));
     expect(out.emitted).toContainEqual(expect.objectContaining({ type: 'mutation:rolled-back', mutationId: '' }));
     expect(out.state.failedCount).toBe(4);
-    expect(out.dispatched).toEqual([{ type: 'Drain' }, { type: 'AdoptPendingWrites' }]);
+    // Each unreplayable row's rollback asks for a fetch, then the drain starts.
+    expect(out.dispatched).toEqual([{ type: 'FetchRows' }, { type: 'FetchRows' }, { type: 'FetchRows' }, { type: 'Drain' }, { type: 'AdoptPendingWrites' }]);
     const empty = await runPure(loadOutbox(env), { state: buildState(), handlers: { 'local.query': () => [] } });
     expect(empty.dispatched).toEqual([{ type: 'AdoptPendingWrites' }]);
     const missingTable = await runPure(refreshFailedCount(), {

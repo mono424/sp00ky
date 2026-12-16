@@ -72,6 +72,7 @@ void main() {
           data: {'n': 1},
           before: null,
           firstAt: 0,
+          mutationId: 'm3',
         )),
       ]);
       expect(sel.unsyncedRecordIds(s).toList()..sort(), ['thing:1', 'thing:3']);

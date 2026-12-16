@@ -20,7 +20,7 @@ use crate::state::lifecycle::{LifecycleEvent, RemotePhase};
 use crate::state::reducers as r;
 use crate::state::selectors::{evictable, retained, shortest_ttl_ms};
 use crate::state::OutboxStatus;
-use crate::types::QueryHash;
+use crate::types::{MutationEventType, QueryHash};
 use crate::value::{table_of, RecordId};
 
 /// One tick for every query in state: evict the ones nobody has watched for a
@@ -108,9 +108,23 @@ pub async fn evict_query(ctx: &Ctx, hash: &str) -> Result<()> {
 }
 
 /// Drop acked outbox items membership never named within the grace window.
+///
+/// An acked DELETE held its id out of the fetch plan for the window. When
+/// another client created the id again meanwhile, membership already names
+/// the new row and nothing else would pull it: dropping the delete fetches.
 pub async fn ack_prune(ctx: &Ctx) -> Result<()> {
     let now = ctx.now()?;
+    let delete_expires = ctx.read(|s| {
+        s.outbox.iter().any(|i| {
+            i.kind == MutationEventType::Delete
+                && i.status == OutboxStatus::Acked
+                && i.acked_at.is_some_and(|at| now - at >= ACK_GRACE_MS as i64)
+        })
+    })?;
     ctx.update(|s| r::outbox_prune_acked(s, now, ACK_GRACE_MS))?;
+    if delete_expires {
+        ctx.dispatch(RuntimeEvent::FetchRows)?;
+    }
     if ctx.read(|s| s.outbox.iter().any(|i| i.status == OutboxStatus::Acked))? {
         ctx.timer_set("ack-prune", ACK_GRACE_MS, RuntimeEvent::AckPrune)?;
     }

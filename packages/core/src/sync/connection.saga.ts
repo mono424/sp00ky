@@ -31,7 +31,22 @@ export function* connectionChanged(env: SagaEnv, connection: ConnectionState): S
     // the last refetch registered are still on the server, but LIVE died with
     // the socket and nothing else restarts it: skipping it here left the
     // client on the membership poll until a reconnect outside the window.
-    yield fx.state.update(R.patchSync({ needsResubscribe: false }));
+    //
+    // A registration that gave up while the client was away is the
+    // exception: it is on no server, and nothing else re-drives it while
+    // other sync rounds succeed (self-heal runs only while degraded), so its
+    // query stayed empty until a reconnect outside the window. It starts over
+    // here.
+    const failed = (yield fx.state.read((s) =>
+      [...s.queries.values()].filter((e) => e.lifecycle.remote === 'failed').map((e) => e.def.hash)
+    )) as string[];
+    yield fx.state.update(
+      R.compose(
+        R.patchSync({ needsResubscribe: false }),
+        ...failed.flatMap((hash) => [R.applyLifecycle(hash, { type: 'remote-dropped' }), R.resetRegisterAttempts(hash)])
+      )
+    );
+    if (failed.length > 0) yield fx.dispatch({ type: 'EnsureRegistered', requireAuth: true, attempt: 0 });
   } else {
     yield fx.state.update(
       R.compose(

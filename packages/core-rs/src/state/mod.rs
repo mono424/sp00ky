@@ -121,8 +121,14 @@ pub enum TabRole {
     Follower,
 }
 
-/// A debounced update accumulating locally until its flush writes the outbox
-/// row.
+/// An [`ClientState::update_bases`] entry no server version equals.
+pub const NO_BASE: i64 = i64::MIN;
+
+/// A debounced update accumulating locally until its flush queues it.
+///
+/// Its outbox row is written with the first local apply and rewritten with
+/// every merge, so a restart inside the delay still pushes the patch; the
+/// flush only hands `mutation_id` to the drain.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PendingWrite {
     pub key: String,
@@ -131,6 +137,7 @@ pub struct PendingWrite {
     pub data: Object,
     pub before: Option<Object>,
     pub first_at: i64,
+    pub mutation_id: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -188,6 +195,14 @@ pub struct ClientState {
     pub versions: BTreeMap<String, i64>,
     pub outbox: Vec<OutboxItem>,
     pub pending_writes: BTreeMap<String, PendingWrite>,
+    /// Per record with writes still pending: the server version the next
+    /// UPDATE of it was built on, as the last acknowledged one left it, or
+    /// [`NO_BASE`] once that is unknown. See
+    /// `mutation::push::settle_update_version`.
+    pub update_bases: BTreeMap<String, i64>,
+    /// The server refused `_00_client` (its schema predates it): pushes go
+    /// out without acks for the rest of the session.
+    pub client_acks_unsupported: bool,
     /// Channel peers' unconfirmed creates and deletes, by record id.
     pub peer_writes: BTreeMap<String, PeerWrite>,
     pub failed_count: usize,
@@ -233,6 +248,8 @@ impl ClientState {
             versions: BTreeMap::new(),
             outbox: Vec::new(),
             pending_writes: BTreeMap::new(),
+            update_bases: BTreeMap::new(),
+            client_acks_unsupported: false,
             peer_writes: BTreeMap::new(),
             failed_count: 0,
             dirty: BTreeSet::new(),

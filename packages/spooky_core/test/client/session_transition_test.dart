@@ -18,7 +18,11 @@ class Accounts extends FakeAuthRemote {
 
   @override
   Future<List<dynamic>> query(String sql, [Map<String, dynamic>? vars]) {
-    if (sql.contains(r'$auth.id')) return super.query(sql, vars);
+    // An identity read. A push names `$auth.id` too, in its `_00_client` acks,
+    // but it is sync traffic and stays unavailable.
+    if (sql.contains(r'$auth.id') && !sql.contains('_00_client')) {
+      return super.query(sql, vars);
+    }
     throw const SocketException('Sync unavailable');
   }
 }

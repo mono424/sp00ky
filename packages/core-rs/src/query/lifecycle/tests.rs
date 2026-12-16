@@ -226,6 +226,47 @@ async fn ack_prune_drops_expired_acked_items_and_rearms_while_some_remain() {
     .await;
 }
 
+#[tokio::test]
+async fn an_expired_acked_delete_fetches_the_row_created_again_meanwhile() {
+    run_local(async {
+        // Another client created thing:x again after this client's delete;
+        // membership names it at 3, and the delete kept it out of the plan.
+        let mut delete = build_outbox_item("d", MutationEventType::Delete, "thing:x");
+        delete.status = OutboxStatus::Acked;
+        delete.acked_at = Some(0);
+        let (rig, _) = rig_of(
+            vec![entry(
+                "q",
+                QueryPhase::Live,
+                RemotePhase::Registered,
+                &[("thing:x", 3)],
+            )],
+            |s| {
+                primed(s);
+                s.outbox = vec![delete];
+            },
+        );
+        rig.remote.answer_with(|_, _| {
+            Ok(results(vec![Ok(
+                json!([{"id": "thing:x", "title": "again"}]),
+            )]))
+        });
+        rig.set_now(100_000);
+        rig.run(|ctx| async move { ack_prune(&ctx).await })
+            .await
+            .unwrap();
+        rig.settle().await;
+        assert!(rig.state().outbox.is_empty());
+        assert_eq!(rig.state().versions.get("thing:x"), Some(&3));
+        assert!(rig
+            .log
+            .named("remote.query")
+            .iter()
+            .any(|c| c.args.contains("SELECT * FROM $ids")));
+    })
+    .await;
+}
+
 // ---- gc_tick ------------------------------------------------------------------------
 
 fn gc_state(versions: &[&str]) -> impl FnOnce(&mut ClientState) {

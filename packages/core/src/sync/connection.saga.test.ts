@@ -46,6 +46,23 @@ describe('connectionChanged', () => {
     expect(back.dispatched).not.toContainEqual(expect.objectContaining({ type: 'EnsureRegistered' }));
     expect(back.state.queries.get('a')!.lifecycle.remote).toBe('registered');
   });
+  it('a reconnect inside the cooldown restarts registrations that gave up while away', async () => {
+    // "a" is on the server; "b" ran out of retries while the client was away,
+    // so it is on none.
+    const away = R.patchSync({ lastReconnectRefetchAt: 1000 })(
+      buildState([
+        buildEntry({ def: { hash: 'a' }, lifecycle: { remote: 'registered' } }),
+        buildEntry({ def: { hash: 'b' }, lifecycle: { remote: 'failed' }, registerAttempts: 1 }),
+      ])
+    );
+    const dropped = await runPure(connectionChanged(env, 'disconnected'), { state: away });
+    const back = await runPure(connectionChanged(env, 'connected'), { state: dropped.state, now: 3000 });
+    expect(back.state.queries.get('a')!.lifecycle.remote).toBe('registered');
+    expect(back.state.queries.get('b')!.lifecycle.remote).toBe('unregistered');
+    expect(back.state.queries.get('b')!.registerAttempts).toBe(0);
+    expect(back.state.sync).toMatchObject({ needsResubscribe: false, lastReconnectRefetchAt: 1000 });
+    expect(back.dispatched).toEqual([{ type: 'EnsureRegistered', requireAuth: true, attempt: 0 }, { type: 'LiveStart' }, { type: 'Drain' }]);
+  });
 });
 
 describe('syncOutcome', () => {

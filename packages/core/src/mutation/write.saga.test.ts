@@ -239,6 +239,102 @@ describe('write', () => {
   });
 });
 
+describe('write: pending debounced writes of the row go first', () => {
+  const byRecord = { debounced: { key: 'recordId' as const } };
+  /** A debounced update of `thing:1` with `data`, on top of `state`. */
+  const debounce = async (state: ReturnType<typeof withQuery>, data: Record<string, unknown>, options: any = { debounced: true }) =>
+    runPure(write(env, { kind: 'update', recordId: 'thing:1', data, options }), {
+      state,
+      handlers: {
+        'local.query': () => [{ id: rid, a: 0, b: 0, _00_rv: 1 }],
+        'local.execute': () => ({ target: { id: rid, ...data, _00_rv: 2 } }),
+        'ssp.ingest': () => undefined,
+      },
+    });
+
+  it('a plain write flushes the pending debounced writes of its row first, oldest first, and clears their timers', async () => {
+    const pendingOf = (key: string, recordId: string, data: Record<string, unknown>, firstAt: number, mirrorId: string | null = null) =>
+      R.mergePendingWrite({ key, table: 'thing', recordId, data, before: { id: rid, a: 0, _00_rv: 1 }, firstAt, mirrorId });
+    const state = R.compose(
+      pendingOf('thing:1::b', 'thing:1', { b: 2 }, 20),
+      pendingOf('thing:1::a', 'thing:1', { a: 1 }, 10, '_00_pending_writes:w1'),
+      pendingOf('thing:2::a', 'thing:2', { a: 7 }, 5)
+    )(withQuery());
+    const executed: any[] = [];
+    const out = await runPure(write(env, { kind: 'update', recordId: 'thing:1', data: { a: 3 } }), {
+      state,
+      handlers: {
+        'local.query': () => [{ id: rid, a: 1, b: 2, _00_rv: 3 }],
+        'local.execute': (e: any) => {
+          executed.push(e);
+          return e.query.sql.includes('_00_rv += 1') ? { target: { id: rid, a: 3, b: 2, _00_rv: 4 } } : undefined;
+        },
+        'ssp.ingest': () => undefined,
+      },
+    });
+    // The two pending writes of thing:1 reach the outbox first, in the order
+    // they were first written, and the mirrored one leaves `_00_pending_writes`
+    // in the same transaction; thing:2's is left alone.
+    expect(executed.map((e) => e.vars.data)).toEqual([{ a: 1 }, { b: 2 }, { a: 3 }]);
+    expect(executed[0].query.sql).toContain('DELETE $wid');
+    expect(executed[0].vars.wid).toEqual(new RecordId('_00_pending_writes', 'w1'));
+    expect(executed[1].query.sql).not.toContain('DELETE $wid');
+    expect(out.state.outbox.map((i) => [i.id, i.type, i.recordId])).toEqual([
+      ['mutation-1', 'update', 'thing:1'],
+      ['mutation-2', 'update', 'thing:1'],
+      ['mutation-3', 'update', 'thing:1'],
+    ]);
+    expect(out.result.mutationId).toBe('mutation-3');
+    expect([...out.state.pendingWrites.keys()]).toEqual(['thing:2::a']);
+    expect(out.log.filter((e) => e.kind === 'timer.clear').map((e: any) => e.key)).toEqual(['debounce:thing:1::a', 'debounce:thing:1::b']);
+  });
+
+  it('the debounced value is queued before a plain update, create or delete made inside its delay', async () => {
+    for (const kind of ['update', 'create', 'delete'] as const) {
+      const first = await debounce(withQuery(), { a: 1 }, byRecord);
+      expect(first.state.pendingWrites.has('thing:1')).toBe(true);
+      const out = await runPure(write(env, { kind, recordId: 'thing:1', data: kind === 'delete' ? undefined : { a: 2 } }), {
+        state: first.state,
+        handlers: {
+          'local.query': () => [{ id: rid, a: 1, _00_rv: 2 }],
+          'local.execute': () => (kind === 'update' ? { target: { id: rid, a: 2, _00_rv: 3 } } : kind === 'create' ? { id: rid, a: 2 } : undefined),
+          'ssp.ingest': () => undefined,
+        },
+      });
+      expect(out.state.pendingWrites.size).toBe(0);
+      expect(out.log.some((e) => e.kind === 'timer.clear' && (e as any).key === 'debounce:thing:1')).toBe(true);
+      expect(out.state.outbox.map((i) => [i.id, i.type])).toEqual([
+        ['mutation-1', 'update'],
+        ['mutation-2', kind],
+      ]);
+    }
+    // Nothing pending: no flush, the write alone.
+    const alone = await runPure(write(env, { kind: 'delete', recordId: 'thing:1' }), {
+      state: withQuery(),
+      handlers: { 'local.query': () => [{ id: rid, a: 1 }], 'local.execute': () => undefined, 'ssp.ingest': () => undefined },
+    });
+    expect(alone.log.some((e) => e.kind === 'timer.clear')).toBe(false);
+    expect(alone.state.outbox.map((i) => i.id)).toEqual(['mutation-1']);
+  });
+
+  it('an overlapping debounced write under another key flushes the older one; a disjoint one waits', async () => {
+    // Keyed by record id, then by field set: both set `a`.
+    const first = await debounce(withQuery(), { a: 1 }, byRecord);
+    const second = await debounce(first.state, { a: 2 });
+    expect(second.state.outbox.map((i) => i.type)).toEqual(['update']);
+    expect([...second.state.pendingWrites.keys()]).toEqual(['thing:1::a']);
+    expect(second.log.some((e) => e.kind === 'timer.clear' && (e as any).key === 'debounce:thing:1')).toBe(true);
+    // `b` is not in the pending patch: nothing to flush.
+    const third = await debounce(second.state, { b: 5 });
+    expect(third.state.outbox).toHaveLength(1);
+    expect([...third.state.pendingWrites.keys()].sort()).toEqual(['thing:1::a', 'thing:1::b']);
+    // The same key merges, as before.
+    const fourth = await debounce(third.state, { a: 3 });
+    expect(fourth.state.outbox).toHaveLength(1);
+    expect(fourth.state.pendingWrites.get('thing:1::a')!.data).toEqual({ a: 3 });
+  });
+});
+
 describe('flushPendingWrites', () => {
   it('flushes every mirrored pending write now, leaves memory-only ones to their timer', async () => {
     const base = { table: 'thing', recordId: 'thing:1', data: { a: 1 }, before: null, firstAt: 0 };

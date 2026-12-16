@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import * as R from './reducers';
 import { buildEntry, buildOutboxItem, buildState } from '../testing/build';
-import { emptyState } from './client-state';
+import { emptyState, NO_BASE } from './client-state';
 
 const e = (hash: string, over: Parameters<typeof buildEntry>[0] = {}) => buildEntry({ ...over, def: { hash, ...over.def } });
 
@@ -244,6 +244,24 @@ describe('outbox', () => {
     expect(s.pendingWrites.size).toBe(0);
     expect(R.clearPendingWrite('k')(s)).toBe(s);
   });
+  it('update bases: set, forget, unchanged is the same state; a bucket switch wipes them', () => {
+    const s0 = buildState();
+    const s1 = R.setUpdateBase('thing:1', 2)(s0);
+    expect(s1.updateBases.get('thing:1')).toBe(2);
+    expect(R.setUpdateBase('thing:1', 2)(s1)).toBe(s1);
+    const s2 = R.setUpdateBase('thing:1', NO_BASE)(s1);
+    expect(s2.updateBases.get('thing:1')).toBe(NO_BASE);
+    expect(R.setUpdateBase('thing:1', null)(s2).updateBases.size).toBe(0);
+    expect(R.setUpdateBase('thing:9', null)(s0)).toBe(s0);
+    expect(R.clearBucketState()(s2).updateBases.size).toBe(0);
+  });
+  it('client acks: marking them unsupported once, again is the same state', () => {
+    const s0 = buildState([]);
+    const s1 = R.markClientAcksUnsupported()(s0);
+    expect(s1.clientAcksUnsupported).toBe(true);
+    expect(R.markClientAcksUnsupported()(s1)).toBe(s1);
+  });
+
   it('setFailedCount', () => {
     const s0 = buildState();
     const s1 = R.setFailedCount(2)(s0);

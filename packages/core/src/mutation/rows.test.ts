@@ -147,12 +147,27 @@ describe('remoteBatch', () => {
     ]);
     // Chained: each statement runs only if the one before it committed.
     const skip = `IF !$ok0 { THROW "${rows.BATCH_SKIPPED}" }; `;
+    // An UPDATE also reads the ledger version on either side of it (where the
+    // ledger row exists) and whether the row is there, and the last statement
+    // answers every row's block value.
+    const update = (i: number) =>
+      `LET $vk = type::record('_00_version', [$id${i}]); LET $vb = IF record::exists($vk) { $vk.version }; UPDATE $id${i} MERGE $data${i} RETURN NONE; { ok: true, vb: $vb, va: IF record::exists($vk) { $vk.version }, ex: record::exists($id${i}) }`;
     expect(sql.split(';\n')).toEqual([
       'LET $ok0 = { CREATE ONLY $id0 SET a = $d0_a; true }',
-      `LET $ok1 = { ${skip}UPDATE $id1 MERGE $data1; true }`,
+      `LET $ok1 = { ${skip}${update(1)} }`,
       `LET $ok2 = { ${skip.replace('$ok0', '$ok1')}DELETE $id2; true }`,
-      `LET $ok3 = { ${skip.replace('$ok0', '$ok2')}UPDATE $id3 MERGE $data3; true }`,
+      `LET $ok3 = { ${skip.replace('$ok0', '$ok2')}${update(3)} }`,
+      'RETURN [$ok0, $ok1, $ok2, $ok3]',
     ]);
+    expect(sql).toBe(
+      [
+        'LET $ok0 = { CREATE ONLY $id0 SET a = $d0_a; true }',
+        `LET $ok1 = { IF !$ok0 { THROW "${rows.BATCH_SKIPPED}" }; LET $vk = type::record('_00_version', [$id1]); LET $vb = IF record::exists($vk) { $vk.version }; UPDATE $id1 MERGE $data1 RETURN NONE; { ok: true, vb: $vb, va: IF record::exists($vk) { $vk.version }, ex: record::exists($id1) } }`,
+        `LET $ok2 = { IF !$ok1 { THROW "${rows.BATCH_SKIPPED}" }; DELETE $id2; true }`,
+        `LET $ok3 = { IF !$ok2 { THROW "${rows.BATCH_SKIPPED}" }; LET $vk = type::record('_00_version', [$id3]); LET $vb = IF record::exists($vk) { $vk.version }; UPDATE $id3 MERGE $data3 RETURN NONE; { ok: true, vb: $vb, va: IF record::exists($vk) { $vk.version }, ex: record::exists($id3) } }`,
+        'RETURN [$ok0, $ok1, $ok2, $ok3]',
+      ].join(';\n')
+    );
     expect(vars).toEqual({
       id0: rid('thing', '1'),
       d0_a: 1,
@@ -162,7 +177,76 @@ describe('remoteBatch', () => {
       id3: rid('thing', '4'),
       data3: {},
     });
-    expect(rows.remoteBatch([{ id: 'm', mutationType: 'create', recordId: 'thing:9', tableName: 'thing', createdAt: 0, v: 2 }]).sql).toBe('LET $ok0 = { CREATE ONLY $id0 SET ; true }');
+    expect(rows.remoteBatch([{ id: 'm', mutationType: 'create', recordId: 'thing:9', tableName: 'thing', createdAt: 0, v: 2 }]).sql).toBe(
+      'LET $ok0 = { CREATE ONLY $id0 SET ; true };\nRETURN [$ok0]'
+    );
+  });
+
+  it('with acks every row records itself, and an in-doubt row is skipped once committed', () => {
+    const id = (n: string, client: string) => `_00_pending_mutations:1700000000000_000${n}_${client}`;
+    const [a, x, b, c, legacy] = [id('1', 'ca'), id('2', 'cb'), id('3', 'ca'), id('4', 'ca'), '_00_pending_mutations:m9'];
+    const row = (rid: string, mutationType: rows.PendingMutationRow['mutationType'], recordId: string, data?: Record<string, unknown>): rows.PendingMutationRow => ({
+      id: rid,
+      mutationType,
+      recordId,
+      tableName: 'thing',
+      data,
+      createdAt: 0,
+      v: 2,
+    });
+    const { sql, vars } = rows.remoteBatch(
+      [row(a, 'update', 'thing:1', { x: 1 }), row(x, 'delete', 'thing:9'), row(b, 'delete', 'thing:2'), row(c, 'create', 'thing:3', { x: 1 }), row(legacy, 'delete', 'thing:4')],
+      new Set([a, x, b]),
+      true
+    );
+    const stmts = sql.split(';\n');
+    const guard = (prev: number) => `IF !$ok${prev} { THROW "${rows.BATCH_SKIPPED}" }; `;
+    const ack = (i: number) =>
+      `IF array::len((UPSERT type::record('_00_client', [$auth.id, $c${i}]) SET last = $m${i}, at = time::now() RETURN VALUE id)) = 0 { THROW "sp00ky: the server refused the _00_client ack" }`;
+    const last = (i: number) => `LET $last = type::record('_00_client', [$auth.id, $c${i}]).last; IF $last != NONE AND $a${i} CONTAINS $last`;
+    // In doubt: skipped when the last id applied for its client is it or one
+    // of that client's later in-doubt rows; a skipped UPDATE answers no versions.
+    expect(stmts[0]).toBe(
+      `LET $ok0 = { ${last(0)} { { ok: true, applied: true } } ELSE { LET $vk = type::record('_00_version', [$id0]); LET $vb = IF record::exists($vk) { $vk.version }; UPDATE $id0 MERGE $data0 RETURN NONE; ${ack(0)}; { ok: true, vb: $vb, va: IF record::exists($vk) { $vk.version }, ex: record::exists($id0) } } }`
+    );
+    expect(stmts[1]).toBe(`LET $ok1 = { ${guard(0)}${last(1)} { true } ELSE { DELETE $id1; ${ack(1)}; true } }`);
+    expect(stmts[2]).toBe(`LET $ok2 = { ${guard(1)}${last(2)} { true } ELSE { DELETE $id2; ${ack(2)}; true } }`);
+    // Not in doubt: it records itself and runs.
+    expect(stmts[3]).toBe(`LET $ok3 = { ${guard(2)}CREATE ONLY $id3 SET x = $d3_x; ${ack(3)}; true }`);
+    // A legacy id names no client: no ack.
+    expect(stmts[4]).toBe(`LET $ok4 = { ${guard(3)}DELETE $id4; true }`);
+    expect(stmts[5]).toBe('RETURN [$ok0, $ok1, $ok2, $ok3, $ok4]');
+    // Each in-doubt row carries its own client's in-doubt ids from itself on, in batch order.
+    expect(vars.a0).toEqual([a, b]);
+    expect(vars.a1).toEqual([x]);
+    expect(vars.a2).toEqual([b]);
+    expect(vars).not.toHaveProperty('a3');
+    expect([vars.c0, vars.c1, vars.c2, vars.c3]).toEqual(['ca', 'cb', 'ca', 'ca']);
+    expect([vars.m0, vars.m3]).toEqual([a, c]);
+    expect(vars).not.toHaveProperty('m4');
+    // Without acks (anonymous, or a server without `_00_client`): as before.
+    expect(rows.remoteBatch([row(a, 'delete', 'thing:1')], new Set([a])).sql).toBe('LET $ok0 = { DELETE $id0; true };\nRETURN [$ok0]');
+    expect(rows.isClientAckError("The table '_00_client' does not exist")).toBe(true);
+    // A dropped ack (a table auto-created with PERMISSIONS NONE) throws this.
+    expect(rows.ACK_REFUSED).toBe('sp00ky: the server refused the _00_client ack');
+    expect(rows.isClientAckError(`An error occurred: ${rows.ACK_REFUSED}`)).toBe(true);
+    expect(rows.isClientAckError('Database record `thing:1` already exists')).toBe(false);
+  });
+
+  it('updateProbes read the last statement per row', () => {
+    const ok = (result: unknown = null) => ({ status: 'OK' as const, result });
+    const results = [ok(), ok(), ok(), ok([true, { ok: true, vb: 1, va: 2, ex: true }, { ok: true }])];
+    expect(rows.updateProbes(results, 3)).toEqual([null, { before: 1, after: 2, exists: true }, { before: null, after: null, exists: null }]);
+    // Fewer items than rows (a row that did not run reads as NONE): no probe.
+    expect(rows.updateProbes([ok(), ok(), ok([{ ok: true, vb: 3, va: 4 }])], 2)).toEqual([{ before: 3, after: 4, exists: null }, null]);
+    // A row another client deleted: gone, and no versions read.
+    expect(rows.updateProbes([ok(), ok([{ ok: true, ex: false }])], 1)).toEqual([{ before: null, after: null, exists: false }]);
+    // Non-numeric versions and a non-boolean `ex` are unknown.
+    expect(rows.updateProbes([ok(), ok([{ ok: true, vb: 'x', va: Number.NaN, ex: 'false' }])], 1)).toEqual([{ before: null, after: null, exists: null }]);
+    // No last statement (a cut answer), an error in it, or not an array: nothing known.
+    expect(rows.updateProbes(results.slice(0, 3), 3)).toEqual([null, null, null]);
+    expect(rows.updateProbes([...results.slice(0, 3), { status: 'ERR' as const, error: 'boom' }], 3)).toEqual([null, null, null]);
+    expect(rows.updateProbes([...results.slice(0, 3), ok({ vb: 1 })], 3)).toEqual([null, null, null]);
   });
 
   it('an in-doubt CREATE is a no-op when the server row matches every field no later in-doubt row of it may have changed', () => {

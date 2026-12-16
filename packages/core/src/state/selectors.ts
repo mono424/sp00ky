@@ -116,6 +116,11 @@ export const hasAckedWrites = (s: ClientState): boolean => s.outbox.some((i) => 
 export const pendingMutationCount = (s: ClientState): number =>
   s.outbox.filter((i) => i.status === 'pending').length;
 
+/** A write of `recordId` still to reach the server: a pending outbox item or a debounced patch. */
+export const hasPendingWrite = (s: ClientState, recordId: string): boolean =>
+  s.outbox.some((i) => i.status === 'pending' && i.recordId === recordId) ||
+  [...s.pendingWrites.values()].some((w) => w.recordId === recordId);
+
 /**
  * Subscribed queries with traffic the user is waiting on. Unsubscribed queries
  * (background `preload` / hover warm-ups) and background re-verification or

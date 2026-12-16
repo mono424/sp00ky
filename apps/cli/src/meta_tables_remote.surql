@@ -302,6 +302,23 @@ DEFINE FIELD OVERWRITE record_id ON TABLE _00_version TYPE record;
 DEFINE FIELD OVERWRITE version ON TABLE _00_version TYPE int;
 DEFINE INDEX OVERWRITE idx_record_id ON TABLE _00_version COLUMNS record_id UNIQUE;
 
+-- ==================================================
+-- SPOOKY CLIENT ACKS
+-- The id of the last outbox mutation the server applied for each client,
+-- keyed by the signed-in user and the client id the mutation id carries
+-- (_00_client:[user:u1, 'k3x9a2bq']). Every pushed row writes it in its own
+-- transaction, so after a push whose answer was lost the client can ask which
+-- of the rows it sends again already committed, instead of applying them a
+-- second time over what other clients wrote since. See
+-- `spooky_core::mutation::rows::remote_batch`. A signed-in user reads and
+-- writes only rows keyed by itself; anonymous clients do not use the table.
+-- ==================================================
+DEFINE TABLE OVERWRITE _00_client SCHEMALESS
+    PERMISSIONS
+      FOR select, create, update
+        WHERE $auth.id != NONE AND record::id(id)[0] = $auth.id
+      FOR delete NONE;
+
 -- CRDT and cursor state live inline on the parent record itself —
 -- `@crdt`-only fields hold a base64 LoroDoc snapshot directly; `@crdt
 -- @cursor` fields hold an `option<object> FLEXIBLE` of shape `{ state,

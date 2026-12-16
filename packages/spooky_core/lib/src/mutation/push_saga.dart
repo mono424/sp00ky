@@ -101,15 +101,21 @@ Future<void> drain(Ctx ctx, SagaEnv env) async {
     }
     if (rows.isEmpty) continue;
 
-    final req = remoteBatch(rows, inDoubt: {
+    final inDoubt = {
       for (final i in batch)
         if (i.inDoubt) i.id
-    });
+    };
+    final acks = state.userId != null && !state.clientAcksUnsupported;
+    final req = remoteBatch(rows, inDoubt: inDoubt, acks: acks);
     List<StatementResult> results;
     try {
       results = await ctx(Fx.remoteWrite(req.sql,
           vars: req.vars, timeoutMs: env.pushTimeoutMs));
     } catch (error) {
+      if (acks && isClientAckError(error.toString())) {
+        await _acksUnsupported(ctx, error.toString());
+        continue;
+      }
       if (classifySyncError(error) == 'application') {
         // The whole request was rejected before any statement ran: treat the
         // head as rejected and keep the rest for the next round.
@@ -136,6 +142,8 @@ Future<void> drain(Ctx ctx, SagaEnv env) async {
     }
 
     final now = await ctx(Fx.now());
+    final probes = updateProbes(results, rows.length);
+    var refetch = false;
     int? cutAt;
     for (var i = 0; i < rows.length; i++) {
       final row = rows[i];
@@ -163,11 +171,34 @@ Future<void> drain(Ctx ctx, SagaEnv env) async {
           recordId: row.recordId,
           eventType: row.mutationType,
         )));
+        final probe = probes[i];
+        if (probe != null) {
+          if (await _settleUpdateVersion(
+              ctx, row, probe, inDoubt.contains(row.id))) {
+            refetch = true;
+          }
+        } else {
+          // A CREATE or DELETE starts the record over: no UPDATE after it is
+          // built on what an earlier one left. An UPDATE whose probe never
+          // came leaves no trusted base.
+          await ctx(Fx.stateUpdate((s) => r.setUpdateBase(
+              row.recordId,
+              row.mutationType == MutationEventType.update &&
+                      _hasPendingWrite(s, row.recordId)
+                  ? noBase
+                  : null)(s)));
+        }
         continue;
       }
       // An earlier statement in this batch was rejected, so this one never
       // ran: the next round sends it again.
       if (res.error?.contains(batchSkipped) ?? false) break;
+      // The server has no `_00_client`: nothing of this row ran, and the next
+      // round sends it again without acks.
+      if (acks && isClientAckError(res.error ?? '')) {
+        await _acksUnsupported(ctx, res.error!);
+        break;
+      }
       if (classifySyncError(res.error) == 'network') {
         cutAt = i;
         break;
@@ -180,6 +211,7 @@ Future<void> drain(Ctx ctx, SagaEnv env) async {
             message: res.error ?? 'unknown', kind: FailedErrorKind.application),
       );
     }
+    if (refetch) await ctx(Fx.dispatch(const FetchRows()));
     await ctx(Fx.timerSet('ack-prune', ackGraceMs, const AckPrune()));
     await ctx(Fx.dispatch(
         SyncOutcome(cutAt == null, cutAt == null ? null : 'push interrupted')));
@@ -191,6 +223,120 @@ Future<void> drain(Ctx ctx, SagaEnv env) async {
       return;
     }
   }
+}
+
+/// Push without `_00_client` acks from now on (see [remoteBatch]).
+Future<void> _acksUnsupported(Ctx ctx, String message) async {
+  await ctx(Fx.stateUpdate(r.markClientAcksUnsupported()));
+  await ctx(Fx.log(
+      LogLevel.warn,
+      'the server has no _00_client; pushing without acks '
+      '(migrate the server schema)',
+      {'error': message}));
+}
+
+/// Whether a write of [id] is still to reach the server: a pending outbox item
+/// or a debounced patch not flushed yet.
+bool _hasPendingWrite(ClientState s, String id) =>
+    s.outbox.any((o) => o.status == OutboxStatus.pending && o.recordId == id) ||
+    s.pendingWrites.values.any((w) => w.recordId == id);
+
+/// Settle what the client holds for a row after the server acknowledged an
+/// UPDATE of it, from what the UPDATE read in its transaction (see
+/// [UpdateProbe]). Answers whether a fetch is due.
+///
+/// The write was built on `base`: the version the last acknowledged UPDATE of
+/// the row left while writes of it stayed pending ([ClientState.updateBases]),
+/// else the local row's `_00_rv` when the write was made. An in-doubt row has
+/// no trusted base: an earlier attempt may have committed, and a row loaded at
+/// boot carries the guesses of a run whose bases are gone.
+/// - The row was not there after the UPDATE (another client deleted it): the
+///   write changed nothing, and the guessed version may be the one a later
+///   re-create of the id gets. The row's `_00_rv` is reset to 0 and its held
+///   version dropped. No fetch: no membership names a missing row.
+/// - The server held another version (`before != base`): another client wrote
+///   in between, or an earlier attempt of this one already committed. The
+///   local body is not the server's at any version: reset as above, and fetch.
+///   A later write of the row, built on 0, lands here again until a fetch has
+///   brought the server's body.
+/// - The server built on `base`: the local body is the server's at `after`.
+///   Once no other write of the row is pending, the held version and the
+///   row's `_00_rv` come down to `after` where the client guessed higher: an
+///   UPDATE that changed nothing on the server left the ledger where it was,
+///   and a debounced write bumped the local row once per merge.
+///
+/// Versions only ever come down here. A low one costs at most a fetch; a high
+/// one hides a newer body for good.
+Future<bool> _settleUpdateVersion(
+  Ctx ctx,
+  PendingMutationRow row,
+  UpdateProbe probe,
+  bool inDoubt,
+) async {
+  final id = row.recordId;
+  final table = row.tableName;
+  final pending = await ctx(Fx.stateRead((s) => _hasPendingWrite(s, id)));
+  // What the next UPDATE of the row is built on, while one is pending.
+  Future<void> setBase(int? base) async {
+    await ctx(Fx.stateUpdate(r.setUpdateBase(id, pending ? base : null)));
+  }
+
+  Future<int?> localRv() async {
+    final local = await ctx(Fx.localGet(table, id));
+    return local == null ? null : (numInt(local['_00_rv']) ?? 0);
+  }
+
+  Future<void> setRv(int rv) async {
+    try {
+      await ctx(Fx.localTx(
+          [PutOp(table, id, {'_00_rv': rv}, mode: WriteMode.merge)]));
+    } catch (error) {
+      await ctx(Fx.log(
+          LogLevel.warn,
+          "could not correct a row's version after a push",
+          {'id': id, 'error': error}));
+    }
+  }
+
+  Future<void> forget() async {
+    final rv = await localRv();
+    if (rv != null && rv != 0) await setRv(0);
+    await ctx(Fx.stateUpdate(r.deleteVersions([id])));
+  }
+
+  if (probe.exists == false) {
+    await setBase(noBase);
+    await forget();
+    return false;
+  }
+  // An in-doubt row has no trusted base, and one the server skipped as
+  // already applied answers no versions at all.
+  if (inDoubt) {
+    await setBase(probe.after ?? noBase);
+    await forget();
+    return true;
+  }
+  final before = probe.before;
+  final after = probe.after;
+  if (before == null || after == null) {
+    await setBase(noBase);
+    return false;
+  }
+  final base = await ctx(Fx.stateRead((s) => s.updateBases[id])) ??
+      numInt(row.beforeRecord?['_00_rv']);
+  await setBase(after);
+  if (base != null && base != before) {
+    await forget();
+    return true;
+  }
+  if (base == null || pending) return false;
+  final rv = await localRv();
+  if (rv != null && rv > after) await setRv(after);
+  final held = await ctx(Fx.stateRead((s) => s.versions[id]));
+  if (held != null && held > after) {
+    await ctx(Fx.stateUpdate(r.setVersions([(id, after)])));
+  }
+  return false;
 }
 
 /// Undo one rejected mutation. Order matters: the tray row is written and the
@@ -259,6 +405,10 @@ Future<void> rollback(
         [(row.recordId, (before!['_00_rv'] as num).toInt())])));
   }
   await ctx(Fx.stateUpdate(r.markTableDirty(row.tableName)));
+  // The revert can leave a stale body, or none, under an id the server holds
+  // (a rejected create of an id another client won): with the version
+  // dropped or lowered, the fetcher pulls the server's row.
+  await ctx(Fx.dispatch(const FetchRows()));
   await ctx(Fx.emit(MutationRolledBackEvent(
     mutationId: row.id,
     recordId: row.recordId,

@@ -8,8 +8,8 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use crate::kernel::ports::{IngestOp, IngestRecord, LocalOp};
-use crate::mutation::mutation_id::PENDING_TABLE;
+use crate::kernel::ports::{IngestOp, IngestRecord, LocalOp, StatementResult};
+use crate::mutation::mutation_id::{mutation_owner_client_id, PENDING_TABLE};
 use crate::state::{OutboxItem, OutboxStatus};
 use crate::types::{ColumnSchema, MutationEventType};
 use crate::utils::parse_query_params;
@@ -517,17 +517,20 @@ fn match_fields(
     )
 }
 
+/// Row `i`'s statement as its body and the value its block answers (see
+/// [`remote_batch`]): `true`, or an UPDATE's [`UpdateProbe`].
 fn remote_statement(
     rows: &[PendingMutationRow],
     i: usize,
     vars: &mut Object,
     in_doubt: &BTreeSet<String>,
-) -> String {
+) -> (String, String) {
     let row = &rows[i];
     vars.insert(
         format!("id{i}"),
         Value::RecordId(RecordId::parse(&row.record_id)),
     );
+    let done = || "true".to_string();
     match row.mutation_type {
         MutationEventType::Create => {
             let mut sets = Vec::new();
@@ -537,7 +540,7 @@ fn remote_statement(
             }
             let create = format!("CREATE ONLY $id{i} SET {}", sets.join(", "));
             let Some(fields) = match_fields(rows, i, in_doubt) else {
-                return create;
+                return (create, done());
             };
             // The CREATE runs unless the row is there and matches; on a
             // mismatch it fails with SurrealDB's own "already exists", a
@@ -545,9 +548,12 @@ fn remote_statement(
             let differs: Vec<String> = std::iter::once(format!("($was{i} = NONE)"))
                 .chain(fields.iter().map(|k| format!("($was{i}.{k} != $d{i}_{k})")))
                 .collect();
-            format!(
-                "LET $was{i} = (SELECT * FROM ONLY $id{i}); IF {} {{ {create} }}",
-                differs.join(" OR ")
+            (
+                format!(
+                    "LET $was{i} = (SELECT * FROM ONLY $id{i}); IF {} {{ {create} }}",
+                    differs.join(" OR ")
+                ),
+                done(),
             )
         }
         MutationEventType::Update => {
@@ -556,10 +562,73 @@ fn remote_statement(
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
             vars.insert(format!("data{i}"), Value::Object(data));
-            format!("UPDATE $id{i} MERGE $data{i}")
+            // The ledger version on either side of the write, read in its
+            // transaction: see `UpdateProbe`. Behind `record::exists`: on a
+            // database without the ledger table a plain read throws, and the
+            // UPDATE would be rejected with it.
+            (
+                format!(
+                    "LET $vk = type::record('_00_version', [$id{i}]); \
+                     LET $vb = IF record::exists($vk) {{ $vk.version }}; \
+                     UPDATE $id{i} MERGE $data{i} RETURN NONE"
+                ),
+                format!(
+                    "{{ ok: true, vb: $vb, va: IF record::exists($vk) {{ $vk.version }}, \
+                     ex: record::exists($id{i}) }}"
+                ),
+            )
         }
-        MutationEventType::Delete => format!("DELETE $id{i}"),
+        MutationEventType::Delete => (format!("DELETE $id{i}"), done()),
     }
+}
+
+/// What the server's `_00_version` ledger read around one UPDATE of a
+/// [`remote_batch`], in the UPDATE's own transaction: the version it found
+/// (`before`) and the one it left (`after`). `None` where the ledger had no
+/// keyed row the caller may read.
+///
+/// `exists` is whether the row is there after the UPDATE: an UPDATE of a row
+/// another client deleted changes nothing, and whatever version the client
+/// guessed for it may be the one a later re-create of the id gets.
+///
+/// The client takes `held + 1` as the version its write will produce, and
+/// stops fetching once membership reaches it. That guess is wrong when the
+/// write was built on an older body than the server's (another client wrote
+/// in between) or changed nothing (SurrealDB writes no unchanged record, so
+/// no event bumps the ledger, and the SSP publishes no content-identical
+/// body): the server's version can then reach the guess while holding a body
+/// the client never saw. The probe tells the client which happened.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UpdateProbe {
+    pub before: Option<i64>,
+    pub after: Option<i64>,
+    pub exists: Option<bool>,
+}
+
+/// The per-row probes from the last statement of a [`remote_batch`] answer:
+/// `probes[i]` for row `i`, `None` for a row that is no UPDATE, did not run,
+/// or an answer without the statement.
+pub fn update_probes(results: &[StatementResult], rows: usize) -> Vec<Option<UpdateProbe>> {
+    let items = results
+        .get(rows)
+        .filter(|r| r.error().is_none())
+        .and_then(|r| r.clone().into_value());
+    let Some(Value::Array(items)) = items else {
+        return vec![None; rows];
+    };
+    (0..rows)
+        .map(|i| match items.get(i) {
+            Some(Value::Object(o)) => Some(UpdateProbe {
+                before: num_i64(o.get("vb")),
+                after: num_i64(o.get("va")),
+                exists: match o.get("ex") {
+                    Some(Value::Bool(b)) => Some(*b),
+                    _ => None,
+                },
+            }),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Many outbox rows as ONE multi-statement request. Statement `i` answers row
@@ -577,23 +646,99 @@ fn remote_statement(
 ///
 /// The chain cannot help when the answer itself is lost: the request may have
 /// committed any prefix of the batch. Rows named in `in_doubt` (mutation ids)
-/// are such rows. An UPDATE MERGE or a DELETE is safe to run twice, a CREATE
-/// is not, so an in-doubt CREATE checks the row already there first (see
-/// [`match_fields`]) and is a no-op when it is its own: the batch goes on in
-/// order, with no "already exists" to cut it.
-pub fn remote_batch(rows: &[PendingMutationRow], in_doubt: &BTreeSet<String>) -> (String, Object) {
+/// are such rows. Applied a second time, any of them can undo what another
+/// client wrote since: a CREATE brings back a row that was deleted, an UPDATE
+/// puts old values back, a DELETE removes a row created again.
+///
+/// With `acks` (a signed-in client on a server that has `_00_client`), every
+/// row also records its mutation id as the last one applied for the client
+/// that minted it, in its own transaction. An in-doubt row then carries the
+/// in-doubt ids of that client from itself on, in order; the server skips it
+/// when the last applied id is among them, as it already committed. Committed
+/// rows always form a prefix, so this needs no order on the ids themselves.
+/// Without `acks`, an in-doubt CREATE checks the row already there instead
+/// (see [`match_fields`]) and is a no-op when it is its own, and an in-doubt
+/// UPDATE or DELETE runs again.
+///
+/// The last statement answers every row's block value: `true`, an UPDATE's
+/// [`UpdateProbe`], or NONE for a row that did not run.
+pub fn remote_batch(
+    rows: &[PendingMutationRow],
+    in_doubt: &BTreeSet<String>,
+    acks: bool,
+) -> (String, Object) {
     let mut vars = Object::new();
-    let mut stmts = Vec::with_capacity(rows.len());
+    let mut stmts = Vec::with_capacity(rows.len() + 1);
     for i in 0..rows.len() {
         let guard = if i == 0 {
             String::new()
         } else {
             format!("IF !$ok{} {{ THROW \"{BATCH_SKIPPED}\" }}; ", i - 1)
         };
-        let statement = remote_statement(rows, i, &mut vars, in_doubt);
-        stmts.push(format!("LET $ok{i} = {{ {guard}{statement}; true }}"));
+        let (body, value) = remote_statement(rows, i, &mut vars, in_doubt);
+        let row = &rows[i];
+        let client = mutation_owner_client_id(&row.id).filter(|_| acks);
+        let statement = match client {
+            None => format!("{body}; {value}"),
+            Some(client) => {
+                vars.insert(format!("m{i}"), Value::String(row.id.clone()));
+                vars.insert(format!("c{i}"), Value::String(client.to_string()));
+                let acked = client_ack(i);
+                // A server whose schema predates `_00_client` refuses the row
+                // without an error (a record user's UPSERT even creates the
+                // table, locked): throw instead, which rolls the row back and
+                // sends the client to `is_client_ack_error`.
+                let ack = format!(
+                    "IF array::len((UPSERT {acked} SET last = $m{i}, at = time::now() RETURN VALUE id)) = 0 \
+                     {{ THROW \"{ACK_REFUSED}\" }}"
+                );
+                if in_doubt.contains(&row.id) {
+                    let later: Vec<Value> = rows[i..]
+                        .iter()
+                        .filter(|r| {
+                            in_doubt.contains(&r.id)
+                                && mutation_owner_client_id(&r.id) == Some(client)
+                        })
+                        .map(|r| Value::String(r.id.clone()))
+                        .collect();
+                    vars.insert(format!("a{i}"), Value::Array(later));
+                    let skipped = if row.mutation_type == MutationEventType::Update {
+                        "{ ok: true, applied: true }"
+                    } else {
+                        "true"
+                    };
+                    format!(
+                        "LET $last = {acked}.last; \
+                         IF $last != NONE AND $a{i} CONTAINS $last {{ {skipped} }} \
+                         ELSE {{ {body}; {ack}; {value} }}"
+                    )
+                } else {
+                    format!("{body}; {ack}; {value}")
+                }
+            }
+        };
+        stmts.push(format!("LET $ok{i} = {{ {guard}{statement} }}"));
     }
+    let oks: Vec<String> = (0..rows.len()).map(|i| format!("$ok{i}")).collect();
+    stmts.push(format!("RETURN [{}]", oks.join(", ")));
     (stmts.join(";\n"), vars)
+}
+
+/// The server row naming the last mutation applied for the client that minted
+/// row `i` (`$c<i>`, the client id its mutation id carries), of the signed-in
+/// user.
+fn client_ack(i: usize) -> String {
+    format!("type::record('_00_client', [$auth.id, $c{i}])")
+}
+
+/// What a row throws when the server did not record its ack.
+pub const ACK_REFUSED: &str = "sp00ky: the server refused the _00_client ack";
+
+/// Whether a statement error came from `_00_client` itself (a server whose
+/// schema predates it, or one that refuses it): the push goes out again
+/// without acks rather than taking the row for rejected.
+pub fn is_client_ack_error(message: &str) -> bool {
+    message.contains("_00_client")
 }
 
 // ---- rollback ----------------------------------------------------------------
@@ -922,20 +1067,147 @@ mod tests {
                 pending("_00_pending_mutations:c", Delete, "thing:c", None),
             ],
             &BTreeSet::new(),
+            false,
         );
         // Chained: each statement runs only if the one before it committed.
         let skip = |prev: usize| format!("IF !$ok{prev} {{ THROW \"{BATCH_SKIPPED}\" }}; ");
+        // An UPDATE also reads the ledger version on either side of it, and the
+        // last statement answers every row's block value.
         assert_eq!(
             sql.split(";\n").collect::<Vec<_>>(),
             vec![
                 "LET $ok0 = { CREATE ONLY $id0 SET x = $d0_x; true }".to_string(),
-                format!("LET $ok1 = {{ {}UPDATE $id1 MERGE $data1; true }}", skip(0)),
+                format!(
+                    "LET $ok1 = {{ {}LET $vk = type::record('_00_version', [$id1]); \
+                     LET $vb = IF record::exists($vk) {{ $vk.version }}; \
+                     UPDATE $id1 MERGE $data1 RETURN NONE; \
+                     {{ ok: true, vb: $vb, va: IF record::exists($vk) {{ $vk.version }}, \
+                     ex: record::exists($id1) }} }}",
+                    skip(0)
+                ),
                 format!("LET $ok2 = {{ {}DELETE $id2; true }}", skip(1)),
+                "RETURN [$ok0, $ok1, $ok2]".to_string(),
             ]
         );
         assert_eq!(vars["d0_x"], Value::Int(1));
         assert_eq!(vars["data1"], Value::Object(row(json!({"y": 2}))));
         assert_eq!(vars["id2"], Value::RecordId(RecordId::new("thing", "c")));
+    }
+
+    #[test]
+    fn update_probes_read_the_last_statement_per_row() {
+        let probe = |vb: Option<i64>, va: Option<i64>| {
+            let mut o = Object::new();
+            o.insert("ok".into(), Value::Bool(true));
+            if let Some(v) = vb {
+                o.insert("vb".into(), Value::Int(v));
+            }
+            if let Some(v) = va {
+                o.insert("va".into(), Value::Int(v));
+            }
+            o.insert("ex".into(), Value::Bool(vb.is_some()));
+            Value::Object(o)
+        };
+        let ok = || StatementResult(Ok(Value::None));
+        let results = vec![
+            ok(),
+            ok(),
+            ok(),
+            StatementResult(Ok(Value::Array(vec![
+                Value::Bool(true),
+                probe(Some(1), Some(2)),
+                probe(None, None),
+            ]))),
+        ];
+        assert_eq!(
+            update_probes(&results, 3),
+            vec![
+                None,
+                Some(UpdateProbe {
+                    before: Some(1),
+                    after: Some(2),
+                    exists: Some(true)
+                }),
+                Some(UpdateProbe {
+                    before: None,
+                    after: None,
+                    exists: Some(false)
+                }),
+            ]
+        );
+        // No last statement (a cut answer), or an error in it: nothing known.
+        assert_eq!(update_probes(&results[..3], 3), vec![None; 3]);
+        let mut failed = results.clone();
+        failed[3] = StatementResult(Err("boom".into()));
+        assert_eq!(update_probes(&failed, 3), vec![None; 3]);
+    }
+
+    #[test]
+    fn with_acks_every_row_records_itself_and_an_in_doubt_row_skips_once_committed() {
+        use MutationEventType::*;
+        let id = |n: &str, client: &str| format!("{PENDING_TABLE}:1700000000000_000{n}_{client}");
+        let (a, b, c, legacy) = (
+            id("1", "ca"),
+            id("2", "ca"),
+            id("3", "ca"),
+            "m9".to_string(),
+        );
+        let (sql, vars) = remote_batch(
+            &[
+                pending(&a, Update, "thing:1", Some(json!({"x": 1}))),
+                pending(&b, Delete, "thing:2", None),
+                pending(&c, Create, "thing:3", Some(json!({"x": 1}))),
+                pending(&legacy, Delete, "thing:4", None),
+            ],
+            &[a.clone(), b.clone()].into_iter().collect(),
+            true,
+        );
+        let stmts: Vec<&str> = sql.split(";\n").collect();
+        let ack = |i: usize| {
+            format!(
+                "IF array::len((UPSERT type::record('_00_client', [$auth.id, $c{i}]) SET last = $m{i}, at = time::now() RETURN VALUE id)) = 0 {{ THROW \"{ACK_REFUSED}\" }}"
+            )
+        };
+        // In doubt: skipped when the last applied id is it or a later one of
+        // the same client's in-doubt rows.
+        assert_eq!(
+            stmts[1],
+            format!(
+                "LET $ok1 = {{ IF !$ok0 {{ THROW \"{BATCH_SKIPPED}\" }}; \
+                 LET $last = type::record('_00_client', [$auth.id, $c1]).last; \
+                 IF $last != NONE AND $a1 CONTAINS $last {{ true }} \
+                 ELSE {{ DELETE $id1; {}; true }} }}",
+                ack(1)
+            )
+        );
+        assert!(stmts[0]
+            .contains("IF $last != NONE AND $a0 CONTAINS $last { { ok: true, applied: true } }"));
+        assert_eq!(
+            vars["a0"],
+            Value::Array(vec![a.clone().into(), b.clone().into()])
+        );
+        assert_eq!(vars["a1"], Value::Array(vec![b.clone().into()]));
+        assert_eq!(vars["c0"], Value::String("ca".into()));
+        assert_eq!(vars["m2"], Value::String(c.clone()));
+        // Not in doubt: it records itself and runs.
+        assert_eq!(
+            stmts[2],
+            format!(
+                "LET $ok2 = {{ IF !$ok1 {{ THROW \"{BATCH_SKIPPED}\" }}; \
+                 CREATE ONLY $id2 SET x = $d2_x; {}; true }}",
+                ack(2)
+            )
+        );
+        // A legacy id names no client: no ack.
+        assert!(!stmts[3].contains("_00_client"));
+        assert_eq!(stmts[4], "RETURN [$ok0, $ok1, $ok2, $ok3]");
+        assert!(is_client_ack_error("The table '_00_client' does not exist"));
+        assert!(is_client_ack_error(&format!(
+            "An error occurred: {ACK_REFUSED}"
+        )));
+        assert!(!is_client_ack_error(
+            "Database record `thing:1` already exists"
+        ));
     }
 
     #[test]
@@ -947,6 +1219,7 @@ mod tests {
                 pending("m2", Update, "thing:1", Some(json!({"y": null, "z": 2}))),
             ],
             &BTreeSet::new(),
+            false,
         );
         assert!(!sql.contains("gone"));
         assert!(!vars.contains_key("d0_gone"));
@@ -995,6 +1268,7 @@ mod tests {
                 .into_iter()
                 .map(String::from)
                 .collect(),
+            false,
         );
         assert_eq!(statement(&sql, 0), was(0, &["a"], "")); // b may be m2's
         assert_eq!(statement(&sql, 2), was(2, &["a", "b"], ""));

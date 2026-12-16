@@ -54,6 +54,7 @@ export function buildOutboxItem(over: Partial<OutboxItem> = {}): OutboxItem {
     status: over.status ?? 'pending',
     ackedAt: over.ackedAt ?? null,
     attempts: over.attempts ?? 0,
+    ...(over.inDoubt !== undefined ? { inDoubt: over.inDoubt } : {}),
   };
 }
 

@@ -6,7 +6,7 @@ use crate::error::Error;
 use crate::kernel::constants::MEMBERSHIP_LEADING_MS;
 use crate::kernel::events::{LogLevel, OutEvent};
 use crate::query::test_support::*;
-use crate::state::lifecycle::{QueryPhase, RemotePhase};
+use crate::state::lifecycle::{LifecycleEvent, QueryPhase, RemotePhase};
 use crate::state::{OutboxStatus, ServerViewState};
 use crate::sync::{connection, live, poll};
 use crate::testing::{build_outbox_item, results, row, run_local, TestRig};
@@ -488,6 +488,39 @@ async fn a_reconnect_inside_the_cooldown_restarts_the_live_the_drop_killed() {
             rig.state().queries["a"].lifecycle.remote,
             RemotePhase::Registered
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_reconnect_inside_the_cooldown_restarts_registrations_that_gave_up() {
+    run_local(async {
+        // "a" is on the server; "b" ran out of retries while the client was
+        // away, so it is on none.
+        let (rig, _) = rig_of(vec![registered("a", &[]), registered("b", &[])], |s| {
+            s.user_id = Some("user:u1".into());
+            s.sync.last_reconnect_refetch_at = Some(1000);
+            crate::state::reducers::apply_lifecycle(s, "b", LifecycleEvent::RemoteFailed);
+            crate::state::reducers::bump_register_attempts(s, "b");
+        });
+        let sent = answer(&rig, |sql, _| {
+            Ok(if sql == "RETURN $auth.id" {
+                results(vec![Ok(json!("user:u1"))])
+            } else if sql.starts_with("fn::query::register") {
+                register_answer(&[], ready_meta(0), &[])
+            } else {
+                Vec::new()
+            })
+        });
+        connection_changed(&rig, ConnectionState::Disconnected).await;
+        rig.set_now(3000);
+        connection_changed(&rig, ConnectionState::Connected).await;
+        assert_eq!(rig.state().queries["b"].register_attempts, 0);
+        rig.settle().await;
+        assert_eq!(count_sql(&sent, "fn::query::register"), 1);
+        let st = rig.state();
+        assert_eq!(st.queries["a"].lifecycle.remote, RemotePhase::Registered);
+        assert_eq!(st.queries["b"].lifecycle.remote, RemotePhase::Registered);
     })
     .await;
 }

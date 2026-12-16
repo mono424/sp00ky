@@ -5,6 +5,7 @@ import { buildEntry, buildOutboxItem, buildState } from '../testing/build';
 import * as R from '../state/reducers';
 import { defaultEnv } from './env';
 import { ackPrune, evictQuery, gcTick, lifecycleTick, loadViews } from './lifecycle.saga';
+import { fetchRows } from './fetch.saga';
 import type { StatementResult } from '../kernel/effects';
 
 const env = defaultEnv({ tables: [] } as any);
@@ -72,6 +73,42 @@ describe('ackPrune', () => {
     expect(out.timers.get('ack-prune')).toEqual({ ms: 30_000, event: { type: 'AckPrune' } });
     const done = await runPure(ackPrune(), { state: out.state, now: now + 60_000 });
     expect(done.timers.size).toBe(0);
+    // Only an acked DELETE leaving the window asks for a fetch.
+    expect(out.dispatched).toEqual([]);
+  });
+
+  it('dropping an acked delete fetches the id another client created again meanwhile', async () => {
+    // The delete held thing:x out of the fetch plan; membership already names
+    // the re-created row at version 3, and nothing else would pull it.
+    const thingEnv = defaultEnv({ tables: [{ name: 'thing', columns: { a: {} } }] } as any);
+    const s = {
+      ...buildState(
+        [buildEntry({ def: { hash: 'q' }, lifecycle: { phase: 'live', remote: 'registered' }, remoteArray: [['thing:x', 3]] })],
+        R.outboxReplace([buildOutboxItem({ id: 'm1', type: 'delete', recordId: 'thing:x', status: 'acked', ackedAt: 0 })])
+      ),
+      primed: true,
+    };
+    const pruned = await runPure(ackPrune(), { state: s, now: 100_000 });
+    expect(pruned.state.outbox).toEqual([]);
+    expect(pruned.dispatched).toEqual([{ type: 'FetchRows' }]);
+    // Settle: the fetch it dispatched pulls the new body.
+    const fetched: unknown[] = [];
+    const settled = await runPure(fetchRows(thingEnv), {
+      state: pruned.state,
+      handlers: {
+        'remote.query': (e: any) => {
+          fetched.push(...e.vars.ids);
+          return [ok([{ id: new RecordId('thing', 'x'), a: 'again' }])];
+        },
+        'local.execute': () => undefined,
+        'ssp.ingest': () => undefined,
+      },
+    });
+    expect(fetched).toEqual([new RecordId('thing', 'x')]);
+    expect(settled.state.versions.get('thing:x')).toBe(3);
+    // While the delete was still acked, the same state planned nothing.
+    const held = await runPure(fetchRows(thingEnv), { state: s });
+    expect(held.log.some((e) => e.kind === 'remote.query')).toBe(false);
   });
 });
 

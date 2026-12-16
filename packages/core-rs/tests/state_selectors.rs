@@ -92,6 +92,7 @@ fn unsynced_ids_are_pending_items_and_debounced_patches_not_acked() {
             data: row(json!({"n": 1})),
             before: None,
             first_at: 0,
+            mutation_id: "m3".into(),
         },
     );
     assert_eq!(

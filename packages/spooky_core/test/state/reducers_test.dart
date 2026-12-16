@@ -290,6 +290,7 @@ void main() {
         data: {'a': 1},
         before: {'a': 0},
         firstAt: 1,
+        mutationId: 'm1',
       );
       var s = r.mergePendingWrite(w)(buildState());
       s = r.mergePendingWrite(const PendingWrite(
@@ -299,14 +300,29 @@ void main() {
         data: {'b': 2},
         before: null,
         firstAt: 9,
+        mutationId: 'm9',
       ))(s);
       final merged = s.pendingWrites['k']!;
       expect(merged.data, {'a': 1, 'b': 2});
       expect(merged.before, {'a': 0});
       expect(merged.firstAt, 1);
+      // The first write's outbox row is the one every merge rewrites.
+      expect(merged.mutationId, 'm1');
       s = r.clearPendingWrite('k')(s);
       expect(s.pendingWrites, isEmpty);
       expect(identical(r.clearPendingWrite('k')(s), s), isTrue);
+    });
+
+    test('update bases set, short-circuit, and forget', () {
+      final s0 = buildState();
+      final s1 = r.setUpdateBase('thing:1', 1)(s0);
+      expect(s1.updateBases, {'thing:1': 1});
+      expect(identical(r.setUpdateBase('thing:1', 1)(s1), s1), isTrue);
+      final s2 = r.setUpdateBase('thing:1', noBase)(s1);
+      expect(s2.updateBases['thing:1'], noBase);
+      final s3 = r.setUpdateBase('thing:1', null)(s2);
+      expect(s3.updateBases, isEmpty);
+      expect(identical(r.setUpdateBase('thing:1', null)(s3), s3), isTrue);
     });
 
     test('setFailedCount', () {
@@ -336,6 +352,7 @@ void main() {
       ], [
         r.setVersions([('t:1', 1)]),
         r.outboxReplace([buildOutboxItem()]),
+        r.setUpdateBase('t:1', 1),
       ]);
       final id = RecordId('_00_query', 'new');
       final s1 = r.rebindQuery('a',
@@ -364,6 +381,7 @@ void main() {
       final s2 = r.clearBucketState()(s1);
       expect(s2.versions, isEmpty);
       expect(s2.outbox, isEmpty);
+      expect(s2.updateBases, isEmpty);
       expect(s2.dirty, isEmpty);
       expect(s2.primed, isFalse);
     });

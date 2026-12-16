@@ -8,18 +8,18 @@ use std::collections::BTreeSet;
 use crate::error::Result;
 use crate::kernel::constants::{backoff_ms, ACK_GRACE_MS};
 use crate::kernel::events::{LogLevel, OutEvent, RuntimeEvent};
-use crate::kernel::ports::IngestOp;
+use crate::kernel::ports::{IngestOp, LocalOp};
 use crate::kernel::Ctx;
 use crate::mutation::mutation_id::PENDING_TABLE;
 use crate::mutation::rows::{
-    build_failed_row, delete_pending_row, hydrate_row_data, log_data, move_to_failed_tx, num_i64,
-    parse_pending_row, plan_revert, remote_batch, sort_pending_rows, stored_id_string,
-    to_outbox_item, FailedErrorKind, FailedMutationError, PendingMutationRow, BATCH_SKIPPED,
-    FAILED_TABLE,
+    build_failed_row, delete_pending_row, hydrate_row_data, is_client_ack_error, log_data,
+    move_to_failed_tx, num_i64, parse_pending_row, plan_revert, remote_batch, sort_pending_rows,
+    stored_id_string, to_outbox_item, update_probes, FailedErrorKind, FailedMutationError,
+    PendingMutationRow, UpdateProbe, BATCH_SKIPPED, FAILED_TABLE,
 };
 use crate::query::env::SagaEnv;
 use crate::state::reducers as r;
-use crate::state::{OutboxItem, OutboxStatus};
+use crate::state::{ClientState, OutboxItem, OutboxStatus, NO_BASE};
 use crate::types::MutationEventType;
 use crate::utils::{classify_error, classify_sync_error, ErrorKind};
 use crate::value::{table_of, Object, RecordId, Value};
@@ -162,13 +162,18 @@ pub async fn drain(ctx: &Ctx, env: &SagaEnv) -> Result<()> {
             .filter(|i| i.in_doubt)
             .map(|i| i.id.clone())
             .collect();
-        let (sql, vars) = remote_batch(&rows, &in_doubt);
+        let acks = ctx.read(|s| s.user_id.is_some() && !s.client_acks_unsupported)?;
+        let (sql, vars) = remote_batch(&rows, &in_doubt, acks);
         let results = match ctx
             .remote_write(&sql, Some(vars), Some(env.push_timeout_ms))
             .await
         {
             Ok(results) => results,
             Err(error) => {
+                if acks && is_client_ack_error(&error.to_string()) {
+                    acks_unsupported(ctx, &error.to_string())?;
+                    continue;
+                }
                 if classify_error(&error) == ErrorKind::Application {
                     // The whole request was rejected before any statement ran:
                     // treat the head as rejected and keep the rest for the next
@@ -197,6 +202,8 @@ pub async fn drain(ctx: &Ctx, env: &SagaEnv) -> Result<()> {
         };
 
         let now = ctx.now()?;
+        let probes = update_probes(&results, rows.len());
+        let mut refetch = false;
         let mut cut_at: Option<usize> = None;
         for (i, row) in rows.iter().enumerate() {
             let Some(res) = results.get(i) else {
@@ -224,10 +231,34 @@ pub async fn drain(ctx: &Ctx, env: &SagaEnv) -> Result<()> {
                         record_id: row.record_id.clone(),
                         kind: row.mutation_type,
                     })?;
+                    match probes[i] {
+                        Some(probe) => {
+                            refetch |=
+                                settle_update_version(ctx, row, probe, in_doubt.contains(&row.id))?;
+                        }
+                        // A CREATE or DELETE starts the record over: no UPDATE
+                        // after it is built on what an earlier one left. An
+                        // UPDATE whose probe never came leaves no trusted base.
+                        None => ctx.update(|s| {
+                            if row.mutation_type == MutationEventType::Update
+                                && has_pending_write(s, &row.record_id)
+                            {
+                                s.update_bases.insert(row.record_id.clone(), NO_BASE);
+                            } else {
+                                s.update_bases.remove(&row.record_id);
+                            }
+                        })?,
+                    }
                 }
                 // An earlier statement in this batch was rejected, so this one
                 // never ran: the next round sends it again.
                 Some(message) if message.contains(BATCH_SKIPPED) => break,
+                // The server has no `_00_client`: nothing of this row ran, and
+                // the next round sends it again without acks.
+                Some(message) if acks && is_client_ack_error(message) => {
+                    acks_unsupported(ctx, message)?;
+                    break;
+                }
                 Some(message) if classify_sync_error(message) == ErrorKind::Network => {
                     cut_at = Some(i);
                     break;
@@ -236,6 +267,9 @@ pub async fn drain(ctx: &Ctx, env: &SagaEnv) -> Result<()> {
                     rollback(ctx, env, row, FailedMutationError::application(message)).await?;
                 }
             }
+        }
+        if refetch {
+            ctx.dispatch(RuntimeEvent::FetchRows)?;
         }
         ctx.timer_set("ack-prune", ACK_GRACE_MS, RuntimeEvent::AckPrune)?;
         ctx.dispatch(sync_outcome(
@@ -250,6 +284,137 @@ pub async fn drain(ctx: &Ctx, env: &SagaEnv) -> Result<()> {
             return Ok(());
         }
     }
+}
+
+/// Push without `_00_client` acks from now on (see [`remote_batch`]).
+fn acks_unsupported(ctx: &Ctx, message: &str) -> Result<()> {
+    ctx.update(|s| s.client_acks_unsupported = true)?;
+    ctx.log(
+        LogLevel::Warn,
+        "the server has no _00_client; pushing without acks (migrate the server schema)",
+        log_data(vec![("error", message.into())]),
+    )
+}
+
+/// Whether a write of `id` is still to reach the server: a pending outbox item
+/// or a debounced patch not flushed yet.
+fn has_pending_write(s: &ClientState, id: &str) -> bool {
+    s.outbox
+        .iter()
+        .any(|o| o.status == OutboxStatus::Pending && o.record_id == id)
+        || s.pending_writes.values().any(|w| w.record_id == id)
+}
+
+/// Settle what the client holds for a row after the server acknowledged an
+/// UPDATE of it, from what the UPDATE read in its transaction (see
+/// [`UpdateProbe`]). Answers whether a fetch is due.
+///
+/// The write was built on `base`: the version the last acknowledged UPDATE of
+/// the row left while writes of it stayed pending
+/// ([`ClientState::update_bases`]), else the local row's `_00_rv` when the
+/// write was made. An in-doubt row has no trusted base: an earlier attempt may
+/// have committed, and a row loaded at boot carries the guesses of a run whose
+/// bases are gone.
+/// - The row was not there after the UPDATE (another client deleted it): the
+///   write changed nothing, and the guessed version may be the one a later
+///   re-create of the id gets. The row's `_00_rv` is reset to 0 and its held
+///   version dropped. No fetch: no membership names a missing row.
+/// - The server held another version (`before != base`): another client wrote
+///   in between, or an earlier attempt of this one already committed. The
+///   local body is not the server's at any version: reset as above, and fetch.
+///   A later write of the row, built on 0, lands here again until a fetch has
+///   brought the server's body.
+/// - The server built on `base`: the local body is the server's at `after`.
+///   Once no other write of the row is pending, the held version and the
+///   row's `_00_rv` come down to `after` where the client guessed higher: an
+///   UPDATE that changed nothing on the server left the ledger where it was,
+///   and a debounced write bumped the local row once per merge.
+///
+/// Versions only ever come down here. A low one costs at most a fetch; a high
+/// one hides a newer body for good.
+fn settle_update_version(
+    ctx: &Ctx,
+    row: &PendingMutationRow,
+    probe: UpdateProbe,
+    in_doubt: bool,
+) -> Result<bool> {
+    let id = &row.record_id;
+    let pending = ctx.read(|s| has_pending_write(s, id))?;
+    // What the next UPDATE of the row is built on, while one is pending.
+    let set_base = |base: Option<i64>| {
+        ctx.update(|s| match base {
+            Some(b) if pending => {
+                s.update_bases.insert(id.clone(), b);
+            }
+            _ => {
+                s.update_bases.remove(id);
+            }
+        })
+    };
+    let table = row.table_name.as_str();
+    let local_rv = || -> Result<Option<i64>> {
+        Ok(ctx
+            .local_get(table, id)?
+            .map(|r| num_i64(r.get("_00_rv")).unwrap_or(0)))
+    };
+    let set_rv = |rv: i64| -> Result<()> {
+        let mut patch = Object::new();
+        patch.insert("_00_rv".into(), Value::Int(rv));
+        if let Err(e) = ctx.local_tx(
+            vec![LocalOp::merge(table, id.as_str(), patch, Vec::new())],
+            None,
+        ) {
+            ctx.log(
+                LogLevel::Warn,
+                "could not correct a row's version after a push",
+                log_data(vec![
+                    ("id", id.clone().into()),
+                    ("error", e.to_string().into()),
+                ]),
+            )?;
+        }
+        Ok(())
+    };
+    let forget = || -> Result<()> {
+        if local_rv()?.is_some_and(|rv| rv != 0) {
+            set_rv(0)?;
+        }
+        ctx.update(|s| r::delete_versions(s, [id]))
+    };
+    if probe.exists == Some(false) {
+        set_base(Some(NO_BASE))?;
+        forget()?;
+        return Ok(false);
+    }
+    if in_doubt {
+        set_base(Some(probe.after.unwrap_or(NO_BASE)))?;
+        forget()?;
+        return Ok(true);
+    }
+    let (Some(before), Some(after)) = (probe.before, probe.after) else {
+        set_base(Some(NO_BASE))?;
+        return Ok(false);
+    };
+    let base = match ctx.read(|s| s.update_bases.get(id).copied())? {
+        Some(b) => Some(b),
+        None => num_i64(row.before_record.as_ref().and_then(|b| b.get("_00_rv"))),
+    };
+    set_base(Some(after))?;
+    if base.is_some_and(|b| b != before) {
+        forget()?;
+        return Ok(true);
+    }
+    if base.is_none() || pending {
+        return Ok(false);
+    }
+    if local_rv()?.is_some_and(|rv| rv > after) {
+        set_rv(after)?;
+    }
+    let held = ctx.read(|s| s.versions.get(id).copied())?;
+    if held.is_some_and(|h| h > after) {
+        ctx.update(|s| r::set_versions(s, &[(id.clone(), after)]))?;
+    }
+    Ok(false)
 }
 
 /// Undo one rejected mutation. Order matters: the tray row is written and the
@@ -329,6 +494,10 @@ pub async fn rollback(
         ctx.update(|s| r::set_versions(s, &[(row.record_id.clone(), rv)]))?;
     }
     ctx.update(|s| r::mark_table_dirty(s, &row.table_name))?;
+    // The revert can leave a stale body, or none, under an id the server holds
+    // (a rejected create of an id another client won): with the version
+    // dropped or lowered, the fetcher pulls the server's row.
+    ctx.dispatch(RuntimeEvent::FetchRows)?;
     ctx.emit(OutEvent::MutationRolledBack {
         mutation_id: row.id.clone(),
         record_id: row.record_id.clone(),
@@ -399,6 +568,281 @@ mod tests {
 
     fn pid(id: &str) -> String {
         format!("{PENDING_TABLE}:{id}")
+    }
+
+    /// An outbox UPDATE of `thing:1` built on `base`, the local row at `local`
+    /// (its `_00_rv`, also the held version), and the server answering the
+    /// batch with the ledger probe `(vb, va)`.
+    async fn push_update_probed(base: i64, local: i64, vb: i64, va: i64) -> TestRig {
+        let mut doc = pending_doc("m1", "update", "thing:1", Some(json!({"title": "b"})));
+        doc.insert(
+            "beforeRecord".into(),
+            Value::Object(row(json!({"id": "thing:1", "title": "a", "_00_rv": base}))),
+        );
+        let rig = queued(vec![doc]);
+        rig.local.seed(
+            "thing",
+            "thing:1",
+            row(json!({"id": "thing:1", "title": "b", "_00_rv": local})),
+        );
+        rig.run(
+            |ctx| async move { ctx.update(|s| r::set_versions(s, &[("thing:1".into(), local)])) },
+        )
+        .await
+        .unwrap();
+        rig.remote.answer_with(move |_, _| {
+            Ok(results(vec![
+                Ok(json!(null)),
+                Ok(json!([{"ok": true, "vb": vb, "va": va, "ex": true}])),
+            ]))
+        });
+        run_drain(&rig).await;
+        assert_eq!(rig.state().outbox[0].status, OutboxStatus::Acked);
+        rig
+    }
+
+    fn local_rv(rig: &TestRig) -> Option<Value> {
+        rig.local
+            .row("thing", "thing:1")
+            .and_then(|r| r.get("_00_rv").cloned())
+    }
+
+    #[tokio::test]
+    async fn an_update_the_server_built_on_the_same_version_keeps_the_guess() {
+        run_local(async {
+            let rig = push_update_probed(1, 2, 1, 2).await;
+            assert_eq!(rig.state().versions.get("thing:1"), Some(&2));
+            assert_eq!(local_rv(&rig), Some(Value::Int(2)));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_update_that_changed_nothing_on_the_server_lowers_the_guess() {
+        run_local(async {
+            // SurrealDB wrote nothing, so the ledger stayed at 1: holding 2
+            // would hide the next client's write (version 2) for good.
+            let rig = push_update_probed(1, 2, 1, 1).await;
+            assert_eq!(rig.state().versions.get("thing:1"), Some(&1));
+            assert_eq!(local_rv(&rig), Some(Value::Int(1)));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_debounced_writes_inflated_local_version_comes_down_to_the_servers() {
+        run_local(async {
+            // Five merged keystrokes bumped the local row five times; the
+            // server saw one UPDATE.
+            let rig = push_update_probed(1, 6, 1, 2).await;
+            assert_eq!(rig.state().versions.get("thing:1"), Some(&2));
+            assert_eq!(local_rv(&rig), Some(Value::Int(2)));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_update_built_on_an_older_version_than_the_servers_drops_the_row_for_a_fetch() {
+        run_local(async {
+            // Another client's write (version 2) landed first: the local body
+            // lacks it whatever version the server ends at.
+            let rig = push_update_probed(1, 2, 2, 2).await;
+            assert_eq!(rig.state().versions.get("thing:1"), None);
+            assert_eq!(local_rv(&rig), Some(Value::Int(0)));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_update_of_a_row_another_client_deleted_drops_the_guess() {
+        run_local(async {
+            // The guess (3, two optimistic bumps) is what a re-create of the
+            // id after the delete (create 1, delete 2, create 3) gets.
+            let mut doc = pending_doc("m1", "update", "thing:1", Some(json!({"title": "b"})));
+            doc.insert(
+                "beforeRecord".into(),
+                Value::Object(row(json!({"id": "thing:1", "_00_rv": 2}))),
+            );
+            let rig = queued(vec![doc]);
+            rig.local.seed(
+                "thing",
+                "thing:1",
+                row(json!({"id": "thing:1", "_00_rv": 3})),
+            );
+            rig.run(
+                |ctx| async move { ctx.update(|s| r::set_versions(s, &[("thing:1".into(), 3)])) },
+            )
+            .await
+            .unwrap();
+            rig.remote.answer_with(|_, _| {
+                Ok(results(vec![
+                    Ok(json!(null)),
+                    Ok(json!([{"ok": true, "ex": false}])),
+                ]))
+            });
+            run_drain(&rig).await;
+            assert_eq!(rig.state().versions.get("thing:1"), None);
+            assert_eq!(local_rv(&rig), Some(Value::Int(0)));
+        })
+        .await;
+    }
+
+    fn update_doc(id: &str, base: i64) -> Row {
+        let mut doc = pending_doc(id, "update", "thing:1", Some(json!({"title": "b"})));
+        doc.insert(
+            "beforeRecord".into(),
+            Value::Object(row(json!({"id": "thing:1", "_00_rv": base}))),
+        );
+        doc
+    }
+
+    #[tokio::test]
+    async fn the_next_update_is_judged_against_what_the_last_one_left_across_drains() {
+        run_local(async {
+            // m1 changed nothing (the server stayed at 1) while a debounced
+            // patch of the row was built on m1's guess (2). Another client
+            // then took the server to 2; the patch flushes in a later drain
+            // and must not take that 2 for its own base.
+            let rig = queued(vec![update_doc("m1", 1)]);
+            rig.local.seed(
+                "thing",
+                "thing:1",
+                row(json!({"id": "thing:1", "_00_rv": 3})),
+            );
+            rig.run(|ctx| async move {
+                ctx.update(|s| {
+                    r::set_versions(s, &[("thing:1".into(), 3)]);
+                    r::merge_pending_write(
+                        s,
+                        crate::state::PendingWrite {
+                            key: "thing:1".into(),
+                            table: "thing".into(),
+                            record_id: "thing:1".into(),
+                            data: row(json!({"title": "c"})),
+                            before: Some(row(json!({"id": "thing:1", "_00_rv": 2}))),
+                            first_at: 0,
+                            mutation_id: pid("m2"),
+                        },
+                    );
+                })
+            })
+            .await
+            .unwrap();
+            let answers = Rc::new(RefCell::new(vec![
+                json!([{"ok": true, "vb": 1, "va": 1, "ex": true}]),
+                json!([{"ok": true, "vb": 2, "va": 3, "ex": true}]),
+            ]));
+            rig.remote.answer_with(move |_, _| {
+                let probe = answers.borrow_mut().remove(0);
+                Ok(results(vec![Ok(json!(null)), Ok(probe)]))
+            });
+            run_drain(&rig).await;
+            assert_eq!(rig.state().update_bases.get("thing:1"), Some(&1));
+            // The flush queues the patch's row; the next drain pushes it.
+            rig.local
+                .seed(PENDING_TABLE, &pid("m2"), update_doc("m2", 2));
+            rig.run(|ctx| async move {
+                ctx.update(|s| {
+                    s.pending_writes.clear();
+                    r::outbox_push(
+                        s,
+                        build_outbox_item(&pid("m2"), MutationEventType::Update, "thing:1"),
+                    );
+                })
+            })
+            .await
+            .unwrap();
+            run_drain(&rig).await;
+            let st = rig.state();
+            assert_eq!(st.versions.get("thing:1"), None);
+            assert!(st.update_bases.is_empty());
+            assert_eq!(local_rv(&rig), Some(Value::Int(0)));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_in_doubt_update_has_no_trusted_base() {
+        run_local(async {
+            let rig = queued(vec![update_doc("m1", 1)]);
+            rig.run(|ctx| async move { ctx.update(|s| r::outbox_mark_in_doubt(s, [&pid("m1")])) })
+                .await
+                .unwrap();
+            rig.local.seed(
+                "thing",
+                "thing:1",
+                row(json!({"id": "thing:1", "_00_rv": 2})),
+            );
+            rig.remote.answer_with(|_, _| {
+                Ok(results(vec![
+                    Ok(json!(null)),
+                    Ok(json!([{"ok": true, "vb": 1, "va": 2, "ex": true}])),
+                ]))
+            });
+            run_drain(&rig).await;
+            assert_eq!(rig.state().versions.get("thing:1"), None);
+            assert_eq!(local_rv(&rig), Some(Value::Int(0)));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_server_without_client_acks_gets_the_push_again_without_them() {
+        run_local(async {
+            let rig = queued(vec![pending_doc(
+                "1700000000000_0001_ca",
+                "create",
+                "thing:1",
+                None,
+            )]);
+            rig.run(|ctx| async move { ctx.update(|s| s.user_id = Some("user:u1".into())) })
+                .await
+                .unwrap();
+            let pushed: Rc<RefCell<Vec<String>>> = Rc::default();
+            let seen = pushed.clone();
+            rig.remote.answer_with(move |sql, _| {
+                seen.borrow_mut().push(sql.to_string());
+                if sql.contains("_00_client") {
+                    return Ok(results(vec![
+                        Err("The table '_00_client' does not exist"),
+                        Ok(json!([null])),
+                    ]));
+                }
+                Ok(results(vec![Ok(json!(null)), Ok(json!([true]))]))
+            });
+            run_drain(&rig).await;
+            let pushed = pushed.borrow();
+            assert_eq!(pushed.len(), 2);
+            assert!(pushed[0].contains("UPSERT type::record('_00_client'"));
+            assert!(!pushed[1].contains("_00_client"));
+            let st = rig.state();
+            assert!(st.client_acks_unsupported);
+            assert_eq!(st.failed_count, 0, "not a rejection");
+            assert_eq!(st.outbox[0].status, OutboxStatus::Acked);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_probe_without_ledger_versions_changes_nothing() {
+        run_local(async {
+            let mut doc = pending_doc("m1", "update", "thing:1", Some(json!({"title": "b"})));
+            doc.insert(
+                "beforeRecord".into(),
+                Value::Object(row(json!({"id": "thing:1", "_00_rv": 1}))),
+            );
+            let rig = queued(vec![doc]);
+            rig.local.seed(
+                "thing",
+                "thing:1",
+                row(json!({"id": "thing:1", "_00_rv": 2})),
+            );
+            rig.remote
+                .answer_with(|_, _| Ok(results(vec![Ok(json!(null)), Ok(json!([{"ok": true}]))])));
+            run_drain(&rig).await;
+            assert_eq!(local_rv(&rig), Some(Value::Int(2)));
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -561,6 +1005,7 @@ mod tests {
                 vec![
                     format!("LET $ok0 = {{ {}; true }}", tolerant(0)),
                     format!("LET $ok1 = {{ IF !$ok0 {{ THROW \"{BATCH_SKIPPED}\" }}; {}; true }}", tolerant(1)),
+                    "RETURN [$ok0, $ok1]".to_string(),
                 ]
             );
             assert_eq!(events.count("mutation:rolled-back"), 0);

@@ -551,12 +551,15 @@ is applied.</li>
 <li><code>iceServers</code>: STUN/TURN servers for the default WebRTC transport. Defaults to a public STUN server;
 add TURN for networks that block direct connections.</li>
 <li><code>transport</code>: a <code>ChannelTransportFactory</code> that replaces WebRTC (an existing room or relay).</li>
-<li><code>confirmTimeoutMs</code>: how long a peer’s persistent value, create or delete shows without the server
-confirming it. Defaults to <code>5000</code>.</li>
+<li><code>confirmTimeoutMs</code>: how long another user’s persistent value, create or delete shows without the
+server confirming it. Defaults to <code>5000</code>.</li>
 <li><code>share</code>: send this user’s optimistic writes straight to their
 <a href="/docs/client/channels#your-own-devices">other devices</a>. <code>share.tables</code> maps a table to <code>true</code>
 (every row), a function <code>(row) =&gt; boolean</code> (only the rows it passes) or <code>false</code>. Tables left out
-are not shared, and nothing is shared unless this is set. Needs <code>relay</code>.</li>
+are not shared, and nothing is shared unless this is set. Needs <code>relay</code>. <code>share.predict</code> maps a
+table to <code>(patch, row) =&gt; patch</code>, what the server
+<a href="/docs/client/channels#when-the-server-makes-something-else-of-the-write">makes of a write</a>, and
+<code>share.confirmTimeoutMs</code> is <code>confirmTimeoutMs</code> for the own devices. Defaults to <code>20000</code>.</li>
 <li><code>relay</code>: the address of the <a href="/docs/reference/relay">room relay</a> the user’s devices meet on
 (<code>&#39;wss://relay.example.com/room&#39;</code>), or <code>{ url, direct }</code>, where <code>direct: false</code> stops two browsers
 from also opening a WebRTC link to each other. Each browser keeps one socket to it, shared by its

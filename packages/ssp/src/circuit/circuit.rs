@@ -3065,6 +3065,46 @@ mod tests {
     }
 
     #[test]
+    fn a_row_of_another_table_with_the_same_id_never_enters_a_view() {
+        // One row per user, keyed by the user, in two tables, written in one
+        // transaction (an event mirrors a template into `library`): the
+        // library row passes the template view's filter, and its id is one the
+        // template table holds, but it is not a template.
+        use crate::operator::predicate::Predicate;
+
+        let row = |table: &str, n: i64| json!({ "id": format!("{table}:u1"), "owner": "user:u1", "n": n });
+        let mine = |table: &str| OperatorPlan::Filter {
+            input: Box::new(scan_query("", table).root),
+            predicate: Predicate::Eq { field: Path::new("owner"), value: json!("user:u1") },
+        };
+        for indexed in [false, true] {
+            let mut circuit = Circuit::new();
+            if indexed {
+                circuit.set_table_meta(
+                    "template",
+                    TableMeta {
+                        indexes: vec![crate::circuit::index::IndexDef { name: "owner".into(), fields: vec!["owner".into()] }],
+                        ..Default::default()
+                    },
+                );
+            }
+            circuit.load([
+                Record::new("template", "u1", row("template", 1)),
+                Record::new("library", "u1", row("library", 1)),
+            ]);
+            circuit.add_query(QueryPlan { id: "mine".into(), root: mine("template") }, None, None);
+            assert_eq!(circuit.view_index_uses("mine").len(), usize::from(indexed));
+            circuit.step(ChangeSet {
+                changes: vec![
+                    Change::update("library", "u1", row("library", 2)),
+                    Change::update("template", "u1", row("template", 2)),
+                ],
+            });
+            assert_eq!(circuit.view_keys("mine"), vec!["template:u1"], "indexed: {indexed}");
+        }
+    }
+
+    #[test]
     fn content_update_moves_a_witness_across_a_filter() {
         // `doc.published = true` lowers to SemiJoin(log, Filter(thread,
         // published)). Publishing is a weight-0 UPDATE of `thread`: the Scan

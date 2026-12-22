@@ -216,7 +216,10 @@ lower, ignored the row for good.
 So:
 
 - the tail folds the changes of one row in one transaction into one record and
-  reads the row back (`maintenance::changefeed`, `settle_rereads`);
+  reads the row back (`maintenance::changefeed`, `ReadBack`). The read has the
+  deadline of a poll. While it fails the cursor stays where it is, and after
+  three tries the record goes out as the feed had it. An older single write of
+  the row that comes after the read back is left out, the row read is newer;
 - a version the circuit still makes up raises the ledger to it
   (`Circuit::take_made_up_row_versions`, `raise_ledger` in `ssp-node`);
 - a client that holds a number far above every membership naming the row takes

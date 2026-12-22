@@ -37,7 +37,8 @@
 //! version that did not advance, so the SSP made one up from its floor: from
 //! then on the row was numbered in another count than its ledger, and clients
 //! read every own write as a conflict. Such a record is delivered once, as the
-//! database has it ([`ChangeSource::current_rows`]).
+//! database has it ([`ChangeSource::current_rows`]). That may be the state of a
+//! later transaction already, whose own change of the record is then dropped.
 //!
 //! This module is the host-independent half: parsing, cursor arithmetic, gap
 //! detection and the tail loop over two small traits. The scheduler and the
@@ -465,51 +466,133 @@ fn fold_repeats(records: &mut Vec<ChangeRecord>, from: usize) -> usize {
     before - records.len()
 }
 
-/// Ids per read back of [`settle_rereads`].
+/// Ids per read back of [`ReadBack::settle`].
 const REREAD_CHUNK: usize = 200;
 
-/// Put the database's row into every record marked `reread`. A row that is
-/// gone by now is dropped, its delete follows in the feed. A read that fails
-/// leaves the guess: a row that may be off for a moment, against a tail that
-/// stands still for every table.
-async fn settle_rereads(source: &dyn ChangeSource, records: &mut Vec<ChangeRecord>) {
-    let ids: Vec<String> = {
-        let mut once = HashSet::new();
-        records
-            .iter()
-            .filter(|r| r.reread && once.insert(&r.id))
-            .map(|r| r.id.clone())
-            .collect()
-    };
-    for chunk in ids.chunks(REREAD_CHUNK) {
-        let mut rows: HashMap<&str, Option<Value>> = match source.current_rows(chunk).await {
-            Ok(rows) => chunk.iter().map(String::as_str).zip(rows).collect(),
-            Err(e) => {
-                warn!(error = %e, rows = chunk.len(), "Rows written several times in one transaction not read back; delivering the feed's last change of each");
-                continue;
-            }
+/// Read backs that failed in a row before the tail goes on without them. The
+/// cursor stands still for every table until then.
+const REREAD_ATTEMPTS: u32 = 3;
+
+/// How far a clock of the database may be ahead of this one, in
+/// [`ReadBack::ahead`].
+const REREAD_SKEW_MS: u64 = 60_000;
+
+/// The rows the tail reads back, across its polls.
+#[derive(Default)]
+struct ReadBack {
+    /// The cursor generation `ahead` belongs to, as in [`Seen`].
+    generation: u64,
+    /// Rows that were read back, with their version and when that was (unix
+    /// ms). The database had them then as later transactions left them, which
+    /// the tail has yet to come to: their changes of such a row, up to that
+    /// version, are older than what was delivered.
+    ahead: HashMap<String, (i64, u64)>,
+    /// Read backs that failed since the last one that did not.
+    failures: u32,
+}
+
+impl ReadBack {
+    /// Put the database's row into every record marked `reread`, and drop the
+    /// changes of rows that are ahead of the feed for that. A row that is gone
+    /// by now is dropped too, its delete follows in the feed.
+    ///
+    /// `false` when the rows could not be read: the records are not to be
+    /// delivered, the caller comes back with them. With `give_up`, or after
+    /// [`REREAD_ATTEMPTS`], the feed's last change of each stands instead, a
+    /// state the row may never have had, which nothing corrects before the row
+    /// is written again: better than a tail that stands still.
+    async fn settle(
+        &mut self,
+        source: &dyn ChangeSource,
+        records: &mut Vec<ChangeRecord>,
+        generation: u64,
+        cfg: &TailerConfig,
+        stats: &TailerStats,
+        give_up: bool,
+    ) -> bool {
+        if self.generation != generation {
+            self.generation = generation;
+            self.ahead.clear();
+        }
+        // Past what was committed when the row was read, nothing is older.
+        if let Some(first) = records.first() {
+            let at = stamp_ms(first.versionstamp);
+            self.ahead.retain(|_, (_, read)| read.saturating_add(REREAD_SKEW_MS) >= at);
+        }
+        let ids: Vec<String> = {
+            let mut once = HashSet::new();
+            records
+                .iter()
+                .filter(|r| r.reread && once.insert(&r.id))
+                .map(|r| r.id.clone())
+                .collect()
         };
-        records.retain_mut(|r| {
-            let Some(answer) = rows.get_mut(r.id.as_str()).filter(|_| r.reread) else {
-                return true;
-            };
-            // Two transactions of one batch can name the row: both get it, the
-            // second one lands nowhere.
-            let Some(row) = answer else {
-                return false;
-            };
-            // Without a keyed ledger row the version the transaction wrote stands.
-            match (row.get("_00_rv").and_then(Value::as_i64), r.rv, row.as_object_mut()) {
-                (Some(version), _, _) => r.rv = Some(version),
-                (None, Some(version), Some(map)) => {
-                    map.insert("_00_rv".to_string(), Value::from(version));
+        if ids.is_empty() && self.ahead.is_empty() {
+            return true;
+        }
+        let mut rows: HashMap<&str, Option<Value>> = HashMap::new();
+        for chunk in ids.chunks(REREAD_CHUNK) {
+            let error = match tokio::time::timeout(cfg.poll_timeout, source.current_rows(chunk)).await {
+                Ok(Ok(answer)) => {
+                    self.failures = 0;
+                    rows.extend(chunk.iter().map(String::as_str).zip(answer));
+                    continue;
                 }
-                (None, _, _) => {}
+                Ok(Err(e)) => e.to_string(),
+                Err(_) => {
+                    stats.poll_timeouts.fetch_add(1, Ordering::Relaxed);
+                    source.note_stalled();
+                    "timed out".to_string()
+                }
+            };
+            self.failures = self.failures.saturating_add(1);
+            stats.set_error(Some(format!("read back: {error}")));
+            if !give_up && self.failures <= REREAD_ATTEMPTS {
+                warn!(error, rows = chunk.len(), "Rows written several times in one transaction not read back; trying again");
+                return false;
             }
-            r.record = Some(row.clone());
-            r.reread = false;
-            true
+            warn!(error, rows = chunk.len(), "Rows written several times in one transaction not read back; delivering the feed's last change of each");
+            break;
+        }
+        let read = now_ms();
+        let ahead = &mut self.ahead;
+        records.retain_mut(|r| {
+            if r.op == ChangeOp::Delete {
+                ahead.remove(&r.id);
+                return true;
+            }
+            if let Some(answer) = rows.get(r.id.as_str()).filter(|_| r.reread) {
+                let Some(row) = answer else {
+                    ahead.remove(&r.id);
+                    return false;
+                };
+                let mut row = row.clone();
+                // Without a keyed ledger row the version the transaction wrote stands.
+                match (row.get("_00_rv").and_then(Value::as_i64), r.rv, row.as_object_mut()) {
+                    (Some(version), _, _) => r.rv = Some(version),
+                    (None, Some(version), Some(map)) => {
+                        map.insert("_00_rv".to_string(), Value::from(version));
+                    }
+                    (None, _, _) => {}
+                }
+                r.record = Some(row);
+                r.reread = false;
+                let Some(version) = r.rv else { return true };
+                // Two transactions of one batch can name the row.
+                let again = ahead.get(&r.id).is_some_and(|(at, _)| *at >= version);
+                ahead.insert(r.id.clone(), (version, read));
+                return !again;
+            }
+            match (r.rv, ahead.get(&r.id)) {
+                (Some(version), Some((at, _))) if version <= *at => false,
+                (Some(_), Some(_)) => {
+                    ahead.remove(&r.id);
+                    true
+                }
+                _ => true,
+            }
         });
+        true
     }
 }
 
@@ -818,6 +901,7 @@ pub async fn run_tailer(
     // Versionstamps delivered inside the look-back window, and the cursor
     // generation they belong to.
     let mut seen = Seen::default();
+    let mut read_back = ReadBack::default();
     let mut last_sweep = std::time::Instant::now();
     loop {
         let wait = if stats.doorbell_connected.load(Ordering::Relaxed) {
@@ -926,7 +1010,13 @@ pub async fn run_tailer(
             }
 
             let next = batch.next_cursor(since);
-            settle_rereads(&*source, &mut batch.records).await;
+            let stamps: Vec<u64> = batch.records.iter().map(|r| r.versionstamp).collect();
+            if !read_back
+                .settle(&*source, &mut batch.records, generation, &cfg, &stats, false)
+                .await
+            {
+                break; // the cursor stays, the next poll reads all of it again
+            }
             let mut delivered: u64 = 0;
             let mut retry = false;
             let mut last_vs = since;
@@ -952,6 +1042,12 @@ pub async fn run_tailer(
                         retry = true;
                         break;
                     }
+                }
+            }
+            // Dropped above, or delivered: either way not for the sweep.
+            for stamp in stamps {
+                if !retry || stamp < last_vs {
+                    seen.insert(generation, stamp);
                 }
             }
             if retry {
@@ -984,7 +1080,7 @@ pub async fn run_tailer(
 
         if cfg.lookback_ms > 0 && last_sweep.elapsed() >= cfg.lookback_every {
             last_sweep = std::time::Instant::now();
-            sweep_late(&*source, &*sink, &cfg, &stats, &mut seen).await;
+            sweep_late(&*source, &*sink, &cfg, &stats, &mut seen, &mut read_back).await;
         }
 
         // Stall detection: no successful poll for a while, with the loop alive.
@@ -1039,13 +1135,15 @@ impl Seen {
 /// while something was delivered inside the window, since a transaction can
 /// only have been jumped over by a later one the tail took. Delivery order
 /// is safe: two transactions that wrote the same row cannot both commit, so
-/// a late one never carries an older state of a row the tail already has.
+/// a late one never carries an older state of a row the tail already has (and
+/// where the tail has read the row back meanwhile, [`ReadBack`] drops it).
 async fn sweep_late(
     source: &dyn ChangeSource,
     sink: &dyn ChangeSink,
     cfg: &TailerConfig,
     stats: &TailerStats,
     seen: &mut Seen,
+    read_back: &mut ReadBack,
 ) {
     let now = now_ms();
     let generation = stats.generation();
@@ -1085,7 +1183,11 @@ async fn sweep_late(
         batch
             .records
             .retain(|r| r.versionstamp < ceiling && !seen.stamps.contains(&r.versionstamp));
-        settle_rereads(source, &mut batch.records).await;
+        let stamps: Vec<u64> = batch.records.iter().map(|r| r.versionstamp).collect();
+        // The window moves on: what is not delivered now may never be.
+        read_back
+            .settle(source, &mut batch.records, generation, cfg, stats, true)
+            .await;
         let mut current: Option<u64> = None;
         let mut deferred = false;
         for record in batch.records {
@@ -1118,8 +1220,8 @@ async fn sweep_late(
         if deferred {
             break;
         }
-        if let Some(done) = current {
-            seen.insert(generation, done);
+        for stamp in stamps {
+            seen.insert(generation, stamp);
         }
         if !full || next <= since {
             break;
@@ -1479,28 +1581,129 @@ mod tests {
             let feed = KeyLimitedFeed::new(&[]);
             *feed.rows.lock().unwrap() = rows;
             let mut batch = parse_show_changes(&moved_by_an_event());
-            settle_rereads(&feed, &mut batch.records).await;
-            batch.records
+            let stats = TailerStats::new();
+            let mut read_back = ReadBack::default();
+            let settled = read_back
+                .settle(&feed, &mut batch.records, 0, &TailerConfig::default(), &stats, false)
+                .await;
+            settled.then_some(batch.records)
         };
         let row = json!({"id":"tpl:a","n":"3","n_next":"","_00_rv":5});
-        let got = read(Some(HashMap::from([("tpl:a".to_string(), row.clone())]))).await;
+        let got = read(Some(HashMap::from([("tpl:a".to_string(), row.clone())]))).await.unwrap();
         assert_eq!(got.len(), 2);
         assert_eq!((got[0].record.as_ref(), got[0].rv, got[0].reread), (Some(&row), Some(5), false));
         assert_eq!(got[1].id, "tpl:b");
 
         // No keyed ledger row: the version the transaction carried.
         let bare = json!({"id":"tpl:a","n":"3","n_next":"","_00_rv":null});
-        let got = read(Some(HashMap::from([("tpl:a".to_string(), bare)]))).await;
+        let got = read(Some(HashMap::from([("tpl:a".to_string(), bare)]))).await.unwrap();
         assert_eq!(got[0].record.as_ref().unwrap()["_00_rv"], json!(5));
 
         // Deleted since: the delete follows in the feed.
-        let got = read(Some(HashMap::new())).await;
+        let got = read(Some(HashMap::new())).await.unwrap();
         assert_eq!(got.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), vec!["tpl:b"]);
 
-        // The read fails: the feed's last change, as ever, and no standstill.
-        let got = read(None).await;
-        assert_eq!(got.len(), 2);
-        assert_eq!(got[0].record.as_ref().unwrap()["n"], json!("2"));
+        // The read fails: nothing is delivered.
+        assert!(read(None).await.is_none());
+    }
+
+    /// A write as the feed has it: the row's ledger version, then the row.
+    fn write(vs: u64, id: &str, x: &str, version: i64, times: usize) -> Value {
+        let mut changes = vec![json!({"update": {"id": format!("_00_version:[{id}]"), "record_id": id, "version": version}})];
+        changes.extend((0..times).map(|_| json!({"update": {"id": id, "x": x}})));
+        json!({"versionstamp": vs, "changes": changes})
+    }
+
+    #[tokio::test]
+    async fn a_row_read_back_never_goes_back_to_an_older_write() {
+        let feed = KeyLimitedFeed::new(&[]);
+        *feed.rows.lock().unwrap() =
+            Some(HashMap::from([("a:1".to_string(), json!({"id":"a:1","x":"final","_00_rv":4}))]));
+        let stats = TailerStats::new();
+        let cfg = TailerConfig::default();
+        let mut read_back = ReadBack::default();
+        let base = now_ms();
+        let mut settle = async |generation: u64, txns: Vec<Value>| -> Vec<(String, Option<i64>)> {
+            let mut records = parse_show_changes(&Value::Array(txns)).records;
+            assert!(read_back.settle(&feed, &mut records, generation, &cfg, &stats, false).await);
+            records
+                .iter()
+                .map(|r| (r.record.as_ref().and_then(|v| v["x"].as_str()).unwrap_or("-").to_string(), r.rv))
+                .collect()
+        };
+        let at = |ms: u64, n: u64| stamp_from_ms(base + ms) + n;
+        // Written twice in one transaction (2), then by two more (3, 4) the
+        // database had already when it was asked for the row.
+        assert_eq!(
+            settle(0, vec![write(at(0, 1), "a:1", "guess", 2, 2), write(at(0, 2), "a:1", "mid", 3, 1), write(at(0, 3), "b:1", "other", 3, 1)]).await,
+            vec![("final".to_string(), Some(4)), ("other".to_string(), Some(3))]
+        );
+        // The rest of them comes with a later poll, and then a newer write.
+        assert_eq!(settle(0, vec![write(at(1, 1), "a:1", "final", 4, 1)]).await, vec![]);
+        assert_eq!(settle(0, vec![write(at(1, 2), "a:1", "new", 5, 1)]).await, vec![("new".to_string(), Some(5))]);
+        assert_eq!(settle(0, vec![write(at(1, 3), "a:1", "newer", 4, 1)]).await, vec![("newer".to_string(), Some(4))]);
+
+        // Deleted and made again: a new count.
+        let gone = json!({"versionstamp": at(2, 2), "changes": [{"delete": {"id": "a:1"}}]});
+        assert_eq!(
+            settle(0, vec![write(at(2, 1), "a:1", "guess", 2, 2), gone, write(at(2, 3), "a:1", "again", 1, 1)]).await,
+            vec![("final".to_string(), Some(4)), ("-".to_string(), None), ("again".to_string(), Some(1))]
+        );
+
+        // Not after the cursor was reset, nor for what was written long after.
+        settle(0, vec![write(at(3, 1), "a:1", "guess", 2, 2)]).await;
+        assert_eq!(settle(1, vec![write(at(3, 2), "a:1", "old", 3, 1)]).await, vec![("old".to_string(), Some(3))]);
+        settle(1, vec![write(at(4, 1), "a:1", "guess", 2, 2)]).await;
+        assert_eq!(settle(1, vec![write(at(120_000, 1), "a:1", "later", 3, 1)]).await, vec![("later".to_string(), Some(3))]);
+    }
+
+    /// Run the tail over one row written twice in a transaction and one other,
+    /// while the read back answers as `set` says. What is delivered, and how
+    /// often the tail polled.
+    async fn tail_with_read_back(set: impl FnOnce(&KeyLimitedFeed), expected: usize) -> (Vec<(String, Value)>, Arc<TailerStats>) {
+        let base = stamp_from_ms(now_ms());
+        let feed = Arc::new(KeyLimitedFeed::new(&[(base + 1, vec!["a:1", "a:1"]), (base + 2, vec!["b:1"])]));
+        *feed.rows.lock().unwrap() = Some(HashMap::from([("a:1".to_string(), json!({"id":"a:1","x":"final","_00_rv":2}))]));
+        set(&feed);
+        let sink = Arc::new(RecordingSink::default());
+        let stats = TailerStats::new();
+        stats.set_cursor(base);
+        let task = tokio::spawn(run_tailer(
+            Arc::clone(&feed) as Arc<dyn ChangeSource>,
+            Arc::clone(&sink) as Arc<dyn ChangeSink>,
+            TailerConfig {
+                fallback: Duration::from_millis(5),
+                fallback_down: Duration::from_millis(5),
+                poll_timeout: Duration::from_millis(50),
+                retention_ms: 0,
+                ..TailerConfig::default()
+            },
+            Arc::clone(&stats),
+            Arc::new(tokio::sync::Notify::new()),
+        ));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline && sink.ids.lock().unwrap().len() < expected {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        task.abort();
+        let records = sink.records.lock().unwrap();
+        (records.iter().map(|r| (r.id.clone(), r.record.as_ref().unwrap()["x"].clone())).collect(), stats)
+    }
+
+    #[tokio::test]
+    async fn a_read_back_that_fails_is_tried_again_before_anything_is_delivered() {
+        let (got, stats) = tail_with_read_back(|feed| *feed.failing_reads.lock().unwrap() = 2, 2).await;
+        assert_eq!(got, vec![("a:1".to_string(), json!("final")), ("b:1".to_string(), Value::Null)]);
+        assert!(stats.last_error.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_read_back_that_never_answers_does_not_hold_the_tail_up() {
+        let (got, stats) = tail_with_read_back(|feed| *feed.hanging.lock().unwrap() = true, 2).await;
+        // The guess, and what is behind it.
+        assert_eq!(got, vec![("a:1".to_string(), Value::Null), ("b:1".to_string(), Value::Null)]);
+        assert_eq!(stats.poll_timeouts.load(Ordering::Relaxed), u64::from(REREAD_ATTEMPTS) + 1);
     }
 
     #[tokio::test]
@@ -1670,6 +1873,10 @@ mod tests {
         keys: std::sync::Mutex<Vec<(u64, String, Vec<Value>)>>,
         /// What `current_rows` answers from; `None` = it fails.
         rows: std::sync::Mutex<Option<HashMap<String, Value>>>,
+        /// How many `current_rows` still fail before one answers.
+        failing_reads: std::sync::Mutex<u32>,
+        /// `current_rows` never answers.
+        hanging: std::sync::Mutex<bool>,
     }
 
     impl KeyLimitedFeed {
@@ -1677,6 +1884,8 @@ mod tests {
             let feed = Self {
                 keys: Default::default(),
                 rows: Default::default(),
+                failing_reads: Default::default(),
+                hanging: Default::default(),
             };
             for (vs, ids) in txns {
                 feed.commit(*vs, ids);
@@ -1723,6 +1932,16 @@ mod tests {
             Ok(Value::Array(entries))
         }
         async fn current_rows(&self, ids: &[String]) -> anyhow::Result<Vec<Option<Value>>> {
+            if *self.hanging.lock().unwrap() {
+                std::future::pending::<()>().await;
+            }
+            {
+                let mut failing = self.failing_reads.lock().unwrap();
+                if *failing > 0 {
+                    *failing -= 1;
+                    anyhow::bail!("connection reset");
+                }
+            }
             let rows = self.rows.lock().unwrap();
             let Some(rows) = rows.as_ref() else {
                 anyhow::bail!("connection reset")

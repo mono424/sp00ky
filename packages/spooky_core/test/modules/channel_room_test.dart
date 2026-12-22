@@ -62,8 +62,8 @@ const failed = PeerLinkStatus.failed;
 Duration ms(int n) => Duration(milliseconds: n);
 
 /// [n] characters gzip can do little with.
-String noise(int n) {
-  final random = Random(1);
+String noise(int n, [int seed = 1]) {
+  final random = Random(seed);
   return String.fromCharCodes(
       [for (var i = 0; i < n; i++) 0x20 + random.nextInt(94)]);
 }
@@ -559,7 +559,7 @@ void main() {
             hasLength(1));
         a.link.send(['b'], hard);
         a.link.send(null, {'n': 3});
-        async.flushMicrotasks();
+        async.elapse(ms(1000));
         expect(b.messages, [
           ['a', scene],
           ['a', hard],
@@ -573,6 +573,59 @@ void main() {
         // The socket survived it, on both sides.
         expect(a.status, [connecting, connected]);
         expect(b.events, ['up a']);
+      });
+    });
+
+    test(
+        'only the last of the updates that wait for their turn is sent, and '
+        'small messages pass them', () {
+      fakeAsync((async) {
+        final relay = FakeRelay();
+        final a = Member(relay, 'ann', 'a');
+        final b = Member(relay, 'ann', 'b');
+        async.flushMicrotasks();
+        List<Object?> heard() => [for (final m in b.messages) (m[1] as Map)['n']];
+        void big(int n, String? key) => a.link
+            .send(null, {'n': n, 'text': noise(150000, n)}, key: key);
+        // A drag: a big text written over and over, and something small at the
+        // end.
+        for (var n = 1; n <= 20; n++) {
+          big(n, 'scene');
+        }
+        big(100, 'another');
+        a.link.send(null, {'n': 101});
+        async.flushMicrotasks();
+        expect(heard(), [1, 101]);
+        async.elapse(ms(5000));
+        expect(heard(), [1, 101, 20, 100]);
+        // A message that is no update waits like any other, and what follows
+        // it does too.
+        big(199, null);
+        big(200, null);
+        a.link.send(null, {'n': 201});
+        async.flushMicrotasks();
+        expect(heard().skip(4), [199]);
+        async.elapse(ms(1000));
+        expect(heard().skip(4), [199, 200, 201]);
+      });
+    });
+
+    test('is not kept for a socket that is gone', () {
+      fakeAsync((async) {
+        final relay = FakeRelay();
+        final a = Member(relay, 'ann', 'a');
+        final b = Member(relay, 'ann', 'b');
+        async.elapse(ms(1));
+        for (final n in [1, 2]) {
+          a.link.send(null, {'n': n, 'text': noise(150000, n)}, key: 'k$n');
+        }
+        async.flushMicrotasks();
+        relay.sockets[0].drop();
+        async.elapse(ms(5000));
+        expect(a.events, ['up b', 'down b', 'up b']);
+        a.link.send(null, {'n': 3});
+        async.elapse(ms(1000));
+        expect([for (final m in b.messages) (m[1] as Map)['n']], [1, 3]);
       });
     });
 

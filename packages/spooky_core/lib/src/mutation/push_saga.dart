@@ -5,6 +5,7 @@ import '../kernel/saga.dart';
 import '../query/env.dart';
 import '../state/client_state.dart';
 import '../state/reducers.dart' as r;
+import '../state/selectors.dart' show isNamedAbove;
 import '../types.dart';
 import '../utils/error_classification.dart';
 import '../utils/record_id_utils.dart';
@@ -82,7 +83,8 @@ Future<void> drain(Ctx ctx, SagaEnv env) async {
   // fail every statement in a way the classifier reads as a rejection, and a
   // rejection rolls the write back: the local-first write would delete itself.
   if (!env.hasRemote) return;
-  // Rows whose splice the server refused ([spliceBase]): they go again whole.
+  // Rows whose splice the server refused, for its base ([spliceBase]) or
+  // anything else: they go again whole.
   final whole = <String>{};
   for (;;) {
     final state = await ctx(Fx.stateRead((s) => s));
@@ -121,6 +123,16 @@ Future<void> drain(Ctx ctx, SagaEnv env) async {
         continue;
       }
       if (classifySyncError(error) == 'application') {
+        // Before anything else the splices are taken out: they are a way to
+        // say the write, not the write.
+        final spliced = [
+          for (var i = 0; i < rows.length; i++)
+            if (isSpliced(req.vars, i)) rows[i].id
+        ];
+        if (spliced.isNotEmpty) {
+          whole.addAll(spliced);
+          continue;
+        }
         // The whole request was rejected before any statement ran: treat the
         // head as rejected and keep the rest for the next round.
         await rollback(
@@ -169,13 +181,13 @@ Future<void> drain(Ctx ctx, SagaEnv env) async {
               'outbox row delete failed after a successful push',
               {'id': row.id, 'error': error}));
         }
-        await ctx(Fx.stateUpdate(r.outboxAck(row.id, now)));
+        final probe = probes[i];
+        await ctx(Fx.stateUpdate(r.outboxAck(row.id, now, probe?.after)));
         await ctx(Fx.emit(MutationSettledEvent(
           mutationId: row.id,
           recordId: row.recordId,
           eventType: row.mutationType,
         )));
-        final probe = probes[i];
         if (probe != null) {
           if (await _settleUpdateVersion(
               ctx, row, probe, inDoubt.contains(row.id))) {
@@ -210,6 +222,12 @@ Future<void> drain(Ctx ctx, SagaEnv env) async {
       }
       if (classifySyncError(res.error) == 'network') {
         cutAt = i;
+        break;
+      }
+      // Refused for a reason that may lie in the splice alone (a limit, a
+      // function the server was told not to run): the whole text decides.
+      if (isSpliced(req.vars, i)) {
+        whole.add(row.id);
         break;
       }
       await rollback(
@@ -268,6 +286,10 @@ bool _hasPendingWrite(ClientState s, String id) =>
 ///   local body is not the server's at any version: reset as above, and fetch.
 ///   A later write of the row, built on 0, lands here again until a fetch has
 ///   brought the server's body.
+/// - A body newer than the write landed under it before this answer came
+///   (`held > after`): the write was put over that body (`landChunk`) although
+///   the server has it the other way round. The held version comes down to
+///   `after`, and a fetch is due where membership names a higher one.
 /// - The server built on `base`: the local body is the server's at `after`.
 ///   Once no other write of the row is pending, the held version and the
 ///   row's `_00_rv` come down to `after` where the client guessed higher: an
@@ -338,14 +360,21 @@ Future<bool> _settleUpdateVersion(
     await forget();
     return true;
   }
-  if (base == null || pending) return false;
+  // While another write is pending, that one's answer settles it.
+  if (pending) return false;
+  final held = await ctx(Fx.stateRead((s) => s.versions[id]));
+  final over = held != null && held > after;
+  if (base == null) {
+    if (over) await forget();
+    return over;
+  }
   final rv = await localRv();
   if (rv != null && rv > after) await setRv(after);
-  final held = await ctx(Fx.stateRead((s) => s.versions[id]));
-  if (held != null && held > after) {
-    await ctx(Fx.stateUpdate(r.setVersions([(id, after)])));
-  }
-  return false;
+  if (!over) return false;
+  await ctx(Fx.stateUpdate(r.setVersions([(id, after)])));
+  // Only a guess that was too high, or a newer body under the write? The
+  // membership of that body is known already and will not say it again.
+  return ctx(Fx.stateRead((s) => isNamedAbove(s, id, after)));
 }
 
 /// Undo one rejected mutation. Order matters: the tray row is written and the

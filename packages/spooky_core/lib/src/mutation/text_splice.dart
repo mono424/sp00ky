@@ -12,10 +12,17 @@ import 'dart:math' as math;
 /// first that its text is the one the edit was made on, by length and hash;
 /// where it is not (somebody else wrote in between, an event of the app's
 /// schema rewrote the field), the statement throws [spliceBase] before it
-/// writes and the row is pushed again with the whole text.
+/// writes and the row is pushed again with the whole text. So it is after any
+/// other refusal of a splice: what the server said of the splice need not
+/// hold for the write.
 
 /// Texts shorter than this are always sent whole.
 const spliceMinChars = 8 * 1024;
+
+/// Texts longer than this, in bytes of UTF-8, are always sent whole. SurrealDB
+/// builds no text over 1 MiB in a function (`GENERATION_ALLOCATION_LIMIT`), so
+/// it could not put a longer one together. A little below, for the margin.
+const spliceMaxBytes = 1000000;
 
 /// What the server throws when the text a splice was made on is not the one
 /// it holds.
@@ -84,9 +91,15 @@ int joaat(String text) {
   return (h + (h << 15)) & mask;
 }
 
+/// Whether [text] is too long for the server to put together.
+bool _isTooLong(String text) =>
+    text.length > spliceMaxBytes ||
+    (text.length * 3 > spliceMaxBytes &&
+        utf8.encode(text).length > spliceMaxBytes);
+
 /// The splice from [before] to [after], or null when sending [after] whole is
 /// the better deal: a short text, no change, or one that replaces more than
-/// half of it.
+/// half of it. And when there is no other way: a text the server cannot build.
 TextSplice? spliceOf(Object? before, Object? after) {
   if (before is! String || after is! String) return null;
   if (after.length < spliceMinChars || before == after) return null;
@@ -105,7 +118,7 @@ TextSplice? spliceOf(Object? before, Object? after) {
   if (start > 0 && _isHigh(before.codeUnitAt(start - 1))) start--;
   if (end > 0 && _isLow(before.codeUnitAt(before.length - end))) end--;
   final text = after.substring(start, after.length - end);
-  if (text.length > after.length / 2) return null;
+  if (text.length > after.length / 2 || _isTooLong(after)) return null;
   final head = _countChars(before, 0, start);
   final tail = head + _countChars(before, start, before.length - end);
   final length = tail + _countChars(before, before.length - end, before.length);

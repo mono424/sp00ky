@@ -143,6 +143,9 @@ export interface ChannelShareConfig {
    * How long a value, create or delete of the user's other device shows
    * without the server confirming it. Longer than for other users: it is the
    * user's own word, and what takes long is a slow upload. Default 20000.
+   * A value the server may have passed by (it moved on to one nobody told of,
+   * or an earlier write of this device got there later) has
+   * `ChannelsConfig.confirmTimeoutMs` from then on.
    */
   confirmTimeoutMs?: number;
 }
@@ -357,6 +360,11 @@ export interface OverlayEntry {
   readonly before?: ReadonlyArray<unknown>;
   /** What the synced row held when last looked at. Only a change of it is news. */
   readonly synced?: unknown;
+  /**
+   * An own write of the field was made before this one, and may reach the
+   * server after it. The server then holds the own one for good.
+   */
+  readonly raced?: boolean;
 }
 
 export type Overlay = ReadonlyMap<string, ReadonlyMap<string, OverlayEntry>>;
@@ -804,8 +812,8 @@ export interface ChannelManagerDeps {
 const SWEEP_MS = 1000;
 /** An own write is in the store long before this. */
 const OWN_WRITE_MS = 2000;
-/** How long an own write is remembered as newer than one a peer made before it. */
-const OWN_ORDER_MS = 10_000;
+/** How long an own write is remembered, to tell its order to those of the peers. */
+const OWN_ORDER_MS = 20_000;
 
 /** A write of another of the user's own devices, as `subscribeToSharedWrites` tells of it. */
 export interface SharedWrite {
@@ -835,8 +843,8 @@ export class ChannelManager {
   private readonly peerId = randomPeerId();
   /** `channels.share`: the rule per shared table, and the channel that carries them to the user's own devices. */
   private readonly shared = new Map<string, ChannelShareRule>();
-  /** When a field of a row was last written here (`rid field`), oldest first. */
-  private readonly ownWrites = new Map<string, { hlc: Hlc; until: number }>();
+  /** The last own write of a field of a row (`rid field`), oldest first. */
+  private readonly ownWrites = new Map<string, { hlc: Hlc; until: number; value: unknown }>();
   private readonly sharedWriteListeners = new Set<(write: SharedWrite) => void>();
   private readonly ownChannel: Channel | null = null;
   /** What each of the user's other tabs said it shows, by `peerKey`. A tab that said nothing gets everything. */
@@ -1059,16 +1067,22 @@ export class ChannelManager {
     const hlc = this.tick();
     const fields = this.overlay.get(rid);
     let touched = false;
-    this.rememberOwn(rid, Object.keys(persistent), hlc);
+    // A peer's value sits on the field the server will put the write in, which
+    // need not be the one written (`share.predict`).
+    const made = this.predicts(table) ? this.predicted(table, persistent, 'update', this.rowOf(rid) ?? { id: rid, ...persistent }) : {};
+    this.rememberOwn(rid, { ...made, ...persistent }, hlc);
     if (fields) {
       // Replaced, not dropped: the store has the write only in a moment, and
       // until then the synced row holds what was there before the peer's value.
-      for (const [f, value] of Object.entries(persistent)) {
-        if (!fields.has(f)) continue;
+      const replace = (f: string, value: unknown, ms: number): void => {
+        if (!fields.has(f)) return;
         if (value === undefined) fields.delete(f);
-        else fields.set(f, { value, hlc, from: 'self', ephemeral: false, expiresAt: this.now() + OWN_WRITE_MS });
+        else fields.set(f, { value, hlc, from: 'self', ephemeral: false, expiresAt: this.now() + ms });
         touched = true;
-      }
+      };
+      for (const [f, value] of Object.entries(persistent)) replace(f, value, OWN_WRITE_MS);
+      // This one the store has from the server only.
+      for (const [f, value] of Object.entries(made)) if (!(f in persistent) && value !== undefined) replace(f, value, this.confirmMs);
       if (touched) this.ensureSweep();
     }
     if (ephemeral) {
@@ -1168,6 +1182,7 @@ export class ChannelManager {
       // Written here since, though the peer had not heard of it yet.
       const mine = this.ownWrites.get(`${rid} ${field}`);
       if (mine && compareHlc(mine.hlc, msg.hlc) >= 0) continue;
+      const raced = mine !== undefined && mine.until > this.now();
       taken.push(field);
       if (columns[field]?.ephemeral === true) map.set(field, { value, hlc: msg.hlc, from: key, ephemeral: true, expiresAt: null });
       else {
@@ -1175,7 +1190,7 @@ export class ChannelManager {
         const synced = this.syncedRow(rid)?.[field];
         // The server was faster, and nothing else is on its way.
         if (!before && synced !== undefined && sameValue(synced, value)) continue;
-        map.set(field, { value, hlc: msg.hlc, from: key, ephemeral: false, expiresAt: this.now() + this.ttl(from), before, synced });
+        map.set(field, { value, hlc: msg.hlc, from: key, ephemeral: false, expiresAt: this.now() + this.ttl(from), before, synced, raced });
       }
       touched = true;
     }
@@ -1188,18 +1203,35 @@ export class ChannelManager {
     for (const cb of [...this.sharedWriteListeners]) cb({ table: msg.table, id: rid, fields: taken });
   }
 
-  /** Note when `fields` of a shared row were written here, and forget what is too old to matter. */
-  private rememberOwn(rid: string, fields: ReadonlyArray<string>, hlc: Hlc): void {
+  /**
+   * The server acknowledged an own update of `rid`. Where a peer wrote the
+   * same field later, its value was let stand over the own one; but the server
+   * goes by what reaches it last, and that may have been this. So the peer's
+   * value has a short while left to show up in the synced row.
+   */
+  settled(rid: string): void {
+    const fields = this.overlay.get(rid);
+    if (!fields) return;
+    for (const [f, e] of fields) if (e.raced) fields.set(f, { ...this.hurried(e), raced: false });
+  }
+
+  /** `e` with no more time to be confirmed than another user's value gets. */
+  private hurried(e: OverlayEntry): OverlayEntry {
+    return e.expiresAt === null ? e : { ...e, expiresAt: Math.min(e.expiresAt, this.now() + this.confirmMs) };
+  }
+
+  /** Note what was written here to a shared row, and forget what is too old to matter. */
+  private rememberOwn(rid: string, patch: Row, hlc: Hlc): void {
     const now = this.now();
     for (const [k, w] of this.ownWrites) {
       if (w.until > now) break;
       this.ownWrites.delete(k);
     }
-    for (const f of fields) {
+    for (const [f, value] of Object.entries(patch)) {
       const k = `${rid} ${f}`;
       // Deleted first, so the map stays in order of time.
       this.ownWrites.delete(k);
-      this.ownWrites.set(k, { hlc, until: now + OWN_ORDER_MS });
+      this.ownWrites.set(k, { hlc, until: now + OWN_ORDER_MS, value });
     }
   }
 
@@ -1384,16 +1416,25 @@ export class ChannelManager {
     };
     let forOthers: ChannelMessage | null = null;
     let forOwn: ChannelMessage | null = null;
+    // What the own devices show of the write, and the rows they look for it in:
+    // the server may move a row into a filter the write itself does not.
+    let shown: Row | null = null;
+    const ownPatch = (): Row => (shown ??= this.predicted(table, patch, kind, rows[0]));
+    const ownRows = (): ReadonlyArray<Row> => (this.predicts(table) ? [...rows, { ...rows[0], ...ownPatch() }] : rows);
     for (const [key, peer] of this.connected) {
       if (!users.has(peer.user)) continue;
       // One of the user's own tabs that said what it shows, and it is not this
       // row: it has no use for the write, and the server brings it anyway.
       const interest = peer.user === this.user ? this.interest.get(key) : undefined;
-      if (interest !== undefined && !showsRow(interest, table, rows)) continue;
+      if (interest !== undefined && !showsRow(interest, table, ownRows())) continue;
       // One message object per audience: the transport sends the same object once.
-      if (peer.user === this.user) transport.send(peer, (forOwn ??= messageOf(this.predicted(table, patch, kind, rows[0]))));
+      if (peer.user === this.user) transport.send(peer, (forOwn ??= messageOf(ownPatch())));
       else transport.send(peer, (forOthers ??= messageOf(patch)));
     }
+  }
+
+  private predicts(table: string): boolean {
+    return this.ownChannel !== null && this.deps.config?.share?.predict?.[table] !== undefined;
   }
 
   /** What the user's other devices show for an own write (`channels.share.predict`). */
@@ -1401,11 +1442,13 @@ export class ChannelManager {
     const rule = kind === 'delete' ? undefined : this.deps.config?.share?.predict?.[table];
     if (!rule) return patch;
     try {
-      return rule(patch, kind === 'create' ? undefined : before);
+      const made: unknown = rule(patch, kind === 'create' ? undefined : before);
+      if (made !== null && typeof made === 'object' && !Array.isArray(made)) return made as Row;
+      this.deps.logger?.warn({ table, Category: 'sp00ky-client::channel' }, 'channels.share.predict answered no fields');
     } catch (error) {
       this.deps.logger?.warn({ error, table, Category: 'sp00ky-client::channel' }, 'channels.share.predict threw');
-      return patch;
     }
+    return patch;
   }
 
   /** What this tab's subscriptions show of the shared tables. */
@@ -1508,10 +1551,20 @@ export class ChannelManager {
         // On its way through the values before this one: up to there is done.
         if (at >= 0) fields.set(f, { ...e, before: e.before!.slice(at + 1), synced });
         else if (sameValue(synced, e.value)) fields.delete(f);
-        else fields.set(f, { ...e, synced });
+        // An own earlier write reaching the store says nothing of the server.
+        else if (this.isOwnEarlier(rid, f, synced, e.hlc)) fields.set(f, { ...e, synced });
+        // A value nobody told of: one before this that was not sent along, or
+        // the server went from another writer's value straight past this one.
+        else fields.set(f, { ...this.hurried(e), synced });
       }
       if (fields.size === 0) this.overlay.delete(rid);
     }
+  }
+
+  /** Whether `value` is what was last written here to the field, before `hlc`. */
+  private isOwnEarlier(rid: string, field: string, value: unknown, hlc: Hlc): boolean {
+    const mine = this.ownWrites.get(`${rid} ${field}`);
+    return mine !== undefined && compareHlc(mine.hlc, hlc) < 0 && sameValue(mine.value, value);
   }
 
   private ensureSweep(): void {

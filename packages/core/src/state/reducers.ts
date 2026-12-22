@@ -420,12 +420,12 @@ export const outboxPush =
     markTableDirty(item.table)({ ...s, outbox: [...s.outbox, item] });
 
 export const outboxAck =
-  (id: string, now: number): Reducer =>
+  (id: string, now: number, ackedAs: number | null = null): Reducer =>
   (s) => {
     const idx = s.outbox.findIndex((i) => i.id === id);
     if (idx < 0) return s;
     const outbox = [...s.outbox];
-    outbox[idx] = { ...outbox[idx], status: 'acked', ackedAt: now };
+    outbox[idx] = { ...outbox[idx], status: 'acked', ackedAt: now, ...(ackedAs === null ? {} : { ackedAs }) };
     return { ...s, outbox };
   };
 

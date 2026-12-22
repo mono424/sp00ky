@@ -81,6 +81,19 @@ void main() {
       expect(bare.vars, {'sids': <String>[]});
     });
 
+    test(
+        'a user table is heard unfiltered where a socket of the client is not '
+        'known, the anon table never', () {
+      const sids = ['unknown', 's1'];
+      final user = listRefLive('_00_list_ref_user_x',
+          inlineBodies: true, sessionIds: sids);
+      expect(user.sql, 'LIVE SELECT * FROM _00_list_ref_user_x FETCH out');
+      expect(user.vars, isEmpty);
+      final anon = listRefLive('_00_list_ref_anon',
+          inlineBodies: false, sessionIds: sids);
+      expect(anon.vars, {'sids': sids});
+    });
+
     test('view rows and ids', () {
       expect(viewRecordId('k1'), '_00_view:k1');
       final row = viewRow([('t:1', 2)], [('c:1', 3)], true, 99);

@@ -507,7 +507,8 @@ export function updateProbes(results: ReadonlyArray<StatementResult | undefined>
  * An UPDATE of a long text that changed in one stretch carries that stretch
  * alone, and throws `SPLICE_BASE` before it writes when the server's text is
  * not the one the edit was made on (see `text-splice.ts`). Such a row goes
- * again with the whole text: its mutation id in `whole`.
+ * again with the whole text: its mutation id in `whole`. So does one whose
+ * splice failed any other way (`isSpliced`).
  *
  * The last statement answers every row's block value: `true`, an UPDATE's
  * `UpdateProbe`, or NONE for a row that did not run.
@@ -544,6 +545,9 @@ export function remoteBatch(
   stmts.push(`RETURN [${rows.map((_, i) => `$ok${i}`).join(', ')}]`);
   return { sql: stmts.join(';\n'), vars };
 }
+
+/** Whether row `i` of a `remoteBatch` went out with a splice in place of a whole text. */
+export const isSpliced = (batch: RemoteBatch, i: number): boolean => Object.keys(batch.vars).some((key) => key.startsWith(`s${i}_`));
 
 /**
  * The server row naming the last mutation applied for the client that minted

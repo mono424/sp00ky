@@ -3,6 +3,8 @@ import type { RecordVersionArray } from '../types';
 import type { Vars } from '../kernel/effects';
 import { surql } from '../utils/surql';
 import type { SealedQuery } from '../utils/surql';
+import { ANON_LIST_REF_TABLE } from '../modules/ref-tables';
+import { UNKNOWN_SOCKET } from './session-ids';
 
 /** Every SurrealQL statement the query side sends, as pure builders. */
 
@@ -76,6 +78,10 @@ export const batchSnapshotSelect = (table: string): string =>
  * itself, which SurrealDB evaluates in the subscriber's own session, so the
  * filter holds before the client has learned its new id.
  *
+ * Where one of them is not known (`UNKNOWN_SOCKET`), a user's table is heard
+ * unfiltered rather than not at all: too much of it is slow, too little is a
+ * row that no longer changes until the next poll. The anon table never is.
+ *
  * The cast is load-bearing: `session::id()` is a uuid, `clientId` a string,
  * and without it nothing matches.
  */
@@ -84,6 +90,7 @@ export function listRefLive(
   opts: { inlineBodies: boolean; sessionIds: ReadonlyArray<string> }
 ): { sql: string; vars: Vars } {
   const join = opts.inlineBodies ? ' FETCH out' : '';
+  if (table !== ANON_LIST_REF_TABLE && opts.sessionIds.includes(UNKNOWN_SOCKET)) return { sql: `LIVE SELECT * FROM ${table}${join}`, vars: {} };
   return {
     sql: `LIVE SELECT * FROM ${table} WHERE clientId = <string>session::id() OR clientId IN $sids${join}`,
     vars: { sids: [...opts.sessionIds] },

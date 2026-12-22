@@ -28,6 +28,7 @@
 import { RecordId, Surreal } from 'surrealdb';
 import type { SchemaStructure } from '@spooky-sync/query-builder';
 import { queryHashInput } from '../query/hash';
+import { SessionIds } from '../query/session-ids';
 import {
   bodySelect,
   heartbeatBatch,
@@ -218,7 +219,6 @@ const FLUSH_MS = 10;
 const FETCH_BATCH_MS = 15;
 const REREAD_MS = 50;
 const RELEASE_TIMEOUT_MS = 2_000;
-const MAX_SOCKETS = 16;
 
 interface Edge {
   rid: RecordId;
@@ -401,7 +401,7 @@ class Feed implements LiveFeed {
   private readonly sessionId: string;
   private readonly ownerSecret: string;
   /** `session::id()` of every socket this feed has had, oldest first. */
-  private sockets: string[] = [];
+  private readonly sockets = new SessionIds();
   private readonly ttl: string;
   private readonly timeoutMs: number;
   private isClosed = false;
@@ -526,13 +526,13 @@ class Feed implements LiveFeed {
   /**
    * Remember the `session::id()` of the socket now open. Views are registered
    * once and not again after a reconnect, so their edges keep naming the socket
-   * that registered them; the anonymous LIVE has to keep hearing those.
+   * that registered them; the LIVE has to keep hearing those.
    */
   private async noteSession(): Promise<void> {
+    this.sockets.opened();
     try {
       const [sid] = await this.q('RETURN <string>session::id()');
-      if (typeof sid !== 'string' || this.sockets.includes(sid)) return;
-      this.sockets = [...this.sockets, sid].slice(-MAX_SOCKETS);
+      if (typeof sid === 'string') this.sockets.learned(sid);
     } catch {
       // The socket now open is matched by `session::id()` itself.
     }
@@ -597,7 +597,7 @@ class Feed implements LiveFeed {
       this.liveStarting = (async () => {
         try {
           const live = (inlineBodies: boolean) =>
-            listRefLive(this.table!, { inlineBodies, sessionIds: this.sockets });
+            listRefLive(this.table!, { inlineBodies, sessionIds: this.sockets.list() });
           let id: unknown;
           try {
             const { sql, vars } = live(true);

@@ -1,6 +1,8 @@
 import '../kernel/effects.dart' show StatementResult;
+import '../modules/ref_tables.dart' show anonListRefTable;
 import '../surreal/value.dart';
 import '../types.dart';
+import 'session_ids.dart';
 
 /// Every statement the query side sends, as pure builders.
 ///
@@ -96,12 +98,19 @@ String batchSnapshotSelect(String table) =>
 /// subscriber's own session, so the filter holds before the client has learned
 /// its new id.
 ///
+/// Where one of them is not known ([unknownSocket]), a user's table is heard
+/// unfiltered rather than not at all: too much of it is slow, too little is a
+/// row that no longer changes until the next poll. The anon table never is.
+///
 /// The cast is load-bearing: `session::id()` is a uuid, `clientId` a string,
 /// and without it nothing matches. Mirrors `listRefLive` in
 /// `packages/core/src/query/sql.ts`.
 ({String sql, Map<String, dynamic> vars}) listRefLive(String table,
     {required bool inlineBodies, required List<String> sessionIds}) {
   final join = inlineBodies ? ' FETCH out' : '';
+  if (table != anonListRefTable && sessionIds.contains(unknownSocket)) {
+    return (sql: 'LIVE SELECT * FROM $table$join', vars: <String, dynamic>{});
+  }
   return (
     sql: 'LIVE SELECT * FROM $table WHERE clientId = <string>session::id() '
         'OR clientId IN \$sids$join',

@@ -442,6 +442,50 @@ describe('ChannelManager: the word of an own device', () => {
     expect(view.last()[0].title).toBe('plain');
   });
 
+  it('replaces a predicted value with the next own write of the field it came from', async () => {
+    vi.useFakeTimers();
+    try {
+      // The server moves a new draft text into `title`.
+      const predict = { note: (patch: Readonly<Row>) => ('folder' in patch ? { title: `made of ${patch.folder}` } : { ...patch }) };
+      const { phone, laptop } = pair({ share: { tables: { note: true }, predict } }, [note('1')], () => Date.now());
+      const view = laptop.show();
+      await flush();
+      vi.advanceTimersByTime(1);
+      phone.m.local('note', 'note:1', { folder: 'phone' }, null);
+      await flush();
+      expect(view.last()[0].title).toBe('made of phone');
+      vi.advanceTimersByTime(1);
+      laptop.m.local('note', 'note:1', { folder: 'laptop' }, null);
+      expect(view.last()[0].title).toBe('made of laptop');
+      // A write of the phone made before that changes nothing any more.
+      laptop.m.receive({ user: 'user:a', peer: 'x' }, { t: 'op', table: 'note', id: 'note:1', patch: { title: 'late' }, hlc: [Date.now() - 1, 5, 'x'] });
+      await flush();
+      expect(view.last()[0].title).toBe('made of laptop');
+      // Where the server made something else of it, that shows in a moment.
+      vi.advanceTimersByTime(6500);
+      expect(view.last()[0].title).toBe('t');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('sends a write that moves the row into what the other device shows only on the server, and as it is where the rule has no answer', async () => {
+    const byTitle = (patch: Readonly<Row>) => (patch.title === 'nothing' ? (undefined as unknown as Row) : { ...patch, folder: String(patch.title) });
+    const { net, phone, laptop } = pair({ share: { tables: { note: true }, predict: { note: byTitle } } });
+    laptop.show(inFolder('b'));
+    phone.show();
+    await flush();
+    phone.m.local('note', 'note:1', { title: 'c' }, null);
+    await flush();
+    expect(net.ops()).toEqual([]);
+    phone.m.local('note', 'note:1', { title: 'b' }, null);
+    await flush();
+    expect(net.ops().map((s) => s.message.patch)).toEqual([{ title: 'b', folder: 'b' }]);
+    expect(() => phone.m.localCreate('note', 'note:2', { folder: 'b', title: 'nothing' })).not.toThrow();
+    await flush();
+    expect(net.ops().at(-1)!.message.patch).toEqual({ folder: 'b', title: 'nothing' });
+  });
+
   it('does not show the way out again after a switch there and back', async () => {
     const { phone, laptop } = pair(share);
     const seen: string[] = [];
@@ -521,6 +565,50 @@ describe('ChannelManager: writes of two devices to one field', () => {
       expect(view.last()[0].title).toBe('refused');
       vi.advanceTimersByTime(4000);
       expect(view.last()[0].title).toBe('t');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('lets go of a value of the other device the server has passed by, long before its time is up', async () => {
+    vi.useFakeTimers();
+    try {
+      const { phone, laptop } = pair(() => Date.now());
+      const seen: string[] = [];
+      const tap = laptop.m.tap((rows) => seen.push(String(rows[0].title)));
+      const say = async (who: typeof phone, title: string) => {
+        vi.advanceTimersByTime(1);
+        who.m.local('note', 'note:1', { title }, null);
+        await flush();
+      };
+      tap.feed([note('1')]);
+      await flush();
+      // This device writes first, the phone second: the phone's value shows,
+      // also while the own one lands in the store.
+      await say(laptop, 'laptop');
+      await say(phone, 'phone');
+      tap.feed([note('1', { title: 'laptop' })]);
+      vi.advanceTimersByTime(12_000);
+      expect(seen.at(-1)).toBe('phone');
+      // The own write was stuck behind an upload and got to the server last.
+      laptop.m.settled('note:1');
+      vi.advanceTimersByTime(4000);
+      expect(seen.at(-1)).toBe('phone');
+      vi.advanceTimersByTime(2100);
+      expect(seen.at(-1)).toBe('laptop');
+
+      // A third writer: the synced row never shows the phone's value.
+      await say(phone, 'phone 2');
+      tap.feed([note('1', { title: 'somebody' })]);
+      expect(seen.at(-1)).toBe('phone 2');
+      vi.advanceTimersByTime(6100);
+      expect(seen.at(-1)).toBe('somebody');
+      // An own write acknowledged long before the phone's says nothing about it.
+      vi.advanceTimersByTime(30_000);
+      await say(phone, 'phone 3');
+      laptop.m.settled('note:1');
+      vi.advanceTimersByTime(10_000);
+      expect(seen.at(-1)).toBe('phone 3');
     } finally {
       vi.useRealTimers();
     }

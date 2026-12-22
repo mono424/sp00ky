@@ -10,11 +10,20 @@
  * first that its text is the one the edit was made on, by length and hash;
  * where it is not (somebody else wrote in between, an event of the app's
  * schema rewrote the field), the statement throws `SPLICE_BASE` before it
- * writes and the row is pushed again with the whole text.
+ * writes and the row is pushed again with the whole text. So it is after any
+ * other refusal of a splice: what the server said of the splice need not hold
+ * for the write.
  */
 
 /** Texts shorter than this are always sent whole. */
 export const SPLICE_MIN_CHARS = 8 * 1024;
+
+/**
+ * Texts longer than this, in bytes of UTF-8, are always sent whole. SurrealDB
+ * builds no text over 1 MiB in a function (`GENERATION_ALLOCATION_LIMIT`), so
+ * it could not put a longer one together. A little below, for the margin.
+ */
+export const SPLICE_MAX_BYTES = 1_000_000;
 
 /** What the server throws when the text a splice was made on is not the one it holds. */
 export const SPLICE_BASE = 'sp00ky: the text on the server is not the one this edit was made on';
@@ -67,10 +76,14 @@ export function joaat(text: string): number {
   return h >>> 0;
 }
 
+/** Whether `text` is too long for the server to put together. */
+const isTooLong = (text: string): boolean =>
+  text.length > SPLICE_MAX_BYTES || (text.length * 3 > SPLICE_MAX_BYTES && new TextEncoder().encode(text).length > SPLICE_MAX_BYTES);
+
 /**
  * The splice from `before` to `after`, or `null` when sending `after` whole
  * is the better deal: a short text, no change, or one that replaces more than
- * half of it.
+ * half of it. And when there is no other way: a text the server cannot build.
  */
 export function spliceOf(before: unknown, after: unknown): TextSplice | null {
   if (typeof before !== 'string' || typeof after !== 'string') return null;
@@ -84,7 +97,7 @@ export function spliceOf(before: unknown, after: unknown): TextSplice | null {
   if (start > 0 && isHigh(before.charCodeAt(start - 1))) start--;
   if (end > 0 && isLow(before.charCodeAt(before.length - end))) end--;
   const text = after.slice(start, after.length - end);
-  if (text.length > after.length / 2) return null;
+  if (text.length > after.length / 2 || isTooLong(after)) return null;
   const head = countChars(before, 0, start);
   const tail = head + countChars(before, start, before.length - end);
   const length = tail + countChars(before, before.length - end, before.length);

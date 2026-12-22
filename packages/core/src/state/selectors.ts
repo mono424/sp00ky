@@ -157,6 +157,26 @@ function isStale(s: ClientState, id: string, v: number): boolean {
   return true;
 }
 
+/**
+ * Whether a body the server read at version `v` lacks an own write it has
+ * acknowledged since, while the row held here has it. Such a body was on its
+ * way when the acknowledgement came; it would show the value before the write
+ * until membership names the write. Never for a row {@link planFetch} would
+ * then ask for again.
+ */
+export function isOvertaken(s: ClientState, id: string, v: number): boolean {
+  const held = s.versions.get(id);
+  if (held === undefined || held <= v || held > v + RENUMBERED) return false;
+  return s.outbox.some((i) => i.recordId === id && i.status === 'acked' && i.ackedAs !== undefined && i.ackedAs > v && i.ackedAs <= held);
+}
+
+/** Whether the membership of some query names `id` at a version above `v`. */
+export function isNamedAbove(s: ClientState, id: string, v: number): boolean {
+  const above = ([other, version]: readonly [string, number]) => other === id && version > v;
+  for (const e of s.queries.values()) if (e.remoteArray.some(above) || e.subqueryRemoteArray.some(above)) return true;
+  return false;
+}
+
 /** Membership entries whose body is missing or older locally. */
 export function needed(s: ClientState, hash: QueryHash): RecordVersionArray {
   const e = s.queries.get(hash);

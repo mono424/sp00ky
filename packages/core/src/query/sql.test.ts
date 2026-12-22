@@ -56,6 +56,11 @@ describe('query sql builders (golden against the previous builders)', () => {
       vars: { sids: [] },
     });
   });
+  it('a user table is heard unfiltered where a socket of the client is not known, the anon table never', () => {
+    const sessionIds = ['unknown', 's1'];
+    expect(sql.listRefLive('_00_list_ref_user_x', { inlineBodies: true, sessionIds })).toEqual({ sql: 'LIVE SELECT * FROM _00_list_ref_user_x FETCH out', vars: {} });
+    expect(sql.listRefLive('_00_list_ref_anon', { inlineBodies: false, sessionIds }).vars).toEqual({ sids: sessionIds });
+  });
   it("the anon LIVE hears only this client's sockets, current one by session::id()", () => {
     const sids = ['earlier-1', 'earlier-2'];
     const live = sql.listRefLive('_00_list_ref_anon', { inlineBodies: true, sessionIds: sids });

@@ -4,6 +4,8 @@
 //! local store by `(table, id)` instead of by a SurrealQL string.
 
 use crate::kernel::ports::StatementResult;
+use crate::modules::ref_tables::ANON_LIST_REF_TABLE;
+use crate::query::session_ids::UNKNOWN_SOCKET;
 use crate::types::{QueryTimeToLive, RecordVersion, RecordVersionArray};
 use crate::value::{Object, RecordId, Value};
 
@@ -96,11 +98,17 @@ pub fn batch_snapshot_select(table: &str) -> String {
 /// filtered to this client's own edges: the current socket by `session::id()`,
 /// earlier sockets of this client by `session_ids`. A user's table holds the
 /// edges of every session of that user, closed ones included, and without the
-/// filter each of them would arrive here with the whole row behind it. The
-/// `<string>` cast is load-bearing (`session::id()` is a uuid).
+/// filter each of them would arrive here with the whole row behind it. Where
+/// one of the earlier sockets is not known (`UNKNOWN_SOCKET`) such a table is
+/// heard unfiltered all the same, rather than miss the edges that name it; the
+/// anon table never is. The `<string>` cast is load-bearing (`session::id()` is
+/// a uuid).
 pub fn list_ref_live(table: &str, inline_bodies: bool, session_ids: &[String]) -> (String, Object) {
     let join = if inline_bodies { " FETCH out" } else { "" };
     let mut vars = Object::new();
+    if table != ANON_LIST_REF_TABLE && session_ids.iter().any(|sid| sid == UNKNOWN_SOCKET) {
+        return (format!("LIVE SELECT * FROM {table}{join}"), vars);
+    }
     vars.insert(
         "sids".into(),
         Value::Array(session_ids.iter().cloned().map(Value::String).collect()),
@@ -214,6 +222,11 @@ mod tests {
         let (sql, vars) = list_ref_live("_00_list_ref_anon", false, &["s1".into()]);
         assert!(sql.ends_with("clientId IN $sids"));
         assert_eq!(vars["sids"], Value::Array(vec![Value::String("s1".into())]));
+        let unknown = [UNKNOWN_SOCKET.to_string(), "s1".into()];
+        let (sql, vars) = list_ref_live("_00_list_ref_user_a", true, &unknown);
+        assert_eq!(sql, "LIVE SELECT * FROM _00_list_ref_user_a FETCH out");
+        assert!(vars.is_empty());
+        assert!(list_ref_live("_00_list_ref_anon", true, &unknown).0.contains("clientId IN $sids"));
     }
 
     #[test]

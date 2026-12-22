@@ -589,6 +589,71 @@ void main() {
       expect(view.last.single['title'], 'plain');
     });
 
+    test(
+        'replaces a predicted value with the next own write of the field it '
+        'came from', () {
+      fakeAsync((async) {
+        void ms(int n) => async.elapse(Duration(milliseconds: n));
+        // The server moves a new draft text into `title`.
+        final (_, phone, laptop) = pair(
+            ChannelsConfig(
+                share: ChannelShareConfig(tables: const {
+              'note': ChannelShareRule.all
+            }, predict: {
+              'note': (patch, _) => patch.containsKey('folder')
+                  ? {'title': 'made of ${patch['folder']}'}
+                  : {...patch},
+            })),
+            () => async.elapsed.inMilliseconds);
+        final view = laptop.show();
+        ms(1);
+        phone.m.local('note', 'note:1', {'folder': 'phone'}, null);
+        ms(1);
+        expect(view.last.single['title'], 'made of phone');
+        laptop.m.local('note', 'note:1', {'folder': 'laptop'}, null);
+        expect(view.last.single['title'], 'made of laptop');
+        // A write of the phone made before that changes nothing any more.
+        laptop.m.receive(
+            const PeerRef('user:a', 'x'),
+            const ChannelMessage(
+                table: 'note',
+                id: 'note:1',
+                patch: {'title': 'late'},
+                hlc: Hlc(1, 5, 'x')).toJson());
+        async.flushMicrotasks();
+        expect(view.last.single['title'], 'made of laptop');
+        // Where the server made something else of it, that shows in a moment.
+        ms(6500);
+        expect(view.last.single['title'], 't');
+        phone.m.close();
+        laptop.m.close();
+      });
+    });
+
+    test(
+        'sends a write that moves the row into what the other device shows '
+        'only on the server', () async {
+      final (net, phone, laptop) = pair(ChannelsConfig(
+          share: ChannelShareConfig(tables: const {
+        'note': ChannelShareRule.all
+      }, predict: {
+        'note': (patch, _) => {...patch, 'folder': '${patch['title']}'},
+      })));
+      laptop.show(inFolder('b'));
+      phone.show();
+      await flush();
+      phone.m.local('note', 'note:1', {'title': 'c'}, null);
+      await flush();
+      expect(net.ops, isEmpty);
+      phone.m.local('note', 'note:1', {'title': 'b'}, null);
+      await flush();
+      expect([
+        for (final s in net.ops) s.message['patch']
+      ], [
+        {'title': 'b', 'folder': 'b'}
+      ]);
+    });
+
     test('does not show the way out again after a switch there and back',
         () async {
       final (_, phone, laptop) = pair(share);
@@ -689,6 +754,59 @@ void main() {
       laptop.m.receive(phone, late(1001).toJson());
       await flush();
       expect(view.last.single['title'], 'late');
+    });
+
+    test(
+        'lets go of a value of the other device the server has passed by, long '
+        'before its time is up', () {
+      fakeAsync((async) {
+        void ms(int n) => async.elapse(Duration(milliseconds: n));
+        final (_, phone, laptop) =
+            pair(share, () => async.elapsed.inMilliseconds);
+        final seen = <Object?>[];
+        final tap = laptop.m.tap((rows) => seen.add(rows.single['title']),
+            laptop.m.interestOf(null));
+        void synced(String title) => tap.feed([
+              note('1', {'title': title})
+            ]);
+        void say(Device who, String title) {
+          ms(1);
+          who.m.local('note', 'note:1', {'title': title}, null);
+          async.flushMicrotasks();
+        }
+
+        synced('t');
+        ms(1);
+        // This device writes first, the phone second: the phone's value shows,
+        // also while the own one lands in the store.
+        say(laptop, 'laptop');
+        say(phone, 'phone');
+        synced('laptop');
+        ms(12000);
+        expect(seen.last, 'phone');
+        // The own write was stuck behind an upload and got to the server last.
+        laptop.m.settled('note:1');
+        ms(4000);
+        expect(seen.last, 'phone');
+        ms(2100);
+        expect(seen.last, 'laptop');
+
+        // A third writer: the synced row never shows the phone's value.
+        say(phone, 'phone 2');
+        synced('somebody');
+        expect(seen.last, 'phone 2');
+        ms(6100);
+        expect(seen.last, 'somebody');
+        // An own write acknowledged long before the phone's says nothing about
+        // it.
+        ms(30000);
+        say(phone, 'phone 3');
+        laptop.m.settled('note:1');
+        ms(10000);
+        expect(seen.last, 'phone 3');
+        phone.m.close();
+        laptop.m.close();
+      });
     });
 
     test('tells of each write another device shared, once it shows', () async {

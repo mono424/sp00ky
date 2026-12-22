@@ -105,6 +105,31 @@ bool _isStale(ClientState s, String id, int v) {
       (e) => e.remoteArray.any(names) || e.subqueryRemoteArray.any(names));
 }
 
+/// Whether a body the server read at version [v] lacks an own write it has
+/// acknowledged since, while the row held here has it. Such a body was on its
+/// way when the acknowledgement came; it would show the value before the write
+/// until membership names the write. Never for a row [planFetch] would then ask
+/// for again.
+bool isOvertaken(ClientState s, String id, int v) {
+  final held = s.versions[id];
+  if (held == null || held <= v || held > v + _renumbered) return false;
+  return s.outbox.any((i) {
+    final as = i.ackedAs;
+    return i.recordId == id &&
+        i.status == OutboxStatus.acked &&
+        as != null &&
+        as > v &&
+        as <= held;
+  });
+}
+
+/// Whether the membership of some query names [id] at a version above [v].
+bool isNamedAbove(ClientState s, String id, int v) {
+  bool above((String, int) rv) => rv.$1 == id && rv.$2 > v;
+  return s.queries.values.any(
+      (e) => e.remoteArray.any(above) || e.subqueryRemoteArray.any(above));
+}
+
 /// Membership entries whose body is missing or older locally.
 RecordVersionArray needed(ClientState s, QueryHash hash) {
   final e = s.queries[hash];

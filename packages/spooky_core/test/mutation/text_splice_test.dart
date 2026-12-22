@@ -68,6 +68,13 @@ void main() {
       expect(spliceOf(long, 'z' * (spliceMinChars * 2)), isNull);
       expect(spliceOf('ab', 'abc'), isNull);
       expect(spliceOf('', long), isNull);
+      // SurrealDB builds no text over 1 MiB: bytes count, not characters.
+      final ascii = 'a' * (spliceMaxBytes - 1);
+      expect(spliceOf(ascii, '${ascii}b'), isNotNull);
+      expect(spliceOf(ascii, '${ascii}bc'), isNull);
+      final umlauts = 'ä' * (spliceMaxBytes ~/ 2);
+      expect(spliceOf(umlauts, '${umlauts}b'), isNull);
+      expect(spliceOf('${umlauts}b', umlauts), isNotNull);
     });
   });
 

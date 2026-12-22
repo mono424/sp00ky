@@ -85,6 +85,8 @@ export interface OutboxItem {
   readonly table: string;
   readonly status: OutboxStatus;
   readonly ackedAt: number | null;
+  /** The version the server gave an UPDATE it acknowledged, where it said so. */
+  readonly ackedAs?: number;
   readonly attempts: number;
   /**
    * A request carrying this row may have committed without the answer

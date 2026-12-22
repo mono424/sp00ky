@@ -32,7 +32,10 @@ import 'wide.dart';
 /// browser simply keeps talking through the relay.
 ///
 /// A message too big for one frame of the relay goes compressed and in parts
-/// (`wide.dart`).
+/// (`wide.dart`), and big ones keep a distance to each other ([partPace]). One
+/// that still waits is replaced by a later one with its key, and small ones
+/// pass it: such a message is an update, and which of two updates of a field
+/// stands is decided by their clocks, not by their order.
 ///
 /// Nothing here is kept or retried: a message lost on the way is one the
 /// normal sync delivers a moment later.
@@ -58,7 +61,10 @@ class RoomLinkHooks {
 abstract interface class RoomLink {
   /// Send to these members of the room, or (null) to all of them. Fire and
   /// forget.
-  void send(List<String>? to, Object? data);
+  ///
+  /// With [key], a big message that still waits when a later one with the same
+  /// key comes is not sent at all (see [ChannelMessage.supersedeKey]).
+  void send(List<String>? to, Object? data, {String? key});
   void close();
 }
 
@@ -161,6 +167,14 @@ class _RoomLink implements RoomLink {
   bool _awaitingPong = false;
   int _wideId = 0;
 
+  /// What waits for its turn: big messages keep a distance to each other
+  /// ([partPace]). A small one passes those that are updates: which of two
+  /// updates of a field stands is decided by their clocks, not their order.
+  final List<_Waiting> _waiting = [];
+
+  /// Runs while the next big message has to wait.
+  Timer? _pace;
+
   /// Per member: the parts heard so far of its big messages.
   final Map<String, WideInbox> _inboxes = {};
 
@@ -172,27 +186,67 @@ class _RoomLink implements RoomLink {
   }
 
   @override
-  void send(List<String>? to, Object? data) {
+  void send(List<String>? to, Object? data, {String? key}) {
     if (_closed || !_welcomed) return;
-    final targets = to == null
-        ? _peers.toList()
-        : [
-            for (final p in to.toSet())
-              if (_peers.contains(p)) p
-          ];
+    final targets = to == null ? _peers.toList() : to.toSet().toList();
+    final text = jsonEncode(data);
+    final wide = longerThan(text, wholeMaxBytes);
+    if (!wide && _waiting.every((w) => w.key != null)) {
+      return _deliver(targets, data);
+    }
+    final slot = wide && key != null ? '${targets.join(',')} $key' : null;
+    if (slot != null) _waiting.removeWhere((w) => w.key == slot);
+    _waiting.add(_Waiting(targets, data, wide ? text : null, slot));
+    _pump();
+  }
+
+  /// One frame to those of [to] still in the room.
+  void _deliver(List<String> to, Object? data) {
+    final targets = [
+      for (final p in to)
+        if (_peers.contains(p)) p
+    ];
     if (targets.isEmpty) return;
     // To all of them is one frame without a list.
-    final dest = targets.length == _peers.length ? null : targets;
-    final text = jsonEncode(data);
-    if (!longerThan(text, wholeMaxBytes)) return _relay(dest, {'m': data});
-    final parts = packWide(text, '${++_wideId}');
-    if (parts == null) {
-      _log?.debug('message too big for the room: ${text.length} characters');
-      return;
+    _relay(targets.length == _peers.length ? null : targets, {'m': data});
+  }
+
+  /// Send what waits, in order, until a big one has to wait for its time.
+  void _pump() {
+    while (_waiting.isNotEmpty) {
+      var at = 0;
+      if (_waiting.first.wide != null && _pace != null) {
+        // Small ones behind nothing but big updates need not wait with them.
+        at = _waiting.indexWhere((w) => w.key == null);
+        if (at <= 0 || _waiting[at].wide != null) return;
+      }
+      final next = _waiting.removeAt(at);
+      final text = next.wide;
+      if (text == null) {
+        _deliver(next.to, next.data);
+        continue;
+      }
+      if (!next.to.any(_peers.contains)) continue;
+      final parts = packWide(text, '${++_wideId}');
+      if (parts == null) {
+        _log?.debug('message too big for the room: ${text.length} characters');
+        continue;
+      }
+      for (final part in parts) {
+        _deliver(next.to, part);
+      }
+      _pace = _timer(partPace * parts.length, () {
+        _pace = null;
+        _pump();
+      });
     }
-    for (final part in parts) {
-      _relay(dest, {'m': part});
-    }
+  }
+
+  /// What waited was meant for the socket that is gone.
+  void _dropWaiting() {
+    _waiting.clear();
+    _pace?.cancel();
+    _pace = null;
   }
 
   /// What a member sent: a message, or a part of a big one.
@@ -215,6 +269,7 @@ class _RoomLink implements RoomLink {
     _retry?.cancel();
     _retry = null;
     _stopBeat();
+    _dropWaiting();
     final ws = _socket;
     _welcomed = false;
     _peers.clear();
@@ -282,6 +337,7 @@ class _RoomLink implements RoomLink {
     _socket = null;
     _frames = null;
     _stopBeat();
+    _dropWaiting();
     final was = _peers.toList();
     _peers.clear();
     _inboxes.clear();
@@ -413,6 +469,20 @@ class _RoomLink implements RoomLink {
         }
     }
   }
+}
+
+/// A message that could not go at once.
+class _Waiting {
+  _Waiting(this.to, this.data, this.wide, this.key);
+
+  final List<String> to;
+  final Object? data;
+
+  /// The message as text when it is too big for one frame, else null.
+  final String? wide;
+
+  /// Set for a big update: later ones replace it, small ones pass it.
+  final String? key;
 }
 
 // ---- the room as a channel transport -------------------------------------------
@@ -674,8 +744,10 @@ class _RoomTransport implements ChannelTransport {
           if (to.any(tabs.contains)) member
       ];
       if (dest.isEmpty) continue;
+      final key = message is ChannelMessage ? message.supersedeKey : null;
       _link?.send(dest.length == _members.length ? null : dest,
-          {'h': 'm', 'from': self.peer, 'to': to, 'm': message.toJson()});
+          {'h': 'm', 'from': self.peer, 'to': to, 'm': message.toJson()},
+          key: key == null ? null : '${to.join(',')} $key');
     }
   }
 }

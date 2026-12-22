@@ -53,6 +53,7 @@ export function buildOutboxItem(over: Partial<OutboxItem> = {}): OutboxItem {
     table: over.table ?? 'thing',
     status: over.status ?? 'pending',
     ackedAt: over.ackedAt ?? null,
+    ...(over.ackedAs !== undefined ? { ackedAs: over.ackedAs } : {}),
     attempts: over.attempts ?? 0,
     ...(over.inDoubt !== undefined ? { inDoubt: over.inDoubt } : {}),
   };

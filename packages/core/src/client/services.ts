@@ -91,7 +91,7 @@ export function takeReloadSalt(
  * Leave this page's salt for the next page in this tab; see {@link takeReloadSalt}.
  *
  * The session ids of this page's sockets go with it. The views the next page
- * re-registers keep the edges this page's sockets stamped, and the anonymous
+ * re-registers keep the edges this page's sockets stamped, and the
  * LIVE only hears edges stamped by a session it knows (see `listRefLive`).
  * So does the page's owner secret, which those views answer to.
  */
@@ -288,7 +288,7 @@ export function createAdapters<S extends SchemaStructure>(config: Sp00kyConfig<S
       s.remote.adoptSessionIds(left.sessionIds);
       return { salt: left.salt, owner: left.owner };
     },
-    'salt.leave': (salt, authId, owner) => leaveReloadSalt(salt, authId, s.remote.sessionIds(), owner),
+    'salt.leave': (salt, authId, owner) => leaveReloadSalt(salt, authId, s.remote.sessionIdsToLeave(), owner),
     'local.connect': (bucketId) => s.local.connect(bucketId),
     'local.switchStore': (bucketId) => s.local.switchStore(bucketId),
     'local.beginSwitch': () => s.local.beginSwitch(),

@@ -74,6 +74,7 @@ OutboxItem buildOutboxItem({
   String table = 'thing',
   OutboxStatus status = OutboxStatus.pending,
   int? ackedAt,
+  int? ackedAs,
   int attempts = 0,
   bool inDoubt = false,
 }) =>
@@ -84,6 +85,7 @@ OutboxItem buildOutboxItem({
       table: table,
       status: status,
       ackedAt: ackedAt,
+      ackedAs: ackedAs,
       attempts: attempts,
       inDoubt: inDoubt,
     );

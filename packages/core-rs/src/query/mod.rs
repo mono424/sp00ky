@@ -10,6 +10,7 @@ pub mod membership_saga;
 pub mod register;
 pub mod relations;
 pub mod render;
+pub mod session_ids;
 pub mod sql;
 pub mod window;
 

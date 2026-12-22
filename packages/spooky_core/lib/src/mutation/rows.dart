@@ -581,7 +581,8 @@ List<UpdateProbe?> updateProbes(List<StatementResult> results, int rows) {
 /// An UPDATE of a long text that changed in one stretch carries that stretch
 /// alone, and throws [spliceBase] before it writes when the server's text is
 /// not the one the edit was made on (see `text_splice.dart`). Such a row goes
-/// again with the whole text: its mutation id in [whole].
+/// again with the whole text: its mutation id in [whole]. So does one whose
+/// splice failed any other way ([isSpliced]).
 ///
 /// The last statement answers every row's block value: `true`, an UPDATE's
 /// [UpdateProbe], or NONE for a row that did not run.
@@ -633,6 +634,11 @@ List<UpdateProbe?> updateProbes(List<StatementResult> results, int rows) {
   stmts.add('RETURN [${oks.join(', ')}]');
   return (sql: stmts.join(';\n'), vars: vars);
 }
+
+/// Whether row [i] of a [remoteBatch] went out with a splice in place of a
+/// whole text, going by the batch's [vars].
+bool isSpliced(Map<String, dynamic> vars, int i) =>
+    vars.keys.any((key) => key.startsWith('s${i}_'));
 
 /// The server row naming the last mutation applied for the client that minted
 /// row [i] (`$c<i>`, the client id its mutation id carries), of the signed-in

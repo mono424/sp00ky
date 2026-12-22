@@ -29,6 +29,13 @@ const partChars = 48 * 1024;
 /// that waits for the normal sync.
 const maxParts = 16;
 
+/// How long the next big message waits per part of the one before it, so about
+/// 25 frames a second. The relay drops frames past 200 a second, which costs a
+/// message one of its parts, and a drag that writes a scene on every step
+/// would fill an uplink. Updates that wait are replaced by the next one of the
+/// same fields ([RoomLink.send] with a key).
+const partPace = Duration(milliseconds: 40);
+
 /// What a compressed message may unpack to.
 const maxUnpackedBytes = 16 * 1024 * 1024;
 

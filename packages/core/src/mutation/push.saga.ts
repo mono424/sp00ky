@@ -4,7 +4,7 @@ import { fx } from '../kernel/effects';
 import { ACK_GRACE_MS, backoffMs } from '../kernel/constants';
 import { NO_BASE, type ClientState, type OutboxItem } from '../state/client-state';
 import * as R from '../state/reducers';
-import { hasPendingWrite } from '../state/selectors';
+import { hasPendingWrite, isNamedAbove } from '../state/selectors';
 import { classifySyncError } from '../utils/error-classification';
 import type { SagaEnv } from '../query/env';
 import { columnsFor } from '../query/env';
@@ -16,6 +16,7 @@ import {
   deletePendingRow,
   hydrateRowData,
   isClientAckError,
+  isSpliced,
   loadPendingRows,
   moveToFailedTx,
   parsePendingRow,
@@ -116,7 +117,7 @@ const isRepeatedLogCreate = (row: { mutationType: string; tableName: string }, e
  * write the server kept.
  */
 export function* drain(env: SagaEnv): Saga<void> {
-  /** Rows whose splice the server refused (`SPLICE_BASE`): they go again whole. */
+  /** Rows whose splice the server refused, for its base (`SPLICE_BASE`) or anything else: they go again whole. */
   const whole = new Set<string>();
   for (;;) {
     const state = (yield fx.state.read((s) => s)) as ClientState;
@@ -155,6 +156,13 @@ export function* drain(env: SagaEnv): Saga<void> {
         continue;
       }
       if (classifySyncError(error) === 'application') {
+        // Before anything else the splices are taken out: they are a way to
+        // say the write, not the write.
+        const spliced = rows.filter((_, i) => isSpliced(req, i));
+        if (spliced.length > 0) {
+          for (const row of spliced) whole.add(row.id);
+          continue;
+        }
         // The whole request was rejected before any statement ran: treat the
         // head as rejected, keep the rest for the next round.
         yield* rollback(env, rows[0], { message: error instanceof Error ? error.message : String(error), kind: 'application' });
@@ -191,7 +199,7 @@ export function* drain(env: SagaEnv): Saga<void> {
         } catch (error) {
           yield fx.emit({ type: 'log', level: 'error', message: 'outbox row delete failed after a successful push', data: { id: row.id, error } });
         }
-        yield fx.state.update(R.outboxAck(row.id, now));
+        yield fx.state.update(R.outboxAck(row.id, now, probes[i]?.after ?? null));
         yield fx.emit({ type: 'mutation:settled', mutationId: row.id, recordId: row.recordId, eventType: row.mutationType });
         yield fx.emit({ type: 'tabs:broadcast', message: { type: 'mutation-settled', mutationId: row.id, recordId: row.recordId, eventType: row.mutationType } });
         const probe = probes[i];
@@ -223,6 +231,12 @@ export function* drain(env: SagaEnv): Saga<void> {
       }
       if (classifySyncError(new Error(err)) === 'network') {
         cutAt = i;
+        break;
+      }
+      // Refused for a reason that may lie in the splice alone (a limit, a
+      // function the server was told not to run): the whole text decides.
+      if (isSpliced(req, i)) {
+        whole.add(row.id);
         break;
       }
       yield* rollback(env, row, { message: err, kind: 'application' });
@@ -273,6 +287,10 @@ function* acksUnsupported(message: string): Saga<void> {
  *   wrote in between. The local body is not the server's at any version:
  *   reset as above, and fetch. A later write of the row, built on 0, lands
  *   here again until a fetch has brought the server's body.
+ * - A body newer than the write landed under it before this answer came
+ *   (`held > after`): the write was put over that body (`landChunk`) although
+ *   the server has it the other way round. The held version comes down to
+ *   `after`, and a fetch is due where membership names a higher one.
  * - The server built on `base`: the local body is the server's at `after`.
  *   Once no other write of the row is pending, the held version and the
  *   row's `_00_rv` come down to `after` where the client guessed higher: an
@@ -312,13 +330,21 @@ function* settleUpdateVersion(row: PendingMutationRow, probe: UpdateProbe, inDou
     yield* dropGuess(id);
     return true;
   }
-  if (base === undefined || pending) return false;
-  const localRv = yield* readLocalRv(id);
+  // While another write is pending, that one's answer settles it.
+  if (pending) return false;
   const [held, role] = (yield fx.state.read((s) => [s.versions.get(id), s.tabRole])) as [number | undefined, ClientState['tabRole']];
+  const over = held !== undefined && held > after;
+  if (base === undefined) {
+    if (over) yield* dropGuess(id);
+    return over;
+  }
+  const localRv = yield* readLocalRv(id);
   if (localRv !== null && localRv > after) yield* setLocalRv(id, after);
-  if (held !== undefined && held > after) yield fx.state.update(R.setVersions([[id, after]]));
+  if (over) yield fx.state.update(R.setVersions([[id, after]]));
   if (role === 'leader') yield fx.emit({ type: 'tabs:broadcast', message: { type: 'version-settled', recordId: id, version: after } });
-  return false;
+  // Only a guess that was too high, or a newer body under the write? The
+  // membership of that body is known already and will not say it again.
+  return over && ((yield fx.state.read((s) => isNamedAbove(s, id, after))) as boolean);
 }
 
 /**

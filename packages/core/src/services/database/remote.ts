@@ -8,6 +8,7 @@ import {
 } from 'surrealdb';
 import type { ConnectionState, ReconnectConfig, Sp00kyConfig } from '../../types';
 import { REMOTE_LOW_PRIORITY_SLOTS } from '../../kernel/constants';
+import { SessionIds } from '../../query/session-ids';
 import type { Logger } from '../logger/index';
 import { AbstractDatabaseService } from './database';
 import { createDatabaseEventSystem, DatabaseEventTypes } from './events/index';
@@ -40,16 +41,6 @@ export type RemoteConnectionEvent = ConnectionState | 'error';
  * while preloads run (see `REMOTE_LOW_PRIORITY_SLOTS`).
  */
 const REMOTE_MAX_CONCURRENT_QUERIES = 6;
-
-/**
- * Session ids a page remembers for its pagehide release and its anonymous LIVE
- * filter. The release only needs the sessions of the last ttl; this many
- * reconnects inside one ttl is a broken network. The LIVE filter would like
- * every session that stamped an edge still held, but the SSP restamps an edge
- * whenever its row changes, so an id that falls off costs at most the LIVE
- * removal of a row untouched since, which the membership poll still catches.
- */
-const MAX_SESSION_IDS = 16;
 
 export class RemoteDatabaseService extends AbstractDatabaseService {
   private config: Sp00kyConfig<any>['database'];
@@ -95,11 +86,11 @@ export class RemoteDatabaseService extends AbstractDatabaseService {
    * for the page, not the socket: a view registered before a reconnect still
    * carries the old id until its next heartbeat.
    *
-   * The anonymous LIVE filters on the same ids (see `listRefLive`): its edges
-   * name the socket that registered their view, which may be an earlier one.
-   * A reload hands its ids to the next page with the salt.
+   * The LIVE filters on the same ids (see `listRefLive`): its edges name the
+   * socket that registered their view, which may be an earlier one. A reload
+   * hands its ids to the next page with the salt.
    */
-  private sessionIdsSeen: string[] = [];
+  private readonly sessions = new SessionIds();
 
   constructor(config: Sp00kyConfig<any>['database'], logger: Logger) {
     const events = createDatabaseEventSystem();
@@ -132,7 +123,10 @@ export class RemoteDatabaseService extends AbstractDatabaseService {
     this.queryTimeoutMs = Math.max(0, config.queryTimeoutMs ?? 60_000);
     this.maxConcurrentQueries = REMOTE_MAX_CONCURRENT_QUERIES;
     this.maxLowPriorityQueries = REMOTE_LOW_PRIORITY_SLOTS;
-    this.client.subscribe('connected', () => void this.recordSessionId());
+    this.client.subscribe('connected', () => {
+      this.sessions.opened();
+      void this.recordSessionId();
+    });
     this.client.subscribe('disconnected', () => {
       this.authenticatedToken = null;
     });
@@ -141,9 +135,14 @@ export class RemoteDatabaseService extends AbstractDatabaseService {
     });
   }
 
-  /** See {@link sessionIdsSeen}. */
+  /** See {@link sessions}. */
   sessionIds(): readonly string[] {
-    return this.sessionIdsSeen;
+    return this.sessions.list();
+  }
+
+  /** The same for the page this one reloads into, to which every socket of this one is an earlier one. */
+  sessionIdsToLeave(): readonly string[] {
+    return this.sessions.all();
   }
 
   /**
@@ -152,8 +151,7 @@ export class RemoteDatabaseService extends AbstractDatabaseService {
    * those sockets. Older than anything this page has seen, so they go first.
    */
   adoptSessionIds(ids: ReadonlyArray<string>): void {
-    const earlier = ids.filter((sid) => typeof sid === 'string' && sid !== '' && !this.sessionIdsSeen.includes(sid));
-    this.sessionIdsSeen = [...earlier, ...this.sessionIdsSeen].slice(-MAX_SESSION_IDS);
+    this.sessions.adopt(ids);
   }
 
   /**
@@ -164,8 +162,7 @@ export class RemoteDatabaseService extends AbstractDatabaseService {
   private async recordSessionId(): Promise<void> {
     try {
       const [sid] = (await this.client.query('RETURN <string>session::id()')) as unknown[];
-      if (typeof sid !== 'string' || this.sessionIdsSeen.includes(sid)) return;
-      this.sessionIdsSeen = [...this.sessionIdsSeen, sid].slice(-MAX_SESSION_IDS);
+      if (typeof sid === 'string') this.sessions.learned(sid);
     } catch {
       // Without it this socket's views fall back to the TTL sweep.
     }

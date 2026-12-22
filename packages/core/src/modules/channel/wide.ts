@@ -23,6 +23,14 @@ export const WHOLE_MAX_BYTES = 48 * 1024;
 export const PART_CHARS = 48 * 1024;
 /** Parts per message, so about 570 KB compressed: a few MB of JSON. More than that waits for the normal sync. */
 export const MAX_PARTS = 16;
+/**
+ * How long the next big message waits per part of the one before it, so about
+ * 25 frames a second. The relay drops frames past 200 a second, which costs a
+ * message one of its parts, and a drag that writes a scene on every step would
+ * fill an uplink. Updates that wait are replaced by the next one of the same
+ * fields (`supersedeKey`).
+ */
+export const PART_PACE_MS = 40;
 /** What a compressed message may unpack to. */
 export const MAX_UNPACKED_BYTES = 16 * 1024 * 1024;
 /** Unfinished messages kept per sender. */
@@ -33,6 +41,17 @@ export interface WidePart {
   readonly i: number;
   readonly n: number;
   readonly d: string;
+}
+
+/**
+ * What an update writes, as one name, or undefined for any other message. Of
+ * two updates with one name waiting to be sent, only the later is worth it.
+ */
+export function supersedeKey(message: unknown): string | undefined {
+  if (message === null || typeof message !== 'object') return undefined;
+  const m = message as { t?: unknown; kind?: unknown; table?: unknown; id?: unknown; patch?: unknown };
+  if (m.t !== 'op' || (m.kind !== undefined && m.kind !== 'update') || m.patch === null || typeof m.patch !== 'object') return undefined;
+  return JSON.stringify([m.table, m.id, ...Object.keys(m.patch).sort()]);
 }
 
 /** Bytes `text` has as UTF-8, or more than `limit` as soon as that is certain. */

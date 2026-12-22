@@ -7,7 +7,7 @@ import { backoffMs } from '../kernel/constants';
 import type { IngestRecord } from '../services/stream-processor/index';
 import type { ClientState } from '../state/client-state';
 import * as R from '../state/reducers';
-import { planFetch } from '../state/selectors';
+import { isOvertaken, planFetch } from '../state/selectors';
 import { encodeRecordId, parseRecordIdString } from '../utils/index';
 import { absentOptionalColumns, cleanRecord } from '../utils/parser';
 import { hydrateRowData, parsePendingRow } from '../mutation/rows';
@@ -91,6 +91,8 @@ export function* fetchRows(env: SagaEnv): Saga<void> {
  * A body read before an own write reached the server lacks that write, so the
  * updates still queued for a row go on top of what lands: without them the
  * value the user just set went back to the old one until the push was through.
+ * One acknowledged while the body was on its way has left the queue, so such a
+ * body is not landed at all (`isOvertaken`): the row held here is newer.
  */
 export function* landChunk(
   env: SagaEnv,
@@ -103,10 +105,12 @@ export function* landChunk(
   const bodies: Array<{ id: unknown; content: Record<string, unknown> }> = [];
   const ingest: IngestRecord[] = [];
   const own = yield* queuedPatches(env, requested);
+  const overtaken = (yield fx.state.read((s) => new Set(requested.filter((id) => isOvertaken(s, id, versions.get(id) ?? 0))))) as Set<string>;
   for (const row of rows) {
     const rid = row?.id as RecordId<string> | undefined;
     if (!rid || typeof rid !== 'object') continue;
     const id = encodeRecordId(rid);
+    if (overtaken.has(id)) continue;
     const table = rid.table.name;
     const version = versions.get(id) ?? 0;
     const columns = env.schema.tables.find((t) => t.name === table)?.columns;
@@ -151,7 +155,7 @@ export function* landChunk(
   // Ids the server did not return (deleted or unreadable upstream) count as
   // known at the requested version, so the plan stops asking for them; their
   // absence from the store is what the render shows.
-  const entries: Array<readonly [string, number]> = requested.map((id) => [id, versions.get(id) as number]);
+  const entries: Array<readonly [string, number]> = requested.filter((id) => !overtaken.has(id)).map((id) => [id, versions.get(id) as number]);
   yield fx.state.update(R.setVersions(entries));
   return true;
 }

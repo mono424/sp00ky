@@ -319,6 +319,50 @@ void main() {
       expect(out.state.versions['thing:1'], 4);
     });
 
+    test(
+        'a body from before an own write the server has acknowledged since '
+        'does not land over it', () async {
+      Future<(int, int?)> land(int held, int? ackedAs, int version) async {
+        final state = buildState([], [
+          r.outboxReplace([
+            buildOutboxItem(
+                id: '$pendingTable:1',
+                type: MutationEventType.update,
+                status: OutboxStatus.acked,
+                ackedAt: 1,
+                ackedAs: ackedAs)
+          ]),
+          r.setVersions([('thing:1', held)]),
+        ]);
+        final out = await runPure<bool>(
+          (ctx) => landChunk(
+              ctx,
+              env(schema: schema),
+              ['thing:1'],
+              [
+                {'id': 'thing:1', 'title': 'server'}
+              ],
+              {'thing:1': version},
+              state,
+              0),
+          state: state,
+          handlers: defaults(),
+        );
+        final ops = [
+          for (final tx in out.ofKind('local.tx').cast<LocalTx>()) ...tx.ops
+        ];
+        return (ops.length, out.state.versions['thing:1']);
+      }
+
+      expect(await land(6, 6, 5), (0, 6));
+      // The body has the write, or nothing says which version the write got.
+      expect(await land(6, 6, 6), (1, 6));
+      expect(await land(6, null, 5), (1, 5));
+      // The server counts from somewhere else: the plan would ask again
+      // forever.
+      expect(await land(5000, 4000, 5), (1, 5));
+    });
+
     test('one made while the body landed goes back over it, a debounced one too',
         () async {
       var writes = 0;

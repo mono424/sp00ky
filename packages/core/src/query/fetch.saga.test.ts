@@ -328,6 +328,24 @@ describe('landChunk', () => {
     expect(ingest.records[0].record).toMatchObject({ title: 'typed', note: 'typing', _00_rv: 4 });
   });
 
+  it('a body from before an own write the server has acknowledged since does not land over it', async () => {
+    const rid = new RecordId('broadcast', 'x');
+    const land = async (held: number, ackedAs: number | undefined, version: number) => {
+      const state = buildState([], R.compose(R.outboxReplace([item('1', { status: 'acked', ackedAt: 1, ackedAs })]), R.setVersions([['broadcast:x', held]])));
+      const out = await runPure(landChunk(typed, ['broadcast:x'], [{ id: rid, title: 'server' }], new Map([['broadcast:x', version]]), state, 3), {
+        state,
+        handlers: { 'local.execute': () => undefined, 'ssp.ingest': () => undefined },
+      });
+      return { written: out.log.filter((e) => e.kind === 'local.execute').length, held: out.state.versions.get('broadcast:x') };
+    };
+    expect(await land(6, 6, 5)).toEqual({ written: 0, held: 6 });
+    // The body has the write, or nothing says which version the write got.
+    expect(await land(6, 6, 6)).toEqual({ written: 1, held: 6 });
+    expect(await land(6, undefined, 5)).toEqual({ written: 1, held: 5 });
+    // The server counts from somewhere else: the plan would ask again forever.
+    expect(await land(5000, 4000, 5)).toEqual({ written: 1, held: 5 });
+  });
+
   it('names nothing for a table without a schema', async () => {
     const out = await runPure(landChunk(typed, ['other:1'], [{ id: new RecordId('other', '1'), z: 1 }], new Map([['other:1', 1]]), buildState(), 0), {
       handlers: { 'local.execute': () => undefined, 'ssp.ingest': () => undefined },

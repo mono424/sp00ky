@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { joaat, spliceOf, SPLICE_MIN_CHARS } from './text-splice';
+import { joaat, spliceOf, SPLICE_MAX_BYTES, SPLICE_MIN_CHARS } from './text-splice';
 
 const long = 'a "scene" é😀 '.repeat(1200);
 
@@ -50,6 +50,13 @@ describe('spliceOf', () => {
 
   it('sends whole what is short, unchanged, mostly new, or was no text before', () => {
     expect(spliceOf(long, long)).toBeNull();
+    // SurrealDB builds no text over 1 MiB: bytes count, not characters.
+    const ascii = 'a'.repeat(SPLICE_MAX_BYTES - 1);
+    expect(spliceOf(ascii, `${ascii}b`)).not.toBeNull();
+    expect(spliceOf(ascii, `${ascii}bc`)).toBeNull();
+    const umlauts = 'ä'.repeat(SPLICE_MAX_BYTES / 2);
+    expect(spliceOf(umlauts, `${umlauts}b`)).toBeNull();
+    expect(spliceOf(`${umlauts}b`, umlauts)).not.toBeNull();
     expect(spliceOf(null, long)).toBeNull();
     expect(spliceOf(undefined, long)).toBeNull();
     expect(spliceOf({ a: 1 }, { a: 2 })).toBeNull();

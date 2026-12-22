@@ -219,10 +219,15 @@ Nothing else changes: `db.create`, `db.update` and `db.delete` are sent as you m
 other device treats them like any peer's write (see [Write as usual](#3-write-as-usual) and
 [Creates and deletes](#creates-and-deletes)): shown at once, dropped again unless the normal sync
 confirms them in time. Your own word stands longer than another user's: `share.confirmTimeoutMs`,
-20 seconds unless you set it, because what takes long is a slow upload and not a stranger.
+20 seconds unless you set it, because what takes long is a slow upload and not a stranger. Once the
+server shows it has moved past such a value (it went on to one no device told of, or an earlier
+write of this device arrived there later), the value has the 5 seconds of anybody else's left.
 
 A write of any size goes this way. One too big for a frame of the relay (a document kept as JSON) is
-compressed and sent in parts, up to a few megabytes; what is bigger waits for the normal sync.
+compressed and sent in parts, up to a few megabytes; what is bigger waits for the normal sync. Big
+writes go one after the other, about 25 parts a second: while one waits, a later write of the same
+fields replaces it, and small writes pass it. So a drag that rewrites a big document on every step
+sends as much as the line takes, and always ends on the last state.
 
 ### When the server makes something else of the write
 
@@ -233,7 +238,9 @@ becomes of a write, and the other devices show that:
 <CodeBlock code={predictCode} lang="ts" />
 
 The rule gets the fields of the update or create and the row as it was before (`undefined` for a
-create). The write itself goes to the server unchanged.
+create). The write itself goes to the server unchanged. The device that writes asks the rule too:
+where another device's value shows in a field the server is about to fill from this write, the new
+one replaces it.
 
 ### How the devices reach each other
 

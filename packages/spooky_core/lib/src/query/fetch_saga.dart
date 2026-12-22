@@ -92,7 +92,9 @@ Future<void> fetchRows(Ctx ctx, SagaEnv env) async {
 /// A body read before an own write reached the server lacks that write, so the
 /// updates still queued for a row go on top of what lands: without them the
 /// value the user just set went back to the old one until the push was
-/// through.
+/// through. One acknowledged while the body was on its way has left the queue,
+/// so such a body is not landed at all ([isOvertaken]): the row held here is
+/// newer.
 Future<bool> landChunk(
   Ctx ctx,
   SagaEnv env,
@@ -105,10 +107,15 @@ Future<bool> landChunk(
   final ops = <LocalOp>[];
   final ingest = <IngestRecord>[];
   final own = await _queuedPatches(ctx, requested);
+  final overtaken = await ctx(Fx.stateRead((s) => {
+        for (final id in requested)
+          if (isOvertaken(s, id, versions[id] ?? 0)) id
+      }));
   for (final row in rows) {
     final rawId = row['id'];
     if (rawId == null) continue;
     final id = rawId.toString();
+    if (overtaken.contains(id)) continue;
     final table = extractTablePart(id);
     final version = versions[id] ?? 0;
     final columns = columnsFor(env, table);
@@ -174,7 +181,8 @@ Future<bool> landChunk(
   // known at the requested version, so the plan stops asking for them; their
   // absence from the store is what the render shows.
   await ctx(Fx.stateUpdate(r.setVersions([
-    for (final id in requested) (id, versions[id] ?? 0)
+    for (final id in requested)
+      if (!overtaken.contains(id)) (id, versions[id] ?? 0)
   ])));
   return true;
 }

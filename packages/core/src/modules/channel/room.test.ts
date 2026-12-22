@@ -339,6 +339,44 @@ describe('roomLink: the direct link of two browsers', () => {
     expect(b.messages).toHaveLength(5);
   });
 
+  it('sends only the last of the updates that wait for their turn, and lets small messages pass them', async () => {
+    const relay = new FakeRelay();
+    const a = browser(relay, 'ann', 'a');
+    const b = browser(relay, 'ann', 'b');
+    await settle();
+    // A drag: a big text written over and over, and something small at the end.
+    for (let n = 1; n <= 40; n++) a.link.send(null, { n, text: noise(150_000, n) }, 'scene');
+    a.link.send(null, { n: 100, text: noise(150_000, 50) }, 'another');
+    a.link.send(null, { n: 101 });
+    const heard = () => b.messages.map(([, d]) => (d as { n: number }).n);
+    await until(() => heard().length >= 2);
+    // The first was already being packed; what is small does not wait for the rest.
+    expect(heard()).toEqual([1, 101]);
+    a.link.send(null, { n: 102 });
+    await settle();
+    expect(heard()).toEqual([1, 101, 102]);
+    await vi.waitFor(() => expect(heard()).toEqual([1, 101, 102, 40, 100]), { timeout: 5000 });
+    // A message that is no update waits like any other, and what follows it does too.
+    a.link.send(null, { n: 200, text: noise(90_000, 60) });
+    a.link.send(null, { n: 201 });
+    await vi.waitFor(() => expect(heard().slice(5)).toEqual([200, 201]), { timeout: 5000 });
+  });
+
+  it('keeps nothing waiting for a socket that is gone', async () => {
+    const relay = new FakeRelay();
+    const a = browser(relay, 'ann', 'a');
+    const b = browser(relay, 'ann', 'b');
+    await settle();
+    for (const n of [1, 2]) a.link.send(null, { n, text: noise(150_000, n) }, `k${n}`);
+    await until(() => b.messages.length === 1);
+    relay.sockets[0].close();
+    await vi.waitFor(() => expect(a.events.filter((e) => e === 'up b')).toHaveLength(2), { timeout: 5000 });
+    a.link.send(null, { n: 3 });
+    await vi.waitFor(() => expect(b.messages).toHaveLength(2), { timeout: 5000 });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(b.messages.map(([, d]) => (d as { n: number }).n)).toEqual([1, 3]);
+  });
+
   it('drops a message past every limit, and keeps the room', async () => {
     const relay = new FakeRelay();
     const a = browser(relay, 'ann', 'a');

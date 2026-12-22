@@ -47,13 +47,18 @@ Map<String, EffectHandler> onStore(FakeLocal store) => {
 /// (its `_00_rv`, also the held version), and the server answering the batch
 /// with the ledger probe [probe].
 Future<(RunPureResult<void>, FakeLocal)> pushUpdateProbed(
-    int base, int local, Map<String, dynamic> probe) async {
+    int? base, int local, Map<String, dynamic> probe,
+    {int? named}) async {
   final store = FakeLocal((_, __) {}, rows: {
     pendingTable: {
       '$pendingTable:m1': pendingDoc('m1',
           type: 'update',
           data: {'title': 'b'},
-          before: {'id': 'thing:1', 'title': 'a', '_00_rv': base}),
+          before: {
+            'id': 'thing:1',
+            'title': 'a',
+            if (base != null) '_00_rv': base
+          }),
     },
     'thing': {
       'thing:1': {'id': 'thing:1', 'title': 'b', '_00_rv': local},
@@ -61,7 +66,12 @@ Future<(RunPureResult<void>, FakeLocal)> pushUpdateProbed(
   });
   final out = await runPure<void>(
     (ctx) => drain(ctx, env()),
-    state: buildState([], [
+    state: buildState([
+      if (named != null)
+        buildEntry(
+            def: buildDefinition(hash: 'q'),
+            remoteArray: [('thing:1', named)]),
+    ], [
       r.setVersions([('thing:1', local)]),
       r.outboxReplace([
         buildOutboxItem(
@@ -221,6 +231,67 @@ void main() {
       expect(out.state.failedCount, 0);
       expect(out.timers['outbox'], isNull);
     });
+
+    for (final thrown in [false, true]) {
+      test(
+          'a splice refused for any other reason '
+          '(${thrown ? 'of the whole request' : 'of the row'}) goes out whole; '
+          'only the whole write can be rejected', () async {
+        final text = 'some "scene" ' * 2000;
+        Future<RunPureResult<void>> run({required bool wholeToo}) async {
+          final pushed = <Map<String, dynamic>>[];
+          List<StatementResult> refuse(String message) => thrown
+              ? throw StateError(message)
+              : [StatementResult.err(message)];
+          final out = await runPure<void>(
+            (ctx) => drain(ctx, env()),
+            state: buildState([], [
+              r.outboxReplace([
+                buildOutboxItem(
+                    id: '$pendingTable:m1', type: MutationEventType.update)
+              ]),
+            ]),
+            handlers: defaults(over: {
+              'local.get': storeWith({
+                '$pendingTable:m1': pendingDoc('m1',
+                    type: 'update',
+                    data: {'title': '$text!'},
+                    before: {'id': 'thing:1', 'title': text, '_00_rv': 7})
+              }),
+              'remote.query': (e, __) {
+                final vars = (e as RemoteQuery).vars!;
+                if (!vars.containsKey('data0')) return const <StatementResult>[];
+                pushed.add(vars);
+                if (pushed.length == 1) {
+                  return refuse(
+                      'Incorrect arguments for function string::concat(). '
+                      'Output must not exceed 1048576 bytes.');
+                }
+                return wholeToo
+                    ? refuse('permission denied')
+                    : [
+                        const StatementResult.ok(null),
+                        const StatementResult.ok([
+                          {'ok': true, 'vb': 7, 'va': 8, 'ex': true}
+                        ])
+                      ];
+              },
+            }),
+          );
+          expect(pushed.map((vars) => (vars['data0'] as Map).keys.toList()), [
+            <String>[],
+            ['title']
+          ]);
+          return out;
+        }
+
+        final landed = await run(wholeToo: false);
+        expect(landed.state.outbox.single.status, OutboxStatus.acked);
+        final refused = await run(wholeToo: true);
+        expect(refused.state.outbox, isEmpty);
+        expect(refused.state.failedCount, 1);
+      });
+    }
 
     test('a transient server state keeps the tail queued instead of dropping it',
         () async {
@@ -451,6 +522,23 @@ void main() {
       expect(out.state.versions.containsKey('thing:1'), isFalse);
       expect(localRv(store), 0);
       expect(out.dispatched.whereType<FetchRows>(), hasLength(1));
+    });
+
+    test(
+        'a newer body landed under the write before its answer came: it is '
+        'fetched again, the write is not on top of it on the server', () async {
+      // Written as 2, then another client wrote 3. That body came first and
+      // took the write, still queued here, on top.
+      final (out, store) = await pushUpdateProbed(1, 3, probe(1, 2), named: 3);
+      expect(out.state.versions['thing:1'], 2);
+      expect(localRv(store), 2);
+      expect(out.dispatched.whereType<FetchRows>(), hasLength(1));
+      // Nothing known of the row before the write: the body is no server
+      // version.
+      final (unknown, _) =
+          await pushUpdateProbed(null, 3, probe(1, 2), named: 3);
+      expect(unknown.state.versions.containsKey('thing:1'), isFalse);
+      expect(unknown.dispatched.whereType<FetchRows>(), hasLength(1));
     });
 
     test('an update of a row another client deleted drops the guess',

@@ -304,6 +304,7 @@ abstract class Sp00kyClient {
   ChannelManager? _channelManager;
   bool _channelUserBound = false;
   void Function()? _channelAuthOff;
+  void Function()? _channelSyncOff;
 
   ChannelManager _buildChannels() {
     final cfg = config.channels;
@@ -371,10 +372,24 @@ abstract class Sp00kyClient {
         return;
       }
       _channelAuthOff = auth.subscribe(channels.setUser);
+      if (channels.sharing) _followSettled(channels);
     }).catchError((Object error) {
       SpookyLogger.root('spooky.channel')
           .warn('channels have no signed-in user: $error');
     }));
+  }
+
+  /// Tell [channels] which rows have no write of this device on its way any
+  /// more ([ChannelManager.settled]).
+  void _followSettled(ChannelManager channels) {
+    var waiting = unsyncedRecordIds;
+    _channelSyncOff = subscribeToUnsyncedRecords((ids) {
+      final was = waiting;
+      waiting = ids;
+      for (final rid in was) {
+        if (!ids.contains(rid)) channels.settled(rid);
+      }
+    });
   }
 
   List<ChannelScope> _channelScopes(ChannelManager channels, Object queries) {
@@ -435,6 +450,8 @@ abstract class Sp00kyClient {
   void closeModules() {
     _channelAuthOff?.call();
     _channelAuthOff = null;
+    _channelSyncOff?.call();
+    _channelSyncOff = null;
     _channelManager?.close();
     _flags?.closeAll();
     _releases?.closeAll();

@@ -384,6 +384,7 @@ export class Sp00kyClient<S extends SchemaStructure> {
         this.devTools.onMutation([e.event]);
         break;
       case 'mutation:settled':
+        if (e.eventType === 'update') this.channels.settled(e.recordId);
         this.devTools.onMutationOutcome({ mutationId: e.mutationId, recordId: e.recordId, eventType: e.eventType, status: 'synced' });
         break;
       case 'mutation:rolled-back':

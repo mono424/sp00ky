@@ -22,6 +22,7 @@ describe('spliceOf', () => {
       long.replace('scene', 'Scene'),
       // The emoji's halves: one kept, one changed.
       `${long.slice(0, long.indexOf('😀'))}😁${long.slice(long.indexOf('😀') + 2)}`,
+      `${long.slice(0, long.indexOf('😀'))}\u{1FA00}${long.slice(long.indexOf('😀') + 2)}`,
       `${long}😀`,
       // The changed text repeats what is around it.
       long + long.slice(0, 26),

@@ -105,7 +105,7 @@ export function* landChunk(
   const bodies: Array<{ id: unknown; content: Record<string, unknown> }> = [];
   const ingest: IngestRecord[] = [];
   const own = yield* queuedPatches(env, requested);
-  const overtaken = (yield fx.state.read((s) => new Set(requested.filter((id) => isOvertaken(s, id, versions.get(id) ?? 0))))) as Set<string>;
+  const overtaken = (yield fx.state.read((s) => new Set(requested.filter((id) => isOvertaken(s, id, versions.get(id) as number))))) as Set<string>;
   for (const row of rows) {
     const rid = row?.id as RecordId<string> | undefined;
     if (!rid || typeof rid !== 'object') continue;

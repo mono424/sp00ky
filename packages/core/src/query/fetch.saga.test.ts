@@ -328,6 +328,51 @@ describe('landChunk', () => {
     expect(ingest.records[0].record).toMatchObject({ title: 'typed', note: 'typing', _00_rv: 4 });
   });
 
+  it('lands the body as it came when the own writes cannot be read, or are of no use', async () => {
+    const land = async (table: string, answer: () => unknown) => {
+      const id = `${table}:x`;
+      const state = buildState([], R.outboxReplace([item('1', { recordId: id, table })]));
+      const out = await runPure(landChunk(typed, [id], [{ id: new RecordId(table, 'x'), title: 'server' }], new Map([[id, 4]]), state, 3), {
+        state,
+        handlers: { 'local.query': answer, 'local.execute': () => undefined, 'ssp.ingest': () => undefined },
+      });
+      const execs = out.log.filter((e) => e.kind === 'local.execute') as any[];
+      expect(execs).toHaveLength(1);
+      return { title: execs[0].vars.content0.title, warned: out.emitted.filter((e) => e.type === 'log').map((e: any) => e.message) };
+    };
+    const unread = ['queued writes not read; a landed body may show without them'];
+    expect(
+      await land('broadcast', () => {
+        throw new Error('store closed');
+      })
+    ).toEqual({ title: 'server', warned: unread });
+    // Pushed and deleted meanwhile, or not a row this client can read.
+    expect(await land('broadcast', () => [])).toEqual({ title: 'server', warned: [] });
+    expect(await land('broadcast', () => [[{ id: new RecordId('_00_pending_mutations', '1') }]])).toEqual({ title: 'server', warned: [] });
+    // A table the schema does not know: the data goes over it as stored.
+    expect(await land('other', () => [[{ ...queued('1', { title: 'mine' }), recordId: 'other:x', tableName: 'other' }]])).toEqual({ title: 'mine', warned: [] });
+  });
+
+  it('says so when a write made while the body landed cannot be put back', async () => {
+    const rid = new RecordId('broadcast', 'x');
+    let writes = 0;
+    const out = await runPure(landChunk(typed, ['broadcast:x'], [{ id: rid, title: 'server' }], new Map([['broadcast:x', 4]]), buildState(), 3), {
+      state: buildState(),
+      handlers: {
+        'local.query': () => [[queued('1', { title: 'typed' })]],
+        'local.execute': (_e, ctx) => {
+          if (++writes > 1) throw new Error('store closed');
+          ctx.state = R.outboxReplace([item('1')])(ctx.state);
+        },
+        'ssp.ingest': () => undefined,
+      },
+    });
+    expect(out.emitted.filter((e) => e.type === 'log').map((e: any) => e.message)).toEqual(['own write not put back over a landed body']);
+    // What shows has the write all the same.
+    const ingest = out.log.find((e) => e.kind === 'ssp.ingest') as any;
+    expect(ingest.records[0].record).toMatchObject({ title: 'typed', _00_rv: 4 });
+  });
+
   it('a body from before an own write the server has acknowledged since does not land over it', async () => {
     const rid = new RecordId('broadcast', 'x');
     const land = async (held: number, ackedAs: number | undefined, version: number) => {

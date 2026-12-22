@@ -269,6 +269,65 @@ describe('landChunk', () => {
     expect(ingest.records[0].record).toStrictEqual({ id: rid, title: 't', note: 'n', _00_extra: 1, _00_rv: 4 });
   });
 
+  const queued = (id: string, data: Record<string, unknown>) => ({
+    id: new RecordId('_00_pending_mutations', id),
+    recordId: 'broadcast:x',
+    tableName: 'broadcast',
+    mutationType: 'update',
+    data,
+  });
+  const item = (id: string, over = {}) =>
+    buildOutboxItem({ id: `_00_pending_mutations:${id}`, type: 'update', recordId: 'broadcast:x', table: 'broadcast', ...over });
+
+  it('keeps the own updates still queued for the row over the body of the server, the last one winning', async () => {
+    const rid = new RecordId('broadcast', 'x');
+    const state = buildState(
+      [],
+      R.outboxReplace([item('1'), item('2'), item('0', { status: 'acked', ackedAt: 1 }), item('9', { recordId: 'broadcast:other' })])
+    );
+    const out = await runPure(landChunk(typed, ['broadcast:x'], [{ id: rid, title: 'server', note: 'server' }], new Map([['broadcast:x', 4]]), state, 3), {
+      state,
+      handlers: {
+        // Read back in any order; only the queued ones of this row are asked for.
+        'local.query': (e: any) => {
+          expect(e.vars.ids.map((i: RecordId) => i.id)).toEqual(['1', '2']);
+          return [[queued('2', { title: 'second' }), queued('1', { title: 'first', owner: 'user:me' })]];
+        },
+        'local.execute': () => undefined,
+        'ssp.ingest': () => undefined,
+      },
+    });
+    const execs = out.log.filter((e) => e.kind === 'local.execute') as any[];
+    expect(execs).toHaveLength(1);
+    expect(execs[0].vars.content0).toMatchObject({ title: 'second', note: 'server', _00_rv: 4 });
+    const ingest = out.log.find((e) => e.kind === 'ssp.ingest') as any;
+    expect(ingest.records[0].record).toMatchObject({ title: 'second', note: 'server', owner: new RecordId('user', 'me'), _00_rv: 4 });
+    expect(out.state.versions.get('broadcast:x')).toBe(4);
+  });
+
+  it('puts an update made while the body landed back over it, and a debounced one', async () => {
+    const rid = new RecordId('broadcast', 'x');
+    const out = await runPure(landChunk(typed, ['broadcast:x'], [{ id: rid, title: 'server', note: 'server' }], new Map([['broadcast:x', 4]]), buildState(), 3), {
+      state: buildState(),
+      handlers: {
+        'local.query': () => [[queued('1', { title: 'typed' })]],
+        'local.execute': (_e, ctx) => {
+          if (ctx.state.outbox.length > 0) return;
+          ctx.state = R.compose(
+            R.outboxReplace([item('1')]),
+            R.mergePendingWrite({ key: 'k', table: 'broadcast', recordId: 'broadcast:x', data: { note: 'typing' }, before: null, firstAt: 1, mirrorId: null })
+          )(ctx.state);
+        },
+        'ssp.ingest': () => undefined,
+      },
+    });
+    const execs = out.log.filter((e) => e.kind === 'local.execute') as any[];
+    expect(execs).toHaveLength(2);
+    expect(execs[1].vars.content0).toStrictEqual({ title: 'typed', note: 'typing' });
+    const ingest = out.log.find((e) => e.kind === 'ssp.ingest') as any;
+    expect(ingest.records[0].record).toMatchObject({ title: 'typed', note: 'typing', _00_rv: 4 });
+  });
+
   it('names nothing for a table without a schema', async () => {
     const out = await runPure(landChunk(typed, ['other:1'], [{ id: new RecordId('other', '1'), z: 1 }], new Map([['other:1', 1]]), buildState(), 0), {
       handlers: { 'local.execute': () => undefined, 'ssp.ingest': () => undefined },

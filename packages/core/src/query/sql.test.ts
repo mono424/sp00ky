@@ -46,12 +46,14 @@ describe('query sql builders (golden against the previous builders)', () => {
       in: id,
     });
   });
-  it('the LIVE on a per-user table is unfiltered; FETCH out only when bodies ride inline', () => {
+  it("the LIVE on a user's table hears only this client's sockets too; FETCH out only when bodies ride inline", () => {
     expect(sql.listRefLive('_00_list_ref_user_x', { inlineBodies: true, sessionIds: ['s1'] })).toEqual({
-      sql: 'LIVE SELECT * FROM _00_list_ref_user_x FETCH out',
+      sql: 'LIVE SELECT * FROM _00_list_ref_user_x WHERE clientId = <string>session::id() OR clientId IN $sids FETCH out',
+      vars: { sids: ['s1'] },
     });
     expect(sql.listRefLive('_00_list_ref', { inlineBodies: false, sessionIds: [] })).toEqual({
-      sql: 'LIVE SELECT * FROM _00_list_ref',
+      sql: 'LIVE SELECT * FROM _00_list_ref WHERE clientId = <string>session::id() OR clientId IN $sids',
+      vars: { sids: [] },
     });
   });
   it("the anon LIVE hears only this client's sockets, current one by session::id()", () => {
@@ -62,7 +64,7 @@ describe('query sql builders (golden against the previous builders)', () => {
     );
     expect(live.vars).toEqual({ sids });
     // A copy: the caller's list keeps growing after the LIVE is sent.
-    expect(live.vars!.sids).not.toBe(sids);
+    expect(live.vars.sids).not.toBe(sids);
     expect(sql.listRefLive('_00_list_ref_anon', { inlineBodies: false, sessionIds: [] })).toEqual({
       sql: 'LIVE SELECT * FROM _00_list_ref_anon WHERE clientId = <string>session::id() OR clientId IN $sids',
       vars: { sids: [] },

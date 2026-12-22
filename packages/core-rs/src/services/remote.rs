@@ -747,7 +747,7 @@ impl RemotePort for RemoteAdapter {
         // ignores it, or a row the session cannot read, simply yields no inline
         // row and the fetch path takes over.
         let (sql, vars) = list_ref_live(table, self.inline_bodies, &self.remote.session_ids());
-        let (uuid, mut stream) = self.remote.live(&sql, vars).await?;
+        let (uuid, mut stream) = self.remote.live(&sql, Some(vars)).await?;
         let task = tokio::task::spawn_local(async move {
             while let Some(message) = stream.recv().await {
                 if message.action == "KILLED" {
@@ -1652,7 +1652,10 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(uuid, "uuid-1");
-            assert_eq!(client.lives.borrow()[0].0, "LIVE SELECT * FROM _00_list_ref_user_a FETCH out");
+            assert_eq!(
+                client.lives.borrow()[0].0,
+                "LIVE SELECT * FROM _00_list_ref_user_a WHERE clientId = <string>session::id() OR clientId IN $sids FETCH out"
+            );
 
             let sink = client.sink.borrow().clone().unwrap();
             sink.send(edge(

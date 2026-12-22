@@ -197,6 +197,31 @@ While legacy rows remain, a scan pays the legacy lookup for each row not yet
 moved: about 28 ms per row on the converted 3M-row database. That is why the
 migration runs at boot rather than leaving the rows to the events.
 
+## One version per transaction, one record per row
+
+A transaction can write a row more than once: the client's UPDATE, and an event
+of the app's schema that writes the row again. The ledger event runs for each,
+but all of them are one transaction, and its changes reach the changefeed
+together. Every one of them reads the version the transaction ended on, and the
+change of the write that fired the event comes after the changes the event
+made, with the row as it was before them (4.0.1 and 3.3.5).
+
+Taken one by one, the last change put an outdated row in place of the current
+one, and the circuit, which has to raise a row's version when its content
+changes, made one up for each repeat (its floor is the highest version of any
+row). The edge then named a number the ledger never had: the client fetched the
+row again after every own write, and after a rebuild from the ledger, a million
+lower, ignored the row for good.
+
+So:
+
+- the tail folds the changes of one row in one transaction into one record and
+  reads the row back (`maintenance::changefeed`, `settle_rereads`);
+- a version the circuit still makes up raises the ledger to it
+  (`Circuit::take_made_up_row_versions`, `raise_ledger` in `ssp-node`);
+- a client that holds a number far above every membership naming the row takes
+  its body for stale (`isStale` in `state/selectors.ts`, `_isStale` in Dart).
+
 ## The migration
 
 `ssp_protocol::version_ledger::migrate`, run in the background at boot by the
@@ -256,6 +281,9 @@ slower than a laptop. The runner itself, over the SDK's HTTP engine, moved 200k
 rows in 16 s on 4.0.1 and 38 s on 3.3.5 (both in memory).
 
 ## Tests
+
+`packages/maintenance/tests/changefeed_repeats.rs` (Docker, `--ignored`) reads
+a row written three times in one transaction off a real feed.
 
 `apps/cli/src/version_ledger_tests.rs` builds the schema the CLI generates for
 a small app and runs it on an embedded SurrealDB 4.0.1 (kv-mem) by default,

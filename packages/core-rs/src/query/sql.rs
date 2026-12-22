@@ -4,7 +4,6 @@
 //! local store by `(table, id)` instead of by a SurrealQL string.
 
 use crate::kernel::ports::StatementResult;
-use crate::modules::ref_tables::ANON_LIST_REF_TABLE;
 use crate::types::{QueryTimeToLive, RecordVersion, RecordVersionArray};
 use crate::value::{Object, RecordId, Value};
 
@@ -93,15 +92,14 @@ pub fn batch_snapshot_select(table: &str) -> String {
 
 /// The session's one LIVE subscription on its `_00_list_ref` table.
 ///
-/// `inline_bodies` adds `FETCH out` (the body arrives with the doorbell). On
-/// the anon table it is filtered to this client's own edges: the current
-/// socket by `session::id()`, earlier sockets of this client by `session_ids`.
-/// The `<string>` cast is load-bearing (`session::id()` is a uuid).
-pub fn list_ref_live(table: &str, inline_bodies: bool, session_ids: &[String]) -> (String, Option<Object>) {
+/// `inline_bodies` adds `FETCH out` (the body arrives with the doorbell). It is
+/// filtered to this client's own edges: the current socket by `session::id()`,
+/// earlier sockets of this client by `session_ids`. A user's table holds the
+/// edges of every session of that user, closed ones included, and without the
+/// filter each of them would arrive here with the whole row behind it. The
+/// `<string>` cast is load-bearing (`session::id()` is a uuid).
+pub fn list_ref_live(table: &str, inline_bodies: bool, session_ids: &[String]) -> (String, Object) {
     let join = if inline_bodies { " FETCH out" } else { "" };
-    if table != ANON_LIST_REF_TABLE {
-        return (format!("LIVE SELECT * FROM {table}{join}"), None);
-    }
     let mut vars = Object::new();
     vars.insert(
         "sids".into(),
@@ -109,7 +107,7 @@ pub fn list_ref_live(table: &str, inline_bodies: bool, session_ids: &[String]) -
     );
     (
         format!("LIVE SELECT * FROM {table} WHERE clientId = <string>session::id() OR clientId IN $sids{join}"),
-        Some(vars),
+        vars,
     )
 }
 
@@ -208,11 +206,14 @@ mod tests {
     #[test]
     fn live_statements() {
         let (sql, vars) = list_ref_live("_00_list_ref_user_a", true, &[]);
-        assert_eq!(sql, "LIVE SELECT * FROM _00_list_ref_user_a FETCH out");
-        assert!(vars.is_none());
-        let (sql, vars) = list_ref_live(ANON_LIST_REF_TABLE, false, &["s1".into()]);
-        assert!(sql.contains("clientId IN $sids"));
-        assert_eq!(vars.unwrap()["sids"], Value::Array(vec![Value::String("s1".into())]));
+        assert_eq!(
+            sql,
+            "LIVE SELECT * FROM _00_list_ref_user_a WHERE clientId = <string>session::id() OR clientId IN $sids FETCH out"
+        );
+        assert_eq!(vars["sids"], Value::Array(vec![]));
+        let (sql, vars) = list_ref_live("_00_list_ref_anon", false, &["s1".into()]);
+        assert!(sql.ends_with("clientId IN $sids"));
+        assert_eq!(vars["sids"], Value::Array(vec![Value::String("s1".into())]));
     }
 
     #[test]

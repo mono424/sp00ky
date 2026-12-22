@@ -280,6 +280,9 @@ nothing is shared or nobody is signed in. `subscribeShareState(cb)` calls back o
 shows here, with `{ table, id, fields }`. You need it only when your app keeps an edit on screen by
 itself, on top of the row: the other device's edit is the newer one, so let go of those fields.
 
+`awaitsServer('note:1', 'title')` says whether that field shows what another device wrote while the
+server has yet to confirm it, for a write that depends on what the server holds by now.
+
 ### Every kind of client
 
 Browsers, Flutter apps and Rust apps of one user sit in the same room and understand each other.
@@ -289,7 +292,7 @@ relay (the direct link is between two browsers). Configure it the same way:
 <CodeBlock code={dartShareCode} lang="dart" />
 
 `client.shareState` and the `client.shareStates` stream report the link in Dart, and
-`client.subscribeToSharedWrites(cb)` is there too. For Rust see
+`client.subscribeToSharedWrites(cb)` and `client.awaitsServer(id, field)` are there too. For Rust see
 [the Rust guide](/docs/guide/rust#your-own-devices).
 
 <Note title="What this does not do">

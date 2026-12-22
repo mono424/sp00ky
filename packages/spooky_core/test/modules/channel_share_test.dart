@@ -810,7 +810,8 @@ void main() {
     });
 
     test('tells of each write another device shared, once it shows', () async {
-      final (_, phone, laptop) = pair(share);
+      var clock = 0;
+      final (_, phone, laptop) = pair(share, () => ++clock);
       final view = laptop.show();
       await flush();
       final told = <Object?>[];
@@ -826,9 +827,20 @@ void main() {
         ]
       ]);
       stop();
-      phone.m.local('note', 'note:1', {'title': 'y'}, null);
+      // The value the row has by now is news where an own write is about to
+      // replace it.
+      laptop.m.local('note', 'note:1', {'folder': 'c'}, null);
+      phone.m.local('note', 'note:1', {'title': 'y', 'folder': 'a'}, null);
       await flush();
       expect(told, hasLength(1));
+      // What the phone wrote waits for the server, until this device writes
+      // too.
+      expect(laptop.m.awaitsServer('note:1', 'title'), isTrue);
+      expect(laptop.m.awaitsServer('note:1', 'folder'), isTrue);
+      expect(laptop.m.awaitsServer('note:1', 'draft'), isFalse);
+      expect(phone.m.awaitsServer('note:1', 'title'), isFalse);
+      laptop.m.local('note', 'note:1', {'title': 'z'}, null);
+      expect(laptop.m.awaitsServer('note:1', 'title'), isFalse);
     });
   });
 

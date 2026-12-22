@@ -628,6 +628,15 @@ export class Sp00kyClient<S extends SchemaStructure> {
     return this.channels.subscribeToSharedWrites(callback);
   }
 
+  /**
+   * Whether `field` of the row `id` (`table:id`) shows what another device
+   * wrote and the server has yet to confirm. For an app whose next write
+   * depends on what the server holds, not on what the row shows.
+   */
+  awaitsServer(id: string, field: string): boolean {
+    return this.channels.awaitsServer(id, field);
+  }
+
   private channelScopes(queries: ChannelQuery<S, any> | ReadonlyArray<ChannelQuery<S, any>>) {
     const list = (Array.isArray(queries) ? queries : [queries]) as ReadonlyArray<ChannelQuery<S, any>>;
     return list.map((q) => {

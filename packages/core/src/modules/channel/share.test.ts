@@ -649,6 +649,12 @@ describe('ChannelManager: writes of two devices to one field', () => {
     phone.m.local('note', 'note:1', { title: 'y' }, null);
     await flush();
     expect(told).toHaveLength(2);
+    // What the phone wrote waits for the server, until this device writes too.
+    const waits = () => ['title', 'folder', 'draft'].filter((f) => laptop.m.awaitsServer('note:1', f));
+    expect(waits()).toEqual(['title', 'folder']);
+    expect(phone.m.awaitsServer('note:1', 'title')).toBe(false);
+    laptop.m.local('note', 'note:1', { title: 'z' }, null);
+    expect(waits()).toEqual(['folder']);
   });
 });
 

@@ -242,6 +242,12 @@ abstract class Sp00kyClient {
   void Function() subscribeToSharedWrites(void Function(SharedWrite) cb) =>
       activeChannels?.subscribeToSharedWrites(cb) ?? () {};
 
+  /// Whether [field] of the row [id] (`table:id`) shows what another device
+  /// wrote and the server has yet to confirm. For an app whose next write
+  /// depends on what the server holds, not on what the row shows.
+  bool awaitsServer(String id, String field) =>
+      activeChannels?.awaitsServer(id, field) ?? false;
+
   /// With `channels.share`, take part from the start: the user's other
   /// devices see this one, and hear what it shows, without a channel being
   /// opened first. Both clients call it at the end of `init()`.

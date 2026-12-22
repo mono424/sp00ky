@@ -927,6 +927,12 @@ export class ChannelManager {
     return () => void this.sharedWriteListeners.delete(cb);
   }
 
+  /** Whether `field` of the row shows what a peer wrote, and the server has yet to confirm it. */
+  awaitsServer(id: string, field: string): boolean {
+    const e = this.overlay.get(id)?.get(field);
+    return e !== undefined && !e.ephemeral && e.from !== 'self';
+  }
+
   /** What a registered query can show, as `tap` takes it. */
   interestOf(plan: QueryPlan | undefined, params?: Readonly<Record<string, unknown>>): QueryInterest[] | null {
     return plan ? queryInterest((table) => this.tables.get(table)?.columns, plan, params) : null;
@@ -1188,8 +1194,10 @@ export class ChannelManager {
       else {
         const before = prev && prev.expiresAt !== null ? [...(prev.before ?? []), prev.value].slice(-MAX_BEFORE) : undefined;
         const synced = this.syncedRow(rid)?.[field];
-        // The server was faster, and nothing else is on its way.
-        if (!before && synced !== undefined && sameValue(synced, value)) continue;
+        // The server was faster, and nothing else is on its way: no own write
+        // that has yet to show in the synced row either.
+        const landing = raced && mine.until - OWN_ORDER_MS + OWN_WRITE_MS > this.now();
+        if (!before && !landing && synced !== undefined && sameValue(synced, value)) continue;
         map.set(field, { value, hlc: msg.hlc, from: key, ephemeral: false, expiresAt: this.now() + this.ttl(from), before, synced, raced });
       }
       touched = true;

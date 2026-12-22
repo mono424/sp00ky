@@ -1450,6 +1450,13 @@ class ChannelManager {
     return () => _sharedWriteListeners.remove(cb);
   }
 
+  /// Whether [field] of the row [id] shows what a peer wrote, and the server
+  /// has yet to confirm it.
+  bool awaitsServer(String id, String field) {
+    final e = _overlay[id]?[field];
+    return e != null && !e.ephemeral && e.from != 'self';
+  }
+
   /// What a registered query can show, as [tap] takes it.
   List<QueryInterest>? interestOf(QueryBuilder? query) =>
       query == null ? null : queryInterest(_tableColumns, query);
@@ -1773,8 +1780,12 @@ class ChannelManager {
         final synced = shown != null && shown.containsKey(field)
             ? shown[field]
             : OverlayEntry.unseen;
-        // The server was faster, and nothing else is on its way.
+        // The server was faster, and nothing else is on its way: no own write
+        // that has yet to show in the synced row either.
+        final landing =
+            raced && mine.until - _ownOrderMs + _ownWriteMs > _now();
         if (before.isEmpty &&
+            !landing &&
             !identical(synced, OverlayEntry.unseen) &&
             sameValue(synced, value)) {
           continue;

@@ -522,15 +522,15 @@ void main() {
     });
   });
 
-  group('ChannelManager: the word of an own device', () {
-    (MemoryNet, Device, Device) pair(ChannelsConfig config,
-        [int Function()? now]) {
-      final net = MemoryNet();
-      Device device() => Device('user:a', net.factory,
-          config: config, held: [note('1')], now: now);
-      return (net, device(), device());
-    }
+  (MemoryNet, Device, Device) pair(ChannelsConfig config,
+      [int Function()? now]) {
+    final net = MemoryNet();
+    Device device() => Device('user:a', net.factory,
+        config: config, held: [note('1')], now: now);
+    return (net, device(), device());
+  }
 
+  group('ChannelManager: the word of an own device', () {
     test('stands for share.confirmTimeoutMs, longer than another user\'s', () {
       fakeAsync((async) {
         final (_, phone, laptop) =
@@ -579,11 +579,9 @@ void main() {
 
     test('a predict rule that throws sends the write as it is', () async {
       final (_, phone, laptop) = pair(ChannelsConfig(
-          share: ChannelShareConfig(tables: const {
-        'note': ChannelShareRule.all
-      }, predict: {
-        'note': (_, __) => throw StateError('boom')
-      })));
+          share: ChannelShareConfig(
+              tables: const {'note': ChannelShareRule.all},
+              predict: {'note': (_, __) => throw StateError('boom')})));
       final view = laptop.show();
       await flush();
       phone.m.local('note', 'note:1', {'title': 'plain'}, null);
@@ -595,8 +593,8 @@ void main() {
         () async {
       final (_, phone, laptop) = pair(share);
       final seen = <Object?>[];
-      final tap = laptop.m.tap((rows) => seen.add(rows.single['title']),
-          laptop.m.interestOf(null));
+      final tap = laptop.m.tap(
+          (rows) => seen.add(rows.single['title']), laptop.m.interestOf(null));
       void synced(String title) => tap.feed([
             note('1', {'title': title})
           ]);
@@ -618,8 +616,8 @@ void main() {
         () async {
       final (_, phone, laptop) = pair(share);
       final seen = <Object?>[];
-      final tap = laptop.m.tap((rows) => seen.add(rows.single['title']),
-          laptop.m.interestOf(null));
+      final tap = laptop.m.tap(
+          (rows) => seen.add(rows.single['title']), laptop.m.interestOf(null));
       void synced(String title) => tap.feed([
             note('1', {'title': title})
           ]);
@@ -637,6 +635,82 @@ void main() {
       await flush();
       synced('next');
       expect(seen.last, 'next');
+    });
+  });
+
+  group('ChannelManager: writes of two devices to one field', () {
+    test(
+        'never shows what lay under the value of the other device when this '
+        'one writes next', () async {
+      final (_, phone, laptop) = pair(share);
+      final seen = <Object?>[];
+      final tap = laptop.m.tap(
+          (rows) => seen.add(rows.single['title']), laptop.m.interestOf(null));
+      void synced(String title) => tap.feed([
+            note('1', {'title': title})
+          ]);
+      synced('t');
+      await flush();
+      for (final title in ['1', '2']) {
+        phone.m.local('note', 'note:1', {'title': title}, null);
+      }
+      await flush();
+      // The server is at the first one by now, the screen at the second.
+      synced('1');
+      expect(seen.last, '2');
+      seen.clear();
+      // A write goes to the peers before it is in the store.
+      laptop.m.local('note', 'note:1', {'title': '3'}, null);
+      await flush();
+      synced('3');
+      expect(seen.toSet(), {'3'});
+      // From here on the store has the word again.
+      synced('later');
+      expect(seen.last, 'later');
+    });
+
+    test(
+        'keeps its own value when an earlier one of the other device comes in late',
+        () async {
+      final (_, _, laptop) = pair(share, () => 1000);
+      final view = laptop.show();
+      await flush();
+      laptop.m.local('note', 'note:1', {'title': 'mine'}, null);
+      const phone = PeerRef('user:a', 'x');
+      ChannelMessage late(int ms) => ChannelMessage(
+          table: 'note',
+          id: 'note:1',
+          patch: const {'title': 'late', 'folder': 'b'},
+          hlc: Hlc(ms, 0, 'x'));
+      laptop.m.receive(phone, late(999).toJson());
+      await flush();
+      expect(view.last.single['title'], 't');
+      expect(view.last.single['folder'], 'b');
+      laptop.m.receive(phone, late(1001).toJson());
+      await flush();
+      expect(view.last.single['title'], 'late');
+    });
+
+    test('tells of each write another device shared, once it shows', () async {
+      final (_, phone, laptop) = pair(share);
+      final view = laptop.show();
+      await flush();
+      final told = <Object?>[];
+      final stop = laptop.m.subscribeToSharedWrites(
+          (w) => told.add([w.id, w.fields, view.last.single['title']]));
+      phone.m.local('note', 'note:1', {'title': 'x'}, null);
+      await flush();
+      expect(told, [
+        [
+          'note:1',
+          ['title'],
+          'x'
+        ]
+      ]);
+      stop();
+      phone.m.local('note', 'note:1', {'title': 'y'}, null);
+      await flush();
+      expect(told, hasLength(1));
     });
   });
 

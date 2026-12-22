@@ -47,6 +47,7 @@ export 'src/modules/channel/channel.dart'
         ChannelsConfig,
         ChannelPredictRule,
         ChannelShareConfig,
+        SharedWrite,
         ChannelShareRule,
         ChannelRelayConfig,
         ChannelState,

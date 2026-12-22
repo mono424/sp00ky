@@ -40,7 +40,7 @@ import type { FeatureFlagOptions, FeatureFlagOverride } from '../modules/feature
 import { AppReleaseModule, AppReleaseHandle } from '../modules/app-release/index';
 import type { AppReleaseOptions } from '../modules/app-release/index';
 import { WebPushModule } from '../modules/web-push/index';
-import { ChannelManager, type ChannelHandle, type ChannelState, type ChannelTransportFactory } from '../modules/channel/index';
+import { ChannelManager, type ChannelHandle, type ChannelState, type ChannelTransportFactory, type SharedWrite } from '../modules/channel/index';
 import { surrealSignal, webrtcTransport } from '../modules/channel/webrtc';
 import { roomLink, splitTransport } from '../modules/channel/room';
 import { hubTransport } from '../modules/channel/hub';
@@ -615,6 +615,16 @@ export class Sp00kyClient<S extends SchemaStructure> {
   /** Called at once with `shareState()`, then on every change. */
   subscribeShareState(callback: (state: ChannelState) => void): () => void {
     return this.channels.subscribeOwn(callback);
+  }
+
+  /**
+   * Called for each update another of this user's devices shared
+   * (`channels.share`), once it shows here: which row and which fields. For an
+   * app that keeps an edit of its own on screen until the server has it: the
+   * other device's is newer, so it lets go of those fields.
+   */
+  subscribeToSharedWrites(callback: (write: SharedWrite) => void): () => void {
+    return this.channels.subscribeToSharedWrites(callback);
   }
 
   private channelScopes(queries: ChannelQuery<S, any> | ReadonlyArray<ChannelQuery<S, any>>) {

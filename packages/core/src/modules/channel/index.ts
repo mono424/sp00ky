@@ -342,7 +342,11 @@ export interface OverlayEntry {
   /** `peerKey` of the author, or 'self'. */
   readonly from: string;
   readonly ephemeral: boolean;
-  /** When a persistent peer value stops showing; null for ephemeral and own values. */
+  /**
+   * When a persistent value stops showing; null for ephemeral ones. A
+   * persistent value of one's own only bridges the moment until the store
+   * shows it (`OWN_WRITE_MS`).
+   */
   readonly expiresAt: number | null;
   /**
    * The peer's values before this one that the server has yet to confirm,
@@ -798,6 +802,18 @@ export interface ChannelManagerDeps {
 }
 
 const SWEEP_MS = 1000;
+/** An own write is in the store long before this. */
+const OWN_WRITE_MS = 2000;
+/** How long an own write is remembered as newer than one a peer made before it. */
+const OWN_ORDER_MS = 10_000;
+
+/** A write of another of the user's own devices, as `subscribeToSharedWrites` tells of it. */
+export interface SharedWrite {
+  readonly table: string;
+  /** `table:id` of the row. */
+  readonly id: string;
+  readonly fields: ReadonlyArray<string>;
+}
 
 const randomPeerId = (): string => {
   const bytes = new Uint8Array(8);
@@ -819,6 +835,9 @@ export class ChannelManager {
   private readonly peerId = randomPeerId();
   /** `channels.share`: the rule per shared table, and the channel that carries them to the user's own devices. */
   private readonly shared = new Map<string, ChannelShareRule>();
+  /** When a field of a row was last written here (`rid field`), oldest first. */
+  private readonly ownWrites = new Map<string, { hlc: Hlc; until: number }>();
+  private readonly sharedWriteListeners = new Set<(write: SharedWrite) => void>();
   private readonly ownChannel: Channel | null = null;
   /** What each of the user's other tabs said it shows, by `peerKey`. A tab that said nothing gets everything. */
   private readonly interest = new Map<string, Interest | 'all'>();
@@ -894,6 +913,12 @@ export class ChannelManager {
     return () => void ch.listeners.delete(cb);
   }
 
+  /** Called for each update of a row by another of the user's own devices, once it shows here. */
+  subscribeToSharedWrites(cb: (write: SharedWrite) => void): () => void {
+    this.sharedWriteListeners.add(cb);
+    return () => void this.sharedWriteListeners.delete(cb);
+  }
+
   /** What a registered query can show, as `tap` takes it. */
   interestOf(plan: QueryPlan | undefined, params?: Readonly<Record<string, unknown>>): QueryInterest[] | null {
     return plan ? queryInterest((table) => this.tables.get(table)?.columns, plan, params) : null;
@@ -911,6 +936,7 @@ export class ChannelManager {
     this.announced = null;
     const touched = new Set(this.overlay.keys());
     this.overlay.clear();
+    this.ownWrites.clear();
     for (const ch of this.channels) ch.users = ch.own ? new Set(user ? [user] : []) : peerUsers(ch.listed, user);
     this.syncWanted();
     this.emitFor(touched);
@@ -1022,7 +1048,7 @@ export class ChannelManager {
 
   /**
    * An own update: ephemeral fields go into the overlay (they have no other
-   * home), persistent fields drop any peer value they supersede, and the
+   * home), persistent fields replace any peer value they supersede, and the
    * whole patch goes to the peers (of `scope`, or of the channel carrying the
    * table, see `targets`).
    */
@@ -1033,8 +1059,17 @@ export class ChannelManager {
     const hlc = this.tick();
     const fields = this.overlay.get(rid);
     let touched = false;
+    this.rememberOwn(rid, Object.keys(persistent), hlc);
     if (fields) {
-      for (const f of Object.keys(persistent)) touched = fields.delete(f) || touched;
+      // Replaced, not dropped: the store has the write only in a moment, and
+      // until then the synced row holds what was there before the peer's value.
+      for (const [f, value] of Object.entries(persistent)) {
+        if (!fields.has(f)) continue;
+        if (value === undefined) fields.delete(f);
+        else fields.set(f, { value, hlc, from: 'self', ephemeral: false, expiresAt: this.now() + OWN_WRITE_MS });
+        touched = true;
+      }
+      if (touched) this.ensureSweep();
     }
     if (ephemeral) {
       const map = fields ?? new Map<string, OverlayEntry>();
@@ -1126,9 +1161,14 @@ export class ChannelManager {
     const map = this.overlay.get(rid) ?? new Map<string, OverlayEntry>();
     const key = peerKey(from);
     let touched = false;
+    const taken: string[] = [];
     for (const [field, value] of Object.entries(patch)) {
       const prev = map.get(field);
       if (prev && compareHlc(prev.hlc, msg.hlc) >= 0) continue;
+      // Written here since, though the peer had not heard of it yet.
+      const mine = this.ownWrites.get(`${rid} ${field}`);
+      if (mine && compareHlc(mine.hlc, msg.hlc) >= 0) continue;
+      taken.push(field);
       if (columns[field]?.ephemeral === true) map.set(field, { value, hlc: msg.hlc, from: key, ephemeral: true, expiresAt: null });
       else {
         const before = prev && prev.expiresAt !== null ? [...(prev.before ?? []), prev.value].slice(-MAX_BEFORE) : undefined;
@@ -1140,9 +1180,27 @@ export class ChannelManager {
       touched = true;
     }
     if (map.size > 0) this.overlay.set(rid, map);
-    if (!touched) return;
-    this.ensureSweep();
-    this.emitFor(new Set([rid]));
+    if (touched) {
+      this.ensureSweep();
+      this.emitFor(new Set([rid]));
+    }
+    if (taken.length === 0 || from.user !== this.user) return;
+    for (const cb of [...this.sharedWriteListeners]) cb({ table: msg.table, id: rid, fields: taken });
+  }
+
+  /** Note when `fields` of a shared row were written here, and forget what is too old to matter. */
+  private rememberOwn(rid: string, fields: ReadonlyArray<string>, hlc: Hlc): void {
+    const now = this.now();
+    for (const [k, w] of this.ownWrites) {
+      if (w.until > now) break;
+      this.ownWrites.delete(k);
+    }
+    for (const f of fields) {
+      const k = `${rid} ${f}`;
+      // Deleted first, so the map stays in order of time.
+      this.ownWrites.delete(k);
+      this.ownWrites.set(k, { hlc, until: now + OWN_ORDER_MS });
+    }
   }
 
   /** A peer created a row: into the store like an own optimistic create, unconfirmed. */
@@ -1259,6 +1317,7 @@ export class ChannelManager {
     for (const ch of this.channels) ch.closed = true;
     this.channels.clear();
     this.overlay.clear();
+    this.sharedWriteListeners.clear();
   }
 
   // ---- internals -----------------------------------------------------------------
@@ -1376,7 +1435,7 @@ export class ChannelManager {
   /** Own ephemeral values of rows inside a channel a newly connected peer is listed on. */
   private sendSnapshot(peer: PeerRef): void {
     for (const [rid, fields] of this.overlay) {
-      const own = [...fields].filter(([, e]) => e.from === 'self');
+      const own = [...fields].filter(([, e]) => e.from === 'self' && e.ephemeral);
       if (own.length === 0) continue;
       const table = rid.slice(0, rid.indexOf(':'));
       if (!this.listedOn(table, peer.user)) continue;
@@ -1438,8 +1497,12 @@ export class ChannelManager {
       const row = findRow(raw, rid, 0);
       if (!row) continue;
       for (const [f, e] of fields) {
-        if (e.ephemeral || e.from === 'self' || !(f in row)) continue;
+        if (e.ephemeral || !(f in row)) continue;
         const synced = row[f];
+        if (e.from === 'self') {
+          if (sameValue(synced, e.value)) fields.delete(f);
+          continue;
+        }
         if (e.synced !== undefined && sameValue(synced, e.synced)) continue;
         const at = e.before?.findIndex((v) => sameValue(synced, v)) ?? -1;
         // On its way through the values before this one: up to there is done.

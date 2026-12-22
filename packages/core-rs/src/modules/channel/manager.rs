@@ -74,6 +74,9 @@ pub struct ManagerOptions {
 
 const SWEEP_EVERY: Duration = Duration::from_secs(1);
 const SELF: &str = "self";
+/// How long an own persistent value stands in at most, until the synced row
+/// shows it. It is in the store long before this.
+const OWN_WRITE_MS: i64 = 2000;
 
 type Listener = Rc<dyn Fn(&ChannelState)>;
 type TapCallback = Rc<dyn Fn(&Arc<Vec<Row>>)>;
@@ -493,12 +496,27 @@ impl ChannelManager {
         }
         let rid = normalize_id(table, id);
         let hlc = inner.tick();
+        let mut bridged = false;
         let touched = {
+            let expires = (inner.now)() + OWN_WRITE_MS;
             let mut st = inner.st.borrow_mut();
             let mut touched = false;
             if let Some(fields) = st.overlay.get_mut(&rid) {
-                for f in persistent.keys() {
-                    touched |= fields.remove(f).is_some();
+                // Replaced, not dropped: the store has the write only in a
+                // moment, and until then the synced row holds what was there
+                // before the peer's value.
+                for (f, value) in persistent {
+                    if let Some(entry) = fields.get_mut(f) {
+                        *entry = OverlayEntry {
+                            value: value.clone(),
+                            hlc: hlc.clone(),
+                            from: SELF.into(),
+                            ephemeral: false,
+                            expires_at: Some(expires),
+                        };
+                        bridged = true;
+                        touched = true;
+                    }
                 }
             }
             if let Some(ephemeral) = ephemeral {
@@ -522,6 +540,9 @@ impl ChannelManager {
             }
             touched
         };
+        if bridged {
+            inner.ensure_sweep();
+        }
         if touched {
             inner.emit_for(&BTreeSet::from([rid.clone()]));
         }
@@ -1301,8 +1322,10 @@ impl Inner {
             st.overlay
                 .iter()
                 .filter_map(|(rid, fields)| {
-                    let own: Vec<(&String, &OverlayEntry)> =
-                        fields.iter().filter(|(_, e)| e.from == SELF).collect();
+                    let own: Vec<(&String, &OverlayEntry)> = fields
+                        .iter()
+                        .filter(|(_, e)| e.from == SELF && e.ephemeral)
+                        .collect();
                     let first = own.first()?;
                     let patch = own
                         .iter()
@@ -1520,7 +1543,7 @@ impl Drop for Inner {
     }
 }
 
-/// Persistent peer values the synced rows already hold are done showing.
+/// Persistent values the synced rows already hold are done showing.
 fn confirm(overlay: &mut Overlay, raw: &[Row]) {
     if overlay.is_empty() {
         return;
@@ -1532,9 +1555,8 @@ fn confirm(overlay: &mut Overlay, raw: &[Row]) {
         let Some(row) = find_row(raw, &rid) else {
             continue;
         };
-        fields.retain(|f, e| {
-            !(!e.ephemeral && e.from != SELF && row.get(f).is_some_and(|v| same_value(v, &e.value)))
-        });
+        fields
+            .retain(|f, e| !(!e.ephemeral && row.get(f).is_some_and(|v| same_value(v, &e.value))));
         if fields.is_empty() {
             overlay.remove(&rid);
         }

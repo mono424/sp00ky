@@ -47,6 +47,7 @@ abstract class Sp00kyClient {
       [Map<String, dynamic>? vars]);
   Future<void> preload(String sql, Map<String, dynamic> params,
       {QueryTimeToLive ttl = defaultTtl});
+
   /// A registered query's rows as a broadcast [Stream]. With `@channel` or
   /// shared tables in the schema, channel peers' values are folded in (output
   /// only, never the store).
@@ -234,6 +235,13 @@ abstract class Sp00kyClient {
     return () {};
   }
 
+  /// Called for each update another of this user's devices shared
+  /// (`channels.share`), once it shows here: which row and which fields. For
+  /// an app that keeps an edit of its own on screen until the server has it:
+  /// the other device's is newer, so it lets go of those fields.
+  void Function() subscribeToSharedWrites(void Function(SharedWrite) cb) =>
+      activeChannels?.subscribeToSharedWrites(cb) ?? () {};
+
   /// With `channels.share`, take part from the start: the user's other
   /// devices see this one, and hear what it shows, without a channel being
   /// opened first. Both clients call it at the end of `init()`.
@@ -419,7 +427,8 @@ abstract class Sp00kyClient {
       String table, String id, ChannelHandle? scope) async {
     final channels = activeChannels;
     // Awaited: the filter is checked against the row, which the delete removes.
-    await channels?.localDelete(table.isEmpty ? _tableOf(id) : table, id, scope);
+    await channels?.localDelete(
+        table.isEmpty ? _tableOf(id) : table, id, scope);
     await deleteRecord(table, id);
   }
 

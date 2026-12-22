@@ -479,6 +479,91 @@ describe('ChannelManager: the word of an own device', () => {
   });
 });
 
+describe('ChannelManager: writes of two devices to one field', () => {
+  const pair = (now?: () => number) => {
+    const net = memoryNet();
+    const phone = device('user:a', net.factory, share, [note('1')], now);
+    const laptop = device('user:a', net.factory, share, [note('1')], now);
+    return { phone, laptop };
+  };
+
+  it('never shows what lay under the value of the other device when this one writes next', async () => {
+    const { phone, laptop } = pair();
+    const seen: string[] = [];
+    const tap = laptop.m.tap((rows) => seen.push(String(rows[0].title)));
+    tap.feed([note('1')]);
+    await flush();
+    for (const title of ['1', '2']) phone.m.local('note', 'note:1', { title }, null);
+    await flush();
+    // The server is at the first one by now, the screen at the second.
+    tap.feed([note('1', { title: '1' })]);
+    expect(seen.at(-1)).toBe('2');
+    seen.length = 0;
+    // A write goes to the peers before it is in the store.
+    laptop.m.local('note', 'note:1', { title: '3' }, null);
+    await flush();
+    tap.feed([note('1', { title: '3' })]);
+    expect(new Set(seen)).toEqual(new Set(['3']));
+    // From here on the store has the word again.
+    tap.feed([note('1', { title: 'later' })]);
+    expect(seen.at(-1)).toBe('later');
+  });
+
+  it('lets go of an own value the store never shows', async () => {
+    vi.useFakeTimers();
+    try {
+      const { phone, laptop } = pair(() => Date.now());
+      const view = laptop.show();
+      await flush();
+      phone.m.local('note', 'note:1', { title: 'phone' }, null);
+      await flush();
+      laptop.m.local('note', 'note:1', { title: 'refused' }, null);
+      expect(view.last()[0].title).toBe('refused');
+      vi.advanceTimersByTime(4000);
+      expect(view.last()[0].title).toBe('t');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps its own value when an earlier one of the other device comes in late', async () => {
+    const { laptop } = pair(() => 1000);
+    const view = laptop.show();
+    await flush();
+    laptop.m.local('note', 'note:1', { title: 'mine' }, null);
+    const late = { t: 'op', table: 'note', id: 'note:1', patch: { title: 'late', folder: 'b' }, hlc: [999, 0, 'x'] };
+    laptop.m.receive({ user: 'user:a', peer: 'x' }, late);
+    await flush();
+    expect(view.last()[0]).toMatchObject({ title: 't', folder: 'b' });
+    laptop.m.receive({ user: 'user:a', peer: 'x' }, { ...late, hlc: [1001, 0, 'x'] });
+    await flush();
+    expect(view.last()[0].title).toBe('late');
+  });
+
+  it('tells of each write another device shared, once it shows', async () => {
+    let clock = 0;
+    const { phone, laptop } = pair(() => ++clock);
+    const view = laptop.show();
+    await flush();
+    const told: unknown[] = [];
+    const stop = laptop.m.subscribeToSharedWrites((w) => told.push([w.id, w.fields, view.last()[0].title]));
+    phone.m.local('note', 'note:1', { title: 'x' }, null);
+    await flush();
+    // The same value as the row has by now is news all the same.
+    laptop.m.local('note', 'note:1', { folder: 'c' }, null);
+    phone.m.local('note', 'note:1', { title: 'x', folder: 'a' }, null);
+    await flush();
+    expect(told).toEqual([
+      ['note:1', ['title'], 'x'],
+      ['note:1', ['title', 'folder'], 'x'],
+    ]);
+    stop();
+    phone.m.local('note', 'note:1', { title: 'y' }, null);
+    await flush();
+    expect(told).toHaveLength(2);
+  });
+});
+
 describe('ChannelManager: sending only what the other device shows', () => {
   it('skips a device that shows nothing of the table, and one whose filter the row is outside of', async () => {
     const net = memoryNet();

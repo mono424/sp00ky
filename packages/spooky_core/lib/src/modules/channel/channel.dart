@@ -612,8 +612,9 @@ class OverlayEntry {
   final String from;
   final bool ephemeral;
 
-  /// When a persistent peer value stops showing; null for ephemeral and own
-  /// values.
+  /// When a persistent value stops showing; null for ephemeral ones. A
+  /// persistent value of one's own only bridges the moment until the store
+  /// shows it ([_ownWriteMs]).
   final int? expiresAt;
 
   /// The peer's values before this one that the server has yet to confirm,
@@ -1285,6 +1286,17 @@ class ChannelRows {
 
 const _sweepEvery = Duration(seconds: 1);
 
+/// An own write is in the store long before this.
+const _ownWriteMs = 2000;
+
+/// How long an own write is remembered as newer than one a peer made before
+/// it.
+const _ownOrderMs = 10000;
+
+/// A write of another of the user's own devices: which row ([id] is
+/// `table:id`) and which [fields].
+typedef SharedWrite = ({String table, String id, List<String> fields});
+
 String _randomPeerId(Random random) => [
       for (var i = 0; i < 8; i++)
         random.nextInt(256).toRadixString(16).padLeft(2, '0'),
@@ -1344,6 +1356,10 @@ class ChannelManager {
   final ChannelRows? rows;
 
   final Overlay _overlay = {};
+
+  /// When a field of a row was last written here, oldest first.
+  final Map<(String, String), ({Hlc hlc, int until})> _ownWrites = {};
+  final Set<void Function(SharedWrite)> _sharedWriteListeners = {};
   final Set<_Tap> _taps = {};
   final Set<_Channel> _channels = {};
   final Map<String, PeerRef> _connected = {};
@@ -1399,6 +1415,13 @@ class ChannelManager {
     return () => ch.listeners.remove(cb);
   }
 
+  /// Called for each update of a row by another of the user's own devices,
+  /// once it shows here.
+  void Function() subscribeToSharedWrites(void Function(SharedWrite) cb) {
+    _sharedWriteListeners.add(cb);
+    return () => _sharedWriteListeners.remove(cb);
+  }
+
   /// What a registered query can show, as [tap] takes it.
   List<QueryInterest>? interestOf(QueryBuilder? query) =>
       query == null ? null : queryInterest(_tableColumns, query);
@@ -1431,6 +1454,7 @@ class ChannelManager {
     _announced = null;
     final touched = _overlay.keys.toSet();
     _overlay.clear();
+    _ownWrites.clear();
     for (final ch in _channels) {
       ch.users = ch.own ? {if (user != null) user} : peerUsers(ch.listed, user);
     }
@@ -1511,7 +1535,7 @@ class ChannelManager {
   }
 
   /// An own update: ephemeral fields go into the overlay (they have no other
-  /// home), persistent fields drop any peer value they supersede, and the whole
+  /// home), persistent fields replace any peer value they supersede, and the whole
   /// patch goes to the peers (of [scope], or of every channel whose filter the
   /// row matches).
   void local(String table, String id, Row persistent, Row? ephemeral,
@@ -1522,10 +1546,23 @@ class ChannelManager {
     final hlc = _tick();
     final fields = _overlay[rid];
     var touched = false;
+    _rememberOwn(rid, persistent.keys, hlc);
     if (fields != null) {
-      for (final f in persistent.keys) {
-        touched = fields.remove(f) != null || touched;
+      // Replaced, not dropped: the store has the write only in a moment, and
+      // until then the synced row holds what was there before the peer's
+      // value.
+      for (final MapEntry(key: f, :value) in persistent.entries) {
+        if (!fields.containsKey(f)) continue;
+        fields[f] = OverlayEntry(
+            // In the shape the store's rows hold it.
+            value: decodeValue(encodeValue(value)),
+            hlc: hlc,
+            from: 'self',
+            ephemeral: false,
+            expiresAt: _now() + _ownWriteMs);
+        touched = true;
       }
+      if (touched) _ensureSweep();
     }
     if (ephemeral != null) {
       final map = fields ?? <String, OverlayEntry>{};
@@ -1671,9 +1708,14 @@ class ChannelManager {
     }
     final map = _overlay[rid] ?? <String, OverlayEntry>{};
     var touched = false;
+    final taken = <String>[];
     for (final MapEntry(key: field, :value) in patch.entries) {
       final prev = map[field];
       if (prev != null && compareHlc(prev.hlc, msg.hlc) >= 0) continue;
+      // Written here since, though the peer had not heard of it yet.
+      final mine = _ownWrites[(rid, field)];
+      if (mine != null && compareHlc(mine.hlc, msg.hlc) >= 0) continue;
+      taken.add(field);
       if (columns[field]?.ephemeral ?? false) {
         map[field] = OverlayEntry(
             value: value,
@@ -1710,9 +1752,28 @@ class ChannelManager {
       touched = true;
     }
     if (map.isNotEmpty) _overlay[rid] = map;
-    if (!touched) return;
-    _ensureSweep();
-    _emitFor({rid});
+    if (touched) {
+      _ensureSweep();
+      _emitFor({rid});
+    }
+    if (taken.isEmpty || from.user != _user) return;
+    for (final cb in _sharedWriteListeners.toList()) {
+      cb((table: msg.table, id: rid, fields: taken));
+    }
+  }
+
+  /// Note when [fields] of a shared row were written here, and forget what is
+  /// too old to matter.
+  void _rememberOwn(String rid, Iterable<String> fields, Hlc hlc) {
+    final now = _now();
+    while (_ownWrites.isNotEmpty && _ownWrites.values.first.until <= now) {
+      _ownWrites.remove(_ownWrites.keys.first);
+    }
+    for (final f in fields) {
+      // Removed first, so the map stays in order of time.
+      _ownWrites.remove((rid, f));
+      _ownWrites[(rid, f)] = (hlc: hlc, until: now + _ownOrderMs);
+    }
   }
 
   /// A peer created a row: into the store like an own optimistic create,
@@ -1873,6 +1934,8 @@ class ChannelManager {
     }
     _channels.clear();
     _overlay.clear();
+    _ownWrites.clear();
+    _sharedWriteListeners.clear();
   }
 
   // ---- internals ---------------------------------------------------------------
@@ -2013,7 +2076,7 @@ class ChannelManager {
     for (final MapEntry(key: rid, value: fields) in _overlay.entries) {
       final own = [
         for (final e in fields.entries)
-          if (e.value.from == 'self') e
+          if (e.value.from == 'self' && e.value.ephemeral) e
       ];
       if (own.isEmpty) continue;
       final table = rid.substring(0, rid.indexOf(':'));
@@ -2075,8 +2138,12 @@ class ChannelManager {
       final row = _findRow(raw, rid, 0);
       if (row == null) continue;
       for (final MapEntry(key: f, value: e) in fields.entries.toList()) {
-        if (e.ephemeral || e.from == 'self' || !row.containsKey(f)) continue;
+        if (e.ephemeral || !row.containsKey(f)) continue;
         final synced = row[f];
+        if (e.from == 'self') {
+          if (sameValue(synced, e.value)) fields.remove(f);
+          continue;
+        }
         if (!identical(e.synced, OverlayEntry.unseen) &&
             sameValue(synced, e.synced)) {
           continue;

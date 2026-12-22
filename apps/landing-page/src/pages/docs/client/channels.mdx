@@ -269,6 +269,10 @@ little means that device waits for the normal sync, as it does today.
 least one other browser of yours is in the room, `connecting` or `failed` otherwise, `idle` when
 nothing is shared or nobody is signed in. `subscribeShareState(cb)` calls back on every change.
 
+`subscribeToSharedWrites(cb)` calls back for each update another of your devices shared, once it
+shows here, with `{ table, id, fields }`. You need it only when your app keeps an edit on screen by
+itself, on top of the row: the other device's edit is the newer one, so let go of those fields.
+
 ### Every kind of client
 
 Browsers, Flutter apps and Rust apps of one user sit in the same room and understand each other.
@@ -277,7 +281,8 @@ relay (the direct link is between two browsers). Configure it the same way:
 
 <CodeBlock code={dartShareCode} lang="dart" />
 
-`client.shareState` and the `client.shareStates` stream report the link in Dart. For Rust see
+`client.shareState` and the `client.shareStates` stream report the link in Dart, and
+`client.subscribeToSharedWrites(cb)` is there too. For Rust see
 [the Rust guide](/docs/guide/rust#your-own-devices).
 
 <Note title="What this does not do">

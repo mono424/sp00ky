@@ -1251,8 +1251,12 @@ async fn an_own_persistent_write_supersedes_a_peer_value_for_the_same_field() {
         flush().await;
         assert_eq!(b.last_field("view_id"), Value::from("game:a"));
         b.m.local("call", "call:1", &one("view_id", "game:b"), None, None);
+        // Before the store has it: never what lay under the peer's value.
+        assert_eq!(b.last_field("view_id"), Value::from("game:b"));
         b.feed(vec![call_row(json!({"view_id": "game:b"}))]);
         assert_eq!(b.last_field("view_id"), Value::from("game:b"));
+        b.feed(vec![call_row(json!({"view_id": "game:c"}))]);
+        assert_eq!(b.last_field("view_id"), Value::from("game:c"));
     })
     .await;
 }

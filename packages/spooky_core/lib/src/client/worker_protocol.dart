@@ -370,6 +370,14 @@ class WorkerQueryState {
   final QueryTimings? timings;
 }
 
+/// The server acknowledged an UPDATE of this device.
+class WorkerSettled {
+  const WorkerSettled(this.epoch, this.recordId, this.uncontested);
+  final int epoch;
+  final String recordId;
+  final bool uncontested;
+}
+
 class WorkerRows {
   const WorkerRows(this.epoch, this.id, this.rows, [this.error]);
   final int epoch;

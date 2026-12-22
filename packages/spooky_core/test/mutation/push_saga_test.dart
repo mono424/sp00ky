@@ -541,6 +541,24 @@ void main() {
       expect(unknown.dispatched.whereType<FetchRows>(), hasLength(1));
     });
 
+    test('tells whether another write came before an acked update', () async {
+      Future<bool> said(int? base, Map<String, dynamic> probe) async {
+        final (out, _) = await pushUpdateProbed(base, 2, probe);
+        return out.emitted
+            .whereType<MutationSettledEvent>()
+            .single
+            .uncontested;
+      }
+
+      expect(await said(1, probe(1, 2)), isTrue);
+      expect(await said(1, probe(2, 3)), isFalse);
+      // Not known: no version of the row then, none in the answer, or the row
+      // gone.
+      expect(await said(null, probe(1, 2)), isFalse);
+      expect(await said(1, {'ok': true}), isFalse);
+      expect(await said(1, {'ok': true, 'ex': false}), isFalse);
+    });
+
     test('an update of a row another client deleted drops the guess',
         () async {
       // The guess (3, two optimistic bumps) is what a re-create of the id

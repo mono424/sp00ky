@@ -132,6 +132,9 @@ class WorkerSp00kyClient extends Sp00kyClient {
         _emit('status:${event.hash}', event.status);
       if (previous?.authoritative != event.authoritative)
         _emit('authority:${event.hash}', event.authoritative);
+    } else if (event is WorkerSettled) {
+      if (event.epoch != _epoch) return;
+      _emit('settled', (event.recordId, event.uncontested));
     } else if (event is WorkerSignal) {
       _signalListeners[event.listenId]?.call(event.signal);
     } else if (event is WorkerRows) {
@@ -332,6 +335,11 @@ class WorkerSp00kyClient extends Sp00kyClient {
   @override
   void Function() subscribeToUnsyncedRecords(void Function(Set<String>) cb) =>
       _listen('unsynced', cb, unsyncedRecordIds, true);
+  @override
+  void Function() subscribeToSettledUpdates(
+          void Function(String recordId, bool uncontested) cb) =>
+      _listen<(String, bool)>(
+          'settled', (e) => cb(e.$1, e.$2), ('', false), false);
   @override
   void Function() subscribeToSyncHealth(void Function(SyncHealth) cb) =>
       _listen('health', cb, syncHealth, true);
@@ -535,6 +543,10 @@ Future<void> _workerMain((SendPort, Sp00kyConfig) input) async {
       client.subscribeToFailedMutations((_) => state()),
       client.subscribeToUnsyncedRecords((_) => state()),
       client.subscribeToSyncHealth((_) => state()),
+      client.subscribeToSettledUpdates((id, uncontested) {
+        if (stopped || client.sessionTransitioning) return;
+        output.send(WorkerSettled(getEpoch(), id, uncontested));
+      }),
     ]);
     state();
     output.send(commands.sendPort);

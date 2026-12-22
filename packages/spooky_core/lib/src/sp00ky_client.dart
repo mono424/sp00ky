@@ -141,6 +141,13 @@ abstract class Sp00kyClient {
   void Function() subscribeToPendingMutations(void Function(int) cb);
   void Function() subscribeToFetchActivity(void Function(int) cb);
   void Function() subscribeToUnsyncedRecords(void Function(Set<String>) cb);
+
+  /// Called each time the server acknowledged an UPDATE of this device, with
+  /// the row's id and whether it is known that nobody else's write of the row
+  /// came in between ([MutationSettledEvent.uncontested]).
+  @internal
+  void Function() subscribeToSettledUpdates(
+      void Function(String recordId, bool uncontested) cb);
   void Function() subscribeToSyncHealth(void Function(SyncHealth) cb);
   Stream<SyncHealth> syncHealthStream() => broadcast(subscribeToSyncHealth);
   Future<List<FailedMutationRow>> listFailedMutations();
@@ -378,24 +385,14 @@ abstract class Sp00kyClient {
         return;
       }
       _channelAuthOff = auth.subscribe(channels.setUser);
-      if (channels.sharing) _followSettled(channels);
+      if (channels.sharing) {
+        _channelSyncOff = subscribeToSettledUpdates(
+            (id, uncontested) => channels.settled(id, uncontested: uncontested));
+      }
     }).catchError((Object error) {
       SpookyLogger.root('spooky.channel')
           .warn('channels have no signed-in user: $error');
     }));
-  }
-
-  /// Tell [channels] which rows have no write of this device on its way any
-  /// more ([ChannelManager.settled]).
-  void _followSettled(ChannelManager channels) {
-    var waiting = unsyncedRecordIds;
-    _channelSyncOff = subscribeToUnsyncedRecords((ids) {
-      final was = waiting;
-      waiting = ids;
-      for (final rid in was) {
-        if (!ids.contains(rid)) channels.settled(rid);
-      }
-    });
   }
 
   List<ChannelScope> _channelScopes(ChannelManager channels, Object queries) {

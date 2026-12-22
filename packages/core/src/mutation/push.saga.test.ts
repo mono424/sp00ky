@@ -424,6 +424,27 @@ describe('drain: an acked UPDATE settles the version the client holds', () => {
     expect(out.emitted).toContainEqual({ type: 'tabs:broadcast', message: { type: 'version-settled', recordId: 'thing:1', version: null } });
   });
 
+  it('tells whether another write came before an acked UPDATE, also the followers', async () => {
+    const said = async (...args: Parameters<typeof pushProbed>) => {
+      const { out } = await pushProbed(...args);
+      const settled = out.emitted.filter((e) => e.type === 'mutation:settled').map((e: any) => e.uncontested ?? false);
+      const relayed = out.emitted.map((e: any) => e.message).filter((m) => m?.type === 'mutation-settled').map((m) => m.uncontested ?? false);
+      expect(relayed).toEqual(settled);
+      return settled;
+    };
+    expect(await said([update(1, 1)], 2, [{ vb: 1, va: 2 }])).toEqual([true]);
+    expect(await said([update(1, 1)], 2, [{ vb: 2, va: 3 }])).toEqual([false]);
+    // The second is built on what the first left, not on the guess it was made with.
+    expect(await said([update(1, 1), update(2, 2)], 3, [{ vb: 1, va: 1 }, { vb: 1, va: 2 }])).toEqual([true, true]);
+    expect(await said([update(1, 1), update(2, 2)], 3, [{ vb: 1, va: 2 }, { vb: 3, va: 4 }])).toEqual([true, false]);
+    // Not known: no version of the row then, no versions in the answer, the row
+    // gone, or an earlier attempt that may have counted.
+    expect(await said([update(1, undefined as any)], 2, [{ vb: 1, va: 2 }])).toEqual([false]);
+    expect(await said([update(1, 1)], 2, [{}])).toEqual([false]);
+    expect(await said([update(1, 1)], 2, [{ ex: false }])).toEqual([false]);
+    expect(await said([update(1, 1)], 2, [{ vb: 1, va: 2 }], { inDoubt: true })).toEqual([false]);
+  });
+
   it('an update of a row another client deleted drops the guess', async () => {
     // The UPDATE found no row and changed nothing; a later re-creation of the
     // id may reach the guessed version 3 with a body this client never saw.

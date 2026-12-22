@@ -1819,10 +1819,12 @@ class ChannelManager {
   /// The server acknowledged an own update of [rid]. Where a peer wrote the
   /// same field later, its value was let stand over the own one; but the
   /// server goes by what reaches it last, and that may have been this. So the
-  /// peer's value has a short while left to show up in the synced row.
-  void settled(String rid) {
+  /// peer's value has a short while left to show up in the synced row. Not so
+  /// after an [uncontested] one: with no other write before it, the peer's is
+  /// still on its way and will be the last.
+  void settled(String rid, {bool uncontested = false}) {
     final fields = _overlay[rid];
-    if (fields == null) return;
+    if (fields == null || uncontested) return;
     for (final MapEntry(key: f, value: e) in fields.entries.toList()) {
       if (e.raced) fields[f] = e._until(_now() + _confirmMs, raced: false);
     }

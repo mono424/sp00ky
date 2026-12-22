@@ -258,7 +258,12 @@ class MutationSettledEvent extends OutEvent {
     required this.mutationId,
     required this.recordId,
     required this.eventType,
+    this.uncontested = false,
   });
+
+  /// The server is known to have built the UPDATE on the version it was made
+  /// on: nobody else's write of the row came in between.
+  final bool uncontested;
   final String mutationId;
   final String recordId;
   final MutationEventType eventType;

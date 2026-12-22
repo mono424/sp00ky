@@ -1215,11 +1215,13 @@ export class ChannelManager {
    * The server acknowledged an own update of `rid`. Where a peer wrote the
    * same field later, its value was let stand over the own one; but the server
    * goes by what reaches it last, and that may have been this. So the peer's
-   * value has a short while left to show up in the synced row.
+   * value has a short while left to show up in the synced row. Not so after an
+   * `uncontested` one: with no other write before it, the peer's is still on
+   * its way and will be the last.
    */
-  settled(rid: string): void {
+  settled(rid: string, uncontested = false): void {
     const fields = this.overlay.get(rid);
-    if (!fields) return;
+    if (!fields || uncontested) return;
     for (const [f, e] of fields) if (e.raced) fields.set(f, { ...this.hurried(e), raced: false });
   }
 

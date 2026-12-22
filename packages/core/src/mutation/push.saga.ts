@@ -199,10 +199,12 @@ export function* drain(env: SagaEnv): Saga<void> {
         } catch (error) {
           yield fx.emit({ type: 'log', level: 'error', message: 'outbox row delete failed after a successful push', data: { id: row.id, error } });
         }
-        yield fx.state.update(R.outboxAck(row.id, now, probes[i]?.after ?? null));
-        yield fx.emit({ type: 'mutation:settled', mutationId: row.id, recordId: row.recordId, eventType: row.mutationType });
-        yield fx.emit({ type: 'tabs:broadcast', message: { type: 'mutation-settled', mutationId: row.id, recordId: row.recordId, eventType: row.mutationType } });
         const probe = probes[i];
+        yield fx.state.update(R.outboxAck(row.id, now, probe?.after ?? null));
+        const uncontested = yield* wasUncontested(row, probe, inDoubt.has(row.id));
+        const outcome = { mutationId: row.id, recordId: row.recordId, eventType: row.mutationType, ...(uncontested ? { uncontested } : {}) };
+        yield fx.emit({ type: 'mutation:settled', ...outcome });
+        yield fx.emit({ type: 'tabs:broadcast', message: { type: 'mutation-settled', ...outcome } });
         if (probe) {
           if (yield* settleUpdateVersion(row, probe, inDoubt.has(row.id))) refetch = true;
         } else {
@@ -265,6 +267,22 @@ function* acksUnsupported(message: string): Saga<void> {
   });
 }
 
+/** The version an UPDATE was built on, as {@link settleUpdateVersion} explains it. */
+const baseOf = (row: PendingMutationRow, known: number | undefined): number | undefined => {
+  const stored = row.beforeRecord?._00_rv;
+  return known ?? (Number.isInteger(stored) ? (stored as number) : undefined);
+};
+
+/**
+ * Whether the server is known to have built an acknowledged UPDATE on the very
+ * version it was made on: nobody else's write of the row came in between, so
+ * one that was made before it is still on its way.
+ */
+function* wasUncontested(row: PendingMutationRow, probe: UpdateProbe | null | undefined, inDoubt: boolean): Saga<boolean> {
+  if (!probe || inDoubt || probe.exists === false || probe.before === null) return false;
+  return baseOf(row, (yield fx.state.read((s) => s.updateBases.get(row.recordId))) as number | undefined) === probe.before;
+}
+
 /**
  * Settle what the client holds for a row after the server acknowledged an
  * UPDATE of it, from what the UPDATE read in its transaction (see
@@ -323,8 +341,7 @@ function* settleUpdateVersion(row: PendingMutationRow, probe: UpdateProbe, inDou
     yield setBase(NO_BASE);
     return false;
   }
-  const stored = row.beforeRecord?._00_rv;
-  const base = known ?? (Number.isInteger(stored) ? (stored as number) : undefined);
+  const base = baseOf(row, known);
   yield setBase(after);
   if (base !== undefined && base !== before) {
     yield* dropGuess(id);

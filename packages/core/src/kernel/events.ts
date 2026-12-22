@@ -51,7 +51,8 @@ export type OutEvent =
   | { type: 'query:view-lost'; hash: QueryHash }
   | { type: 'query:evicted'; hash: QueryHash }
   | { type: 'mutation:event'; event: unknown }
-  | { type: 'mutation:settled'; mutationId: string; recordId: string; eventType: string }
+  /** `uncontested`: the server is known to have built the UPDATE on the version it was made on (see `wasUncontested`). */
+  | { type: 'mutation:settled'; mutationId: string; recordId: string; eventType: string; uncontested?: boolean }
   | { type: 'mutation:rolled-back'; mutationId: string; recordId: string; eventType: string; error: string }
   | { type: 'tray:changed'; count: number }
   | { type: 'health:changed'; health: SyncHealth }

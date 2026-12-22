@@ -614,6 +614,33 @@ describe('ChannelManager: writes of two devices to one field', () => {
     }
   });
 
+  it('keeps showing a value of the other device that takes long to reach the server, when nothing came before the own write', async () => {
+    vi.useFakeTimers();
+    try {
+      const { phone, laptop } = pair(() => Date.now());
+      const view = laptop.show();
+      await flush();
+      laptop.m.local('note', 'note:1', { title: 'laptop' }, null);
+      vi.advanceTimersByTime(1);
+      phone.m.local('note', 'note:1', { title: 'phone' }, null);
+      await flush();
+      vi.advanceTimersByTime(2000);
+      laptop.m.settled('note:1', true);
+      // The phone's upload takes ten seconds more.
+      vi.advanceTimersByTime(10_000);
+      expect(view.last()[0].title).toBe('phone');
+      // A second own write did find another before it: this may have been the phone's.
+      laptop.m.settled('note:1');
+      laptop.m.settled('note:1', true);
+      vi.advanceTimersByTime(4000);
+      expect(view.last()[0].title).toBe('phone');
+      vi.advanceTimersByTime(2100);
+      expect(view.last()[0].title).toBe('t');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('keeps its own value when an earlier one of the other device comes in late', async () => {
     const { laptop } = pair(() => 1000);
     const view = laptop.show();

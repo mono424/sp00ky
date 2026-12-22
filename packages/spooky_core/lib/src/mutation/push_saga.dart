@@ -187,6 +187,8 @@ Future<void> drain(Ctx ctx, SagaEnv env) async {
           mutationId: row.id,
           recordId: row.recordId,
           eventType: row.mutationType,
+          uncontested:
+              await _wasUncontested(ctx, row, probe, inDoubt.contains(row.id)),
         )));
         if (probe != null) {
           if (await _settleUpdateVersion(
@@ -267,6 +269,20 @@ Future<void> _acksUnsupported(Ctx ctx, String message) async {
 bool _hasPendingWrite(ClientState s, String id) =>
     s.outbox.any((o) => o.status == OutboxStatus.pending && o.recordId == id) ||
     s.pendingWrites.values.any((w) => w.recordId == id);
+
+/// The version an UPDATE was built on, as [_settleUpdateVersion] explains it.
+Future<int?> _baseOf(Ctx ctx, PendingMutationRow row) async =>
+    await ctx(Fx.stateRead((s) => s.updateBases[row.recordId])) ??
+    numInt(row.beforeRecord?['_00_rv']);
+
+/// Whether the server is known to have built an acknowledged UPDATE on the
+/// very version it was made on: nobody else's write of the row came in
+/// between, so one that was made before it is still on its way.
+Future<bool> _wasUncontested(Ctx ctx, PendingMutationRow row,
+    UpdateProbe? probe, bool inDoubt) async {
+  if (probe == null || inDoubt || probe.exists == false) return false;
+  return probe.before != null && await _baseOf(ctx, row) == probe.before;
+}
 
 /// Settle what the client holds for a row after the server acknowledged an
 /// UPDATE of it, from what the UPDATE read in its transaction (see
@@ -353,8 +369,7 @@ Future<bool> _settleUpdateVersion(
     await setBase(noBase);
     return false;
   }
-  final base = await ctx(Fx.stateRead((s) => s.updateBases[id])) ??
-      numInt(row.beforeRecord?['_00_rv']);
+  final base = await _baseOf(ctx, row);
   await setBase(after);
   if (base != null && base != before) {
     await forget();

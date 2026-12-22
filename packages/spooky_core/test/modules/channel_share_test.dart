@@ -809,6 +809,40 @@ void main() {
       });
     });
 
+    test(
+        'keeps showing a value of the other device that takes long to reach '
+        'the server, when nothing came before the own write', () {
+      fakeAsync((async) {
+        void ms(int n) => async.elapse(Duration(milliseconds: n));
+        final (_, phone, laptop) =
+            pair(share, () => async.elapsed.inMilliseconds);
+        final view = laptop.show();
+        ms(1);
+        void say(Device who, String title) {
+          who.m.local('note', 'note:1', {'title': title}, null);
+          ms(1);
+        }
+
+        say(laptop, 'laptop');
+        say(phone, 'phone');
+        ms(2000);
+        laptop.m.settled('note:1', uncontested: true);
+        // The phone's upload takes ten seconds more.
+        ms(10000);
+        expect(view.last.single['title'], 'phone');
+        // A second own write did find another before it: this may have been the
+        // phone's.
+        laptop.m.settled('note:1');
+        laptop.m.settled('note:1', uncontested: true);
+        ms(4000);
+        expect(view.last.single['title'], 'phone');
+        ms(2100);
+        expect(view.last.single['title'], 't');
+        phone.m.close();
+        laptop.m.close();
+      });
+    });
+
     test('tells of each write another device shared, once it shows', () async {
       var clock = 0;
       final (_, phone, laptop) = pair(share, () => ++clock);

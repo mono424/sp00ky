@@ -40,7 +40,7 @@ type TabMessage =
   | { type: 'ingest'; records: IngestRecord[] }
   | { type: 'membership-dirty'; hashes: string[] }
   | { type: 'outbox-changed'; mutationId: string }
-  | { type: 'mutation-settled'; mutationId: string; recordId: string; eventType: string }
+  | { type: 'mutation-settled'; mutationId: string; recordId: string; eventType: string; uncontested?: boolean }
   | { type: 'mutation-rolled-back'; mutationId: string; recordId: string; eventType: string; error: string }
   | { type: 'version-settled'; recordId: string; version: number | null }
   | { type: 'failed-mutations-changed'; count: number };
@@ -85,7 +85,13 @@ export function* tabMessage(env: SagaEnv, raw: unknown): Saga<void> {
     case 'mutation-settled': {
       const now = (yield fx.now()) as number;
       yield fx.state.update(R.outboxAck(msg.mutationId, now));
-      yield fx.emit({ type: 'mutation:settled', mutationId: msg.mutationId, recordId: msg.recordId, eventType: msg.eventType });
+      yield fx.emit({
+        type: 'mutation:settled',
+        mutationId: msg.mutationId,
+        recordId: msg.recordId,
+        eventType: msg.eventType,
+        ...(msg.uncontested === true ? { uncontested: true } : {}),
+      });
       return;
     }
     case 'mutation-rolled-back': {

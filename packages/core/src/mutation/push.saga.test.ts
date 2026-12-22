@@ -8,6 +8,7 @@ import { defaultEnv } from '../query/env';
 import { drain, loadOutbox, refreshFailedCount, rollback } from './push.saga';
 import type { StatementResult } from '../kernel/effects';
 import { ACK_REFUSED, BATCH_SKIPPED, type PendingMutationRow } from './rows';
+import { SPLICE_BASE } from './text-splice';
 
 const env = defaultEnv({ tables: [{ name: 'thing', columns: {} }] } as any, { outboxBatchSize: 2 });
 const ok = (result: unknown = null): StatementResult => ({ status: 'OK', result });
@@ -101,6 +102,63 @@ describe('drain', () => {
     ]);
     expect(out.timers.has('outbox')).toBe(false);
     expect(out.dispatched.filter((d) => d.type === 'SyncOutcome').every((d: any) => d.ok)).toBe(true);
+  });
+
+  it('an edit of a long text the server holds another version of goes out again whole, at once, and nothing is rolled back', async () => {
+    const text = 'some "scene" '.repeat(2000);
+    const row = (n: number) => pendingRow(n, 'update', { data: { text: `${text}${n}` }, beforeRecord: { id: `thing:${n}`, text, _00_rv: 7 } });
+    const pushed: Array<Record<string, any>> = [];
+    const out = await runPure(drain(env), {
+      state: stateWith([1, 2]),
+      handlers: {
+        'local.query': (e: any) => (e.sql === 'SELECT * FROM $ids' ? [e.vars.ids.map((id: RecordId) => row(Number(String(id.id).slice(1))))] : []),
+        'remote.query': (e: any) => {
+          pushed.push(e.vars);
+          return pushed.length === 1 ? [err(`An error occurred: ${SPLICE_BASE}`), skipped()] : [ok(), ok(), ok([{ ok: true, vb: 7, va: 8, ex: true }, { ok: true, vb: 7, va: 8, ex: true }])];
+        },
+      },
+    });
+    expect(pushed).toHaveLength(2);
+    expect(pushed[0].data0).toEqual({});
+    // The refused one whole, the other as before.
+    expect(pushed[1].data0).toEqual({ text: `${text}1` });
+    expect(pushed[1].data1).toEqual({});
+    expect(pushed[1].s1_text.text).toBe('2');
+    expect(out.state.outbox.every((i) => i.status === 'acked')).toBe(true);
+    expect(out.state.failedCount).toBe(0);
+    expect(out.timers.has('outbox')).toBe(false);
+  });
+
+  it.each([
+    ['of the row', false],
+    ['of the whole request', true],
+  ])('a splice refused for any other reason (%s) goes out whole; only the whole write can be rejected', async (_what, thrown) => {
+    const text = 'some "scene" '.repeat(2000);
+    const row = pendingRow(1, 'update', { data: { text: `${text}!` }, beforeRecord: { id: 'thing:1', text, _00_rv: 7 } });
+    const run = async (wholeToo: boolean) => {
+      const pushed: Array<Record<string, any>> = [];
+      const refuse = (message: string) => {
+        if (thrown) throw new Error(message);
+        return [err(message)];
+      };
+      const out = await runPure(drain(env), {
+        state: stateWith([1]),
+        handlers: {
+          'local.query': (e: any) => (e.sql === 'SELECT * FROM $ids' ? [[row]] : []),
+          'remote.query': (e: any) => {
+            pushed.push(e.vars);
+            if (pushed.length === 1) return refuse('Incorrect arguments for function string::concat(). Output must not exceed 1048576 bytes.');
+            return wholeToo ? refuse('permission denied') : [ok(), ok([{ ok: true, vb: 7, va: 8, ex: true }])];
+          },
+        },
+      });
+      expect(pushed.map((vars) => Object.keys(vars.data0))).toEqual([[], ['text']]);
+      return out;
+    };
+    expect((await run(false)).state.outbox.map((i) => i.status)).toEqual(['acked']);
+    const refused = await run(true);
+    expect(refused.state.outbox).toEqual([]);
+    expect(refused.state.failedCount).toBe(1);
   });
 
   it('a CRDT edit-log CREATE that finds its row already there is acked, any other duplicate rolls back', async () => {
@@ -321,6 +379,23 @@ describe('drain: an acked UPDATE settles the version the client holds', () => {
     expect(fetched).toBe(0);
   });
 
+  it("a newer body landed under the write before its answer came: it is fetched again, the write is not on top of it on the server", async () => {
+    // Written as 2, then another client wrote 3. That body came first and took
+    // the write, still queued here, on top.
+    const named = (version: number) => (s: any) => ({
+      ...s,
+      queries: new Map([...s.queries].map(([hash, e]: any) => [hash, { ...e, remoteArray: [['thing:1', version]] }])),
+    });
+    const { out, localRv, fetched } = await pushProbed([update(1, 1)], 3, [{ vb: 1, va: 2 }], { extra: named(3) });
+    expect(out.state.versions.get('thing:1')).toBe(2);
+    expect(localRv).toBe(2);
+    expect(fetched).toBe(1);
+    // Nothing known of the row before the write: the body is no server version.
+    const unknown = await pushProbed([update(1, undefined as any)], 3, [{ vb: 1, va: 2 }], { extra: named(3) });
+    expect(unknown.out.state.versions.has('thing:1')).toBe(false);
+    expect(unknown.fetched).toBe(1);
+  });
+
   it('an UPDATE that changed nothing on the server lowers the guess', async () => {
     // SurrealDB wrote nothing, so the ledger stayed at 1: holding 2 would hide
     // the next client's write (version 2) for good.
@@ -347,6 +422,27 @@ describe('drain: an acked UPDATE settles the version the client holds', () => {
     expect(localRv).toBe(0);
     expect(fetched).toBe(1);
     expect(out.emitted).toContainEqual({ type: 'tabs:broadcast', message: { type: 'version-settled', recordId: 'thing:1', version: null } });
+  });
+
+  it('tells whether another write came before an acked UPDATE, also the followers', async () => {
+    const said = async (...args: Parameters<typeof pushProbed>) => {
+      const { out } = await pushProbed(...args);
+      const settled = out.emitted.filter((e) => e.type === 'mutation:settled').map((e: any) => e.uncontested ?? false);
+      const relayed = out.emitted.map((e: any) => e.message).filter((m) => m?.type === 'mutation-settled').map((m) => m.uncontested ?? false);
+      expect(relayed).toEqual(settled);
+      return settled;
+    };
+    expect(await said([update(1, 1)], 2, [{ vb: 1, va: 2 }])).toEqual([true]);
+    expect(await said([update(1, 1)], 2, [{ vb: 2, va: 3 }])).toEqual([false]);
+    // The second is built on what the first left, not on the guess it was made with.
+    expect(await said([update(1, 1), update(2, 2)], 3, [{ vb: 1, va: 1 }, { vb: 1, va: 2 }])).toEqual([true, true]);
+    expect(await said([update(1, 1), update(2, 2)], 3, [{ vb: 1, va: 2 }, { vb: 3, va: 4 }])).toEqual([true, false]);
+    // Not known: no version of the row then, no versions in the answer, the row
+    // gone, or an earlier attempt that may have counted.
+    expect(await said([update(1, undefined as any)], 2, [{ vb: 1, va: 2 }])).toEqual([false]);
+    expect(await said([update(1, 1)], 2, [{}])).toEqual([false]);
+    expect(await said([update(1, 1)], 2, [{ ex: false }])).toEqual([false]);
+    expect(await said([update(1, 1)], 2, [{ vb: 1, va: 2 }], { inDoubt: true })).toEqual([false]);
   });
 
   it('an update of a row another client deleted drops the guess', async () => {

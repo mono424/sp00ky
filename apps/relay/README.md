@@ -147,6 +147,11 @@ Each named member gets
 - Frames from one sender reach one receiver in the order they were sent.
 - There is no acknowledgement and no replay: a member that joins later, or is
   not connected, never sees the frame.
+- A frame past `SPKY_RELAY_MAX_FRAME_BYTES` ends the connection. The clients
+  send a bigger message compressed and in parts, each a frame of its own whose
+  `d` carries `{"z":"<id>","i":<part>,"n":<parts>,"d":"<base64>"}` in place of
+  the message; the relay knows nothing of it. A smaller limit than the default
+  breaks that (they fill frames up to about 49 KB).
 
 **ping** is for clients that cannot see WebSocket pings (browsers):
 

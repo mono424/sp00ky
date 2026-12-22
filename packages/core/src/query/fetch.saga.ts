@@ -7,9 +7,10 @@ import { backoffMs } from '../kernel/constants';
 import type { IngestRecord } from '../services/stream-processor/index';
 import type { ClientState } from '../state/client-state';
 import * as R from '../state/reducers';
-import { planFetch } from '../state/selectors';
+import { isOvertaken, planFetch } from '../state/selectors';
 import { encodeRecordId, parseRecordIdString } from '../utils/index';
 import { absentOptionalColumns, cleanRecord } from '../utils/parser';
+import { hydrateRowData, parsePendingRow } from '../mutation/rows';
 import type { SagaEnv } from './env';
 import * as sql from './sql';
 
@@ -86,6 +87,12 @@ export function* fetchRows(env: SagaEnv): Saga<void> {
  * Shared with the LIVE path: a body that arrives on a notification is landed
  * through here so it is indistinguishable from a fetched one, which is what
  * makes `planFetch` stop asking for it.
+ *
+ * A body read before an own write reached the server lacks that write, so the
+ * updates still queued for a row go on top of what lands: without them the
+ * value the user just set went back to the old one until the push was through.
+ * One acknowledged while the body was on its way has left the queue, so such a
+ * body is not landed at all (`isOvertaken`): the row held here is newer.
  */
 export function* landChunk(
   env: SagaEnv,
@@ -97,11 +104,13 @@ export function* landChunk(
 ): Saga<boolean> {
   const bodies: Array<{ id: unknown; content: Record<string, unknown> }> = [];
   const ingest: IngestRecord[] = [];
-  const seen = new Set<string>();
+  const own = yield* queuedPatches(env, requested);
+  const overtaken = (yield fx.state.read((s) => new Set(requested.filter((id) => isOvertaken(s, id, versions.get(id) as number))))) as Set<string>;
   for (const row of rows) {
     const rid = row?.id as RecordId<string> | undefined;
     if (!rid || typeof rid !== 'object') continue;
     const id = encodeRecordId(rid);
+    if (overtaken.has(id)) continue;
     const table = rid.table.name;
     const version = versions.get(id) ?? 0;
     const columns = env.schema.tables.find((t) => t.name === table)?.columns;
@@ -112,9 +121,9 @@ export function* landChunk(
     // copy instead of keeping it. `_00_*` local bookkeeping is never named, so
     // MERGE (not REPLACE) still preserves it. The circuit record below needs no
     // such key: CREATE/UPDATE replace the circuit's row outright.
-    bodies.push({ id: rid, content: { ...absentOptionalColumns(columns, row), ...content, _00_rv: version } });
-    ingest.push({ table, op: state.versions.has(id) ? 'UPDATE' : 'CREATE', id, record: { ...cleaned, _00_rv: version } });
-    seen.add(id);
+    const patch = own.patches.get(id);
+    bodies.push({ id: rid, content: { ...absentOptionalColumns(columns, row), ...content, ...patch, _00_rv: version } });
+    ingest.push({ table, op: state.versions.has(id) ? 'UPDATE' : 'CREATE', id, record: { ...cleaned, ...patch, _00_rv: version } });
   }
   if (bodies.length > 0) {
     try {
@@ -123,6 +132,18 @@ export function* landChunk(
     } catch (error) {
       yield fx.emit({ type: 'log', level: 'warn', message: 'body write failed', data: { error } });
       return false;
+    }
+    // A write made while the body was on its way into the store is under it now.
+    const later = yield* queuedPatches(env, requested, own);
+    const over = ingest.filter((r) => later.patches.has(r.id));
+    if (over.length > 0) {
+      for (const r of over) Object.assign(r.record as Record<string, unknown>, later.patches.get(r.id));
+      try {
+        const tx = sql.upsertBodiesTx(over.map((r) => ({ id: parseRecordIdString(r.id), content: later.patches.get(r.id)! })));
+        yield fx.local.execute(tx.query, tx.vars, epoch);
+      } catch (error) {
+        yield fx.emit({ type: 'log', level: 'warn', message: 'own write not put back over a landed body', data: { error } });
+      }
     }
     try {
       yield fx.ssp.ingest(ingest);
@@ -134,7 +155,47 @@ export function* landChunk(
   // Ids the server did not return (deleted or unreadable upstream) count as
   // known at the requested version, so the plan stops asking for them; their
   // absence from the store is what the render shows.
-  const entries: Array<readonly [string, number]> = requested.map((id) => [id, versions.get(id) as number]);
+  const entries: Array<readonly [string, number]> = requested.filter((id) => !overtaken.has(id)).map((id) => [id, versions.get(id) as number]);
   yield fx.state.update(R.setVersions(entries));
   return true;
+}
+
+/** The own updates of some rows still to reach the server, and which they are. */
+interface QueuedPatches {
+  /** By record id, the fields to put over a server body, the last write winning. */
+  readonly patches: ReadonlyMap<string, Record<string, unknown>>;
+  /** The outbox items and debounced patches this was made of. */
+  readonly from: ReadonlySet<unknown>;
+}
+
+const NOTHING_QUEUED: QueuedPatches = { patches: new Map(), from: new Set() };
+
+/** What {@link landChunk} puts over the bodies of `ids`. Empty when nothing was queued since `known`. */
+function* queuedPatches(env: SagaEnv, ids: string[], known: QueuedPatches = NOTHING_QUEUED): Saga<QueuedPatches> {
+  const [outbox, debounced] = (yield fx.state.read((s) => [s.outbox, s.pendingWrites])) as [ClientState['outbox'], ClientState['pendingWrites']];
+  if (outbox.length === 0 && debounced.size === 0) return NOTHING_QUEUED;
+  const wanted = new Set(ids);
+  const updates = outbox.filter((i) => i.type === 'update' && i.status === 'pending' && wanted.has(i.recordId));
+  const merging = [...debounced.values()].filter((w) => wanted.has(w.recordId));
+  const from = new Set<unknown>([...updates.map((i) => i.id), ...merging.map((w) => w.data)]);
+  if ([...from].every((key) => known.from.has(key))) return NOTHING_QUEUED;
+  const patches = new Map<string, Record<string, unknown>>();
+  const put = (id: string, data: Readonly<Record<string, unknown>>) => patches.set(id, { ...patches.get(id), ...data });
+  if (updates.length > 0) {
+    try {
+      const [rows] = (yield fx.local.query(sql.bodySelect(), { ids: updates.map((i) => parseRecordIdString(i.id)) })) as unknown[][];
+      const byId = new Map((rows ?? []).map(parsePendingRow).flatMap((row) => (row ? [[row.id, row] as const] : [])));
+      // Oldest first, as they are pushed.
+      for (const item of updates) {
+        const row = byId.get(item.id);
+        const columns = env.schema.tables.find((t) => t.name === item.table)?.columns ?? null;
+        const data = row && hydrateRowData(row, columns).data;
+        if (data) put(item.recordId, data);
+      }
+    } catch (error) {
+      yield fx.emit({ type: 'log', level: 'warn', message: 'queued writes not read; a landed body may show without them', data: { error } });
+    }
+  }
+  for (const write of merging) put(write.recordId, write.data);
+  return { patches, from };
 }

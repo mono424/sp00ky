@@ -131,19 +131,65 @@ export const hasPendingWrite = (s: ClientState, recordId: string): boolean =>
 export const fetchingQueryCount = (s: ClientState): number =>
   [...s.queries.values()].filter((e) => e.subscribers > 0 && isForegroundFetching(e.lifecycle)).length;
 
+/** More versions than a row can be ahead of its membership by lag, guesses or merged writes. */
+const RENUMBERED = 1000;
+
+/**
+ * Whether the held body of `id` is missing or older than version `v` of its
+ * membership.
+ *
+ * Also when the held number is far above everything the server names the row
+ * with. The number is then from another count: the SSP makes versions up for a
+ * row whose own did not advance (its floor is the highest version of any row),
+ * and a rebuilt SSP reads them back from the ledger, a million lower. Compared
+ * as they are, the held body would win for good and no change of the row would
+ * ever show again.
+ */
+function isStale(s: ClientState, id: string, v: number): boolean {
+  const held = s.versions.get(id) ?? -1;
+  if (held < v) return true;
+  if (held <= v + RENUMBERED) return false;
+  // Another query may still name it in the held count: then that one stands.
+  for (const e of s.queries.values()) {
+    const names = ([other, version]: readonly [string, number]) => other === id && held <= version + RENUMBERED;
+    if (e.remoteArray.some(names) || e.subqueryRemoteArray.some(names)) return false;
+  }
+  return true;
+}
+
+/**
+ * Whether a body the server read at version `v` lacks an own write it has
+ * acknowledged since, while the row held here has it. Such a body was on its
+ * way when the acknowledgement came; it would show the value before the write
+ * until membership names the write. Never for a row {@link planFetch} would
+ * then ask for again.
+ */
+export function isOvertaken(s: ClientState, id: string, v: number): boolean {
+  const held = s.versions.get(id);
+  if (held === undefined || held <= v || held > v + RENUMBERED) return false;
+  return s.outbox.some((i) => i.recordId === id && i.status === 'acked' && i.ackedAs !== undefined && i.ackedAs > v && i.ackedAs <= held);
+}
+
+/** Whether the membership of some query names `id` at a version above `v`. */
+export function isNamedAbove(s: ClientState, id: string, v: number): boolean {
+  const above = ([other, version]: readonly [string, number]) => other === id && version > v;
+  for (const e of s.queries.values()) if (e.remoteArray.some(above) || e.subqueryRemoteArray.some(above)) return true;
+  return false;
+}
+
 /** Membership entries whose body is missing or older locally. */
 export function needed(s: ClientState, hash: QueryHash): RecordVersionArray {
   const e = s.queries.get(hash);
   if (!e || !hasServerMembership(e.lifecycle)) return [];
   const deletes = pendingDeleteIds(s);
-  return e.remoteArray.filter(([id, v]) => !deletes.has(id) && (s.versions.get(id) ?? -1) < v);
+  return e.remoteArray.filter(([id, v]) => !deletes.has(id) && isStale(s, id, v));
 }
 
 /** Subquery child bodies missing or stale locally (never part of `settled`). */
 export function neededChildren(s: ClientState, hash: QueryHash): RecordVersionArray {
   const e = s.queries.get(hash);
   if (!e || e.subqueryRemoteArray.length === 0) return [];
-  return e.subqueryRemoteArray.filter(([id, v]) => (s.versions.get(id) ?? -1) < v);
+  return e.subqueryRemoteArray.filter(([id, v]) => isStale(s, id, v));
 }
 
 export interface FetchPlan {

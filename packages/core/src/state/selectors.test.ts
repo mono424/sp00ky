@@ -63,6 +63,28 @@ describe('needed / planFetch / settled', () => {
     const cached = buildState([e('c', { lifecycle: { phase: 'cached' }, remoteArray: [['thing:9', 1]] })]);
     expect(S.needed(cached, 'c')).toEqual([]);
   });
+  it('a row the server numbers far lower than the held body is stale, unless a query still names it in the held count', () => {
+    // A rebuilt SSP reads versions back from the ledger: 127, where it had made up 1344472 before.
+    const versions = R.setVersions([['thing:1', 1_344_472], ['thing:2', 9], ['child:1', 1_344_472]]);
+    const s = buildState(
+      [e('a', { lifecycle: live, remoteArray: [['thing:1', 127], ['thing:2', 7]], subqueryRemoteArray: [['child:1', 3]] })],
+      versions
+    );
+    // thing:2 is only ahead by own writes the server's edges do not show yet.
+    expect(S.needed(s, 'a')).toEqual([['thing:1', 127]]);
+    expect(S.neededChildren(s, 'a')).toEqual([['child:1', 3]]);
+    // Fetched, it is held in the new count and asked for no more.
+    expect(S.needed(R.setVersions([['thing:1', 127]])(s), 'a')).toEqual([]);
+    // One view republished, the other not yet: both would be fetched over each other forever.
+    const mixed = buildState(
+      [
+        e('a', { lifecycle: live, remoteArray: [['thing:1', 127]] }),
+        e('b', { lifecycle: live, remoteArray: [['thing:1', 1_344_472]] }),
+      ],
+      versions
+    );
+    expect(S.planFetch(mixed).chunks).toEqual([]);
+  });
   it('planFetch dedupes across queries (highest version wins), includes subquery children, chunks', () => {
     const s = buildState([
       e('a', { lifecycle: live, remoteArray: [['thing:1', 1], ['thing:2', 3]] }),

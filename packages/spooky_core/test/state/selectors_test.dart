@@ -129,6 +129,38 @@ void main() {
       expect(sel.needed(cached, 'c'), isEmpty);
     });
 
+    test(
+        'a row the server numbers far lower than the held body is stale, '
+        'unless a query still names it in the held count', () {
+      // A rebuilt SSP reads versions back from the ledger: 127, where it had
+      // made up 1344472 before.
+      final versions = r.setVersions(
+          [('thing:1', 1344472), ('thing:2', 9), ('child:1', 1344472)]);
+      final s = buildState([
+        e('a',
+            lifecycle: live,
+            remoteArray: [('thing:1', 127), ('thing:2', 7)],
+            subqueryRemoteArray: [('child:1', 3)]),
+      ], [
+        versions
+      ]);
+      // thing:2 is only ahead by own writes the server's edges do not show
+      // yet.
+      expect(sel.needed(s, 'a'), [('thing:1', 127)]);
+      expect(sel.neededChildren(s, 'a'), [('child:1', 3)]);
+      // Fetched, it is held in the new count and asked for no more.
+      expect(sel.needed(r.setVersions([('thing:1', 127)])(s), 'a'), isEmpty);
+      // One view republished, the other not yet: both would be fetched over
+      // each other forever.
+      final mixed = buildState([
+        e('a', lifecycle: live, remoteArray: [('thing:1', 127)]),
+        e('b', lifecycle: live, remoteArray: [('thing:1', 1344472)]),
+      ], [
+        versions
+      ]);
+      expect(sel.planFetch(mixed).chunks, isEmpty);
+    });
+
     test('planFetch puts the smallest need first, whatever registered first',
         () {
       final s = buildState([

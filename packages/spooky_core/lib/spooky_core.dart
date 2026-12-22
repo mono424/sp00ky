@@ -45,7 +45,9 @@ export 'src/modules/relationships.dart' show SchemaRelationship;
 export 'src/modules/channel/channel.dart'
     show
         ChannelsConfig,
+        ChannelPredictRule,
         ChannelShareConfig,
+        SharedWrite,
         ChannelShareRule,
         ChannelRelayConfig,
         ChannelState,

@@ -269,6 +269,128 @@ describe('landChunk', () => {
     expect(ingest.records[0].record).toStrictEqual({ id: rid, title: 't', note: 'n', _00_extra: 1, _00_rv: 4 });
   });
 
+  const queued = (id: string, data: Record<string, unknown>) => ({
+    id: new RecordId('_00_pending_mutations', id),
+    recordId: 'broadcast:x',
+    tableName: 'broadcast',
+    mutationType: 'update',
+    data,
+  });
+  const item = (id: string, over = {}) =>
+    buildOutboxItem({ id: `_00_pending_mutations:${id}`, type: 'update', recordId: 'broadcast:x', table: 'broadcast', ...over });
+
+  it('keeps the own updates still queued for the row over the body of the server, the last one winning', async () => {
+    const rid = new RecordId('broadcast', 'x');
+    const state = buildState(
+      [],
+      R.outboxReplace([item('1'), item('2'), item('0', { status: 'acked', ackedAt: 1 }), item('9', { recordId: 'broadcast:other' })])
+    );
+    const out = await runPure(landChunk(typed, ['broadcast:x'], [{ id: rid, title: 'server', note: 'server' }], new Map([['broadcast:x', 4]]), state, 3), {
+      state,
+      handlers: {
+        // Read back in any order; only the queued ones of this row are asked for.
+        'local.query': (e: any) => {
+          expect(e.vars.ids.map((i: RecordId) => i.id)).toEqual(['1', '2']);
+          return [[queued('2', { title: 'second' }), queued('1', { title: 'first', owner: 'user:me' })]];
+        },
+        'local.execute': () => undefined,
+        'ssp.ingest': () => undefined,
+      },
+    });
+    const execs = out.log.filter((e) => e.kind === 'local.execute') as any[];
+    expect(execs).toHaveLength(1);
+    expect(execs[0].vars.content0).toMatchObject({ title: 'second', note: 'server', _00_rv: 4 });
+    const ingest = out.log.find((e) => e.kind === 'ssp.ingest') as any;
+    expect(ingest.records[0].record).toMatchObject({ title: 'second', note: 'server', owner: new RecordId('user', 'me'), _00_rv: 4 });
+    expect(out.state.versions.get('broadcast:x')).toBe(4);
+  });
+
+  it('puts an update made while the body landed back over it, and a debounced one', async () => {
+    const rid = new RecordId('broadcast', 'x');
+    const out = await runPure(landChunk(typed, ['broadcast:x'], [{ id: rid, title: 'server', note: 'server' }], new Map([['broadcast:x', 4]]), buildState(), 3), {
+      state: buildState(),
+      handlers: {
+        'local.query': () => [[queued('1', { title: 'typed' })]],
+        'local.execute': (_e, ctx) => {
+          if (ctx.state.outbox.length > 0) return;
+          ctx.state = R.compose(
+            R.outboxReplace([item('1')]),
+            R.mergePendingWrite({ key: 'k', table: 'broadcast', recordId: 'broadcast:x', data: { note: 'typing' }, before: null, firstAt: 1, mirrorId: null })
+          )(ctx.state);
+        },
+        'ssp.ingest': () => undefined,
+      },
+    });
+    const execs = out.log.filter((e) => e.kind === 'local.execute') as any[];
+    expect(execs).toHaveLength(2);
+    expect(execs[1].vars.content0).toStrictEqual({ title: 'typed', note: 'typing' });
+    const ingest = out.log.find((e) => e.kind === 'ssp.ingest') as any;
+    expect(ingest.records[0].record).toMatchObject({ title: 'typed', note: 'typing', _00_rv: 4 });
+  });
+
+  it('lands the body as it came when the own writes cannot be read, or are of no use', async () => {
+    const land = async (table: string, answer: () => unknown) => {
+      const id = `${table}:x`;
+      const state = buildState([], R.outboxReplace([item('1', { recordId: id, table })]));
+      const out = await runPure(landChunk(typed, [id], [{ id: new RecordId(table, 'x'), title: 'server' }], new Map([[id, 4]]), state, 3), {
+        state,
+        handlers: { 'local.query': answer, 'local.execute': () => undefined, 'ssp.ingest': () => undefined },
+      });
+      const execs = out.log.filter((e) => e.kind === 'local.execute') as any[];
+      expect(execs).toHaveLength(1);
+      return { title: execs[0].vars.content0.title, warned: out.emitted.filter((e) => e.type === 'log').map((e: any) => e.message) };
+    };
+    const unread = ['queued writes not read; a landed body may show without them'];
+    expect(
+      await land('broadcast', () => {
+        throw new Error('store closed');
+      })
+    ).toEqual({ title: 'server', warned: unread });
+    // Pushed and deleted meanwhile, or not a row this client can read.
+    expect(await land('broadcast', () => [])).toEqual({ title: 'server', warned: [] });
+    expect(await land('broadcast', () => [[{ id: new RecordId('_00_pending_mutations', '1') }]])).toEqual({ title: 'server', warned: [] });
+    // A table the schema does not know: the data goes over it as stored.
+    expect(await land('other', () => [[{ ...queued('1', { title: 'mine' }), recordId: 'other:x', tableName: 'other' }]])).toEqual({ title: 'mine', warned: [] });
+  });
+
+  it('says so when a write made while the body landed cannot be put back', async () => {
+    const rid = new RecordId('broadcast', 'x');
+    let writes = 0;
+    const out = await runPure(landChunk(typed, ['broadcast:x'], [{ id: rid, title: 'server' }], new Map([['broadcast:x', 4]]), buildState(), 3), {
+      state: buildState(),
+      handlers: {
+        'local.query': () => [[queued('1', { title: 'typed' })]],
+        'local.execute': (_e, ctx) => {
+          if (++writes > 1) throw new Error('store closed');
+          ctx.state = R.outboxReplace([item('1')])(ctx.state);
+        },
+        'ssp.ingest': () => undefined,
+      },
+    });
+    expect(out.emitted.filter((e) => e.type === 'log').map((e: any) => e.message)).toEqual(['own write not put back over a landed body']);
+    // What shows has the write all the same.
+    const ingest = out.log.find((e) => e.kind === 'ssp.ingest') as any;
+    expect(ingest.records[0].record).toMatchObject({ title: 'typed', _00_rv: 4 });
+  });
+
+  it('a body from before an own write the server has acknowledged since does not land over it', async () => {
+    const rid = new RecordId('broadcast', 'x');
+    const land = async (held: number, ackedAs: number | undefined, version: number) => {
+      const state = buildState([], R.compose(R.outboxReplace([item('1', { status: 'acked', ackedAt: 1, ackedAs })]), R.setVersions([['broadcast:x', held]])));
+      const out = await runPure(landChunk(typed, ['broadcast:x'], [{ id: rid, title: 'server' }], new Map([['broadcast:x', version]]), state, 3), {
+        state,
+        handlers: { 'local.execute': () => undefined, 'ssp.ingest': () => undefined },
+      });
+      return { written: out.log.filter((e) => e.kind === 'local.execute').length, held: out.state.versions.get('broadcast:x') };
+    };
+    expect(await land(6, 6, 5)).toEqual({ written: 0, held: 6 });
+    // The body has the write, or nothing says which version the write got.
+    expect(await land(6, 6, 6)).toEqual({ written: 1, held: 6 });
+    expect(await land(6, undefined, 5)).toEqual({ written: 1, held: 5 });
+    // The server counts from somewhere else: the plan would ask again forever.
+    expect(await land(5000, 4000, 5)).toEqual({ written: 1, held: 5 });
+  });
+
   it('names nothing for a table without a schema', async () => {
     const out = await runPure(landChunk(typed, ['other:1'], [{ id: new RecordId('other', '1'), z: 1 }], new Map([['other:1', 1]]), buildState(), 0), {
       handlers: { 'local.execute': () => undefined, 'ssp.ingest': () => undefined },

@@ -199,12 +199,13 @@ function memoryNet() {
 const share: ChannelsConfig = { share: { tables: { note: true, tag: true, call: true } } };
 
 /** One device: a manager signed in as `user`, its local rows, and a way to subscribe. */
-function device(user: string, transport: ChannelTransportFactory, config: ChannelsConfig = share, held: Row[] = []) {
+function device(user: string, transport: ChannelTransportFactory, config: ChannelsConfig = share, held: Row[] = [], now?: () => number) {
   const store = new Map<string, Row>(held.map((r) => [String(r.id), r]));
   const calls: string[] = [];
   const m = new ChannelManager(schema, {
     transport,
     config,
+    now,
     rows: {
       create: async (_t, id, row) => {
         calls.push(`create ${id}`);
@@ -385,6 +386,302 @@ describe('ChannelManager: sharing with the own devices', () => {
     await flush();
     expect(mine.last()[0].view_id).toBe('v');
     expect(theirs.last()[0].view_id).toBe('v');
+  });
+});
+
+describe('ChannelManager: the word of an own device', () => {
+  const pair = (config: ChannelsConfig, rows: Row[] = [note('1')], now?: () => number) => {
+    const net = memoryNet();
+    const phone = device('user:a', net.factory, config, rows, now);
+    const laptop = device('user:a', net.factory, config, rows, now);
+    return { net, phone, laptop };
+  };
+
+  it('stands for share.confirmTimeoutMs, longer than that of another user', async () => {
+    vi.useFakeTimers();
+    try {
+      const { phone, laptop } = pair(share, [note('1')], () => Date.now());
+      const view = laptop.show();
+      await flush();
+      phone.m.local('note', 'note:1', { title: 'slow upload' }, null);
+      await flush();
+      vi.advanceTimersByTime(15_000);
+      expect(view.last()[0].title).toBe('slow upload');
+      vi.advanceTimersByTime(7_000);
+      expect(view.last()[0].title).toBe('t');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('shows what the server will make of a write where the app says so, and takes that as confirmed', async () => {
+    const config: ChannelsConfig = {
+      share: { tables: { note: true }, predict: { note: (patch, row) => ({ ...patch, title: `${row?.folder ?? '-'}/${patch.title}` }) } },
+    };
+    const { net, phone, laptop } = pair(config);
+    const seen: Row[][] = [];
+    const tap = laptop.m.tap((rows) => seen.push(rows));
+    tap.feed([note('1')]);
+    await flush();
+    phone.m.local('note', 'note:1', { title: 'x' }, null);
+    await flush();
+    expect(seen.at(-1)![0].title).toBe('a/x');
+    tap.feed([note('1', { title: 'a/x' })]);
+    // Confirmed: the next synced value shows, whoever wrote it.
+    tap.feed([note('1', { title: 'by somebody else' })]);
+    expect(seen.at(-1)![0].title).toBe('by somebody else');
+    phone.m.localCreate('note', 'note:2', { folder: 'a', title: 'new' });
+    await flush();
+    expect(net.ops().at(-1)!.message.patch).toEqual({ folder: 'a', title: '-/new' });
+    // A rule that throws sends the write as it is.
+    const bad = pair({ share: { tables: { note: true }, predict: { note: () => { throw new Error('boom'); } } } });
+    const view = bad.laptop.show();
+    await flush();
+    bad.phone.m.local('note', 'note:1', { title: 'plain' }, null);
+    await flush();
+    expect(view.last()[0].title).toBe('plain');
+  });
+
+  it('replaces a predicted value with the next own write of the field it came from', async () => {
+    vi.useFakeTimers();
+    try {
+      // The server moves a new draft text into `title`.
+      const predict = { note: (patch: Readonly<Row>) => ('folder' in patch ? { title: `made of ${patch.folder}` } : { ...patch }) };
+      const { phone, laptop } = pair({ share: { tables: { note: true }, predict } }, [note('1')], () => Date.now());
+      const view = laptop.show();
+      await flush();
+      vi.advanceTimersByTime(1);
+      phone.m.local('note', 'note:1', { folder: 'phone' }, null);
+      await flush();
+      expect(view.last()[0].title).toBe('made of phone');
+      vi.advanceTimersByTime(1);
+      laptop.m.local('note', 'note:1', { folder: 'laptop' }, null);
+      expect(view.last()[0].title).toBe('made of laptop');
+      // A write of the phone made before that changes nothing any more.
+      laptop.m.receive({ user: 'user:a', peer: 'x' }, { t: 'op', table: 'note', id: 'note:1', patch: { title: 'late' }, hlc: [Date.now() - 1, 5, 'x'] });
+      await flush();
+      expect(view.last()[0].title).toBe('made of laptop');
+      // Where the server made something else of it, that shows in a moment.
+      vi.advanceTimersByTime(6500);
+      expect(view.last()[0].title).toBe('t');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('sends a write that moves the row into what the other device shows only on the server, and as it is where the rule has no answer', async () => {
+    const byTitle = (patch: Readonly<Row>) => (patch.title === 'nothing' ? (undefined as unknown as Row) : { ...patch, folder: String(patch.title) });
+    const { net, phone, laptop } = pair({ share: { tables: { note: true }, predict: { note: byTitle } } });
+    laptop.show(inFolder('b'));
+    phone.show();
+    await flush();
+    phone.m.local('note', 'note:1', { title: 'c' }, null);
+    await flush();
+    expect(net.ops()).toEqual([]);
+    phone.m.local('note', 'note:1', { title: 'b' }, null);
+    await flush();
+    expect(net.ops().map((s) => s.message.patch)).toEqual([{ title: 'b', folder: 'b' }]);
+    expect(() => phone.m.localCreate('note', 'note:2', { folder: 'b', title: 'nothing' })).not.toThrow();
+    await flush();
+    expect(net.ops().at(-1)!.message.patch).toEqual({ folder: 'b', title: 'nothing' });
+  });
+
+  it('does not show the way out again after a switch there and back', async () => {
+    const { phone, laptop } = pair(share);
+    const seen: string[] = [];
+    const tap = laptop.m.tap((rows) => seen.push(String(rows[0].title)));
+    tap.feed([note('1')]);
+    await flush();
+    for (const title of ['away', 't', 'away', 't']) phone.m.local('note', 'note:1', { title }, null);
+    await flush();
+    seen.length = 0;
+    // The server gets to them one after the other.
+    for (const title of ['away', 't', 'away', 't']) tap.feed([note('1', { title })]);
+    expect(seen).toEqual(['t', 't', 't', 't']);
+    tap.feed([note('1', { title: 'later' })]);
+    expect(seen.at(-1)).toBe('later');
+  });
+
+  it('is done as well when the synced row skips a value on the way', async () => {
+    const { phone, laptop } = pair(share);
+    const seen: string[] = [];
+    const tap = laptop.m.tap((rows) => seen.push(String(rows[0].title)));
+    tap.feed([note('1')]);
+    await flush();
+    for (const title of ['1', '2', '3']) phone.m.local('note', 'note:1', { title }, null);
+    await flush();
+    tap.feed([note('1', { title: '1' })]);
+    tap.feed([note('1', { title: '3' })]);
+    tap.feed([note('1', { title: 'later' })]);
+    expect(seen.at(-1)).toBe('later');
+    // A write that came through the server first leaves nothing behind.
+    tap.feed([note('1', { title: 'quick' })]);
+    phone.m.local('note', 'note:1', { title: 'quick' }, null);
+    await flush();
+    tap.feed([note('1', { title: 'next' })]);
+    expect(seen.at(-1)).toBe('next');
+  });
+});
+
+describe('ChannelManager: writes of two devices to one field', () => {
+  const pair = (now?: () => number) => {
+    const net = memoryNet();
+    const phone = device('user:a', net.factory, share, [note('1')], now);
+    const laptop = device('user:a', net.factory, share, [note('1')], now);
+    return { phone, laptop };
+  };
+
+  it('never shows what lay under the value of the other device when this one writes next', async () => {
+    const { phone, laptop } = pair();
+    const seen: string[] = [];
+    const tap = laptop.m.tap((rows) => seen.push(String(rows[0].title)));
+    tap.feed([note('1')]);
+    await flush();
+    for (const title of ['1', '2']) phone.m.local('note', 'note:1', { title }, null);
+    await flush();
+    // The server is at the first one by now, the screen at the second.
+    tap.feed([note('1', { title: '1' })]);
+    expect(seen.at(-1)).toBe('2');
+    seen.length = 0;
+    // A write goes to the peers before it is in the store.
+    laptop.m.local('note', 'note:1', { title: '3' }, null);
+    await flush();
+    tap.feed([note('1', { title: '3' })]);
+    expect(new Set(seen)).toEqual(new Set(['3']));
+    // From here on the store has the word again.
+    tap.feed([note('1', { title: 'later' })]);
+    expect(seen.at(-1)).toBe('later');
+  });
+
+  it('lets go of an own value the store never shows', async () => {
+    vi.useFakeTimers();
+    try {
+      const { phone, laptop } = pair(() => Date.now());
+      const view = laptop.show();
+      await flush();
+      phone.m.local('note', 'note:1', { title: 'phone' }, null);
+      await flush();
+      laptop.m.local('note', 'note:1', { title: 'refused' }, null);
+      expect(view.last()[0].title).toBe('refused');
+      vi.advanceTimersByTime(4000);
+      expect(view.last()[0].title).toBe('t');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('lets go of a value of the other device the server has passed by, long before its time is up', async () => {
+    vi.useFakeTimers();
+    try {
+      const { phone, laptop } = pair(() => Date.now());
+      const seen: string[] = [];
+      const tap = laptop.m.tap((rows) => seen.push(String(rows[0].title)));
+      const say = async (who: typeof phone, title: string) => {
+        vi.advanceTimersByTime(1);
+        who.m.local('note', 'note:1', { title }, null);
+        await flush();
+      };
+      tap.feed([note('1')]);
+      await flush();
+      // This device writes first, the phone second: the phone's value shows,
+      // also while the own one lands in the store.
+      await say(laptop, 'laptop');
+      await say(phone, 'phone');
+      tap.feed([note('1', { title: 'laptop' })]);
+      vi.advanceTimersByTime(12_000);
+      expect(seen.at(-1)).toBe('phone');
+      // The own write was stuck behind an upload and got to the server last.
+      laptop.m.settled('note:1');
+      vi.advanceTimersByTime(4000);
+      expect(seen.at(-1)).toBe('phone');
+      vi.advanceTimersByTime(2100);
+      expect(seen.at(-1)).toBe('laptop');
+
+      // A third writer: the synced row never shows the phone's value.
+      await say(phone, 'phone 2');
+      tap.feed([note('1', { title: 'somebody' })]);
+      expect(seen.at(-1)).toBe('phone 2');
+      vi.advanceTimersByTime(6100);
+      expect(seen.at(-1)).toBe('somebody');
+      // An own write acknowledged long before the phone's says nothing about it.
+      vi.advanceTimersByTime(30_000);
+      await say(phone, 'phone 3');
+      laptop.m.settled('note:1');
+      vi.advanceTimersByTime(10_000);
+      expect(seen.at(-1)).toBe('phone 3');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps showing a value of the other device that takes long to reach the server, when nothing came before the own write', async () => {
+    vi.useFakeTimers();
+    try {
+      const { phone, laptop } = pair(() => Date.now());
+      const view = laptop.show();
+      await flush();
+      laptop.m.local('note', 'note:1', { title: 'laptop' }, null);
+      vi.advanceTimersByTime(1);
+      phone.m.local('note', 'note:1', { title: 'phone' }, null);
+      await flush();
+      vi.advanceTimersByTime(2000);
+      laptop.m.settled('note:1', true);
+      // The phone's upload takes ten seconds more.
+      vi.advanceTimersByTime(10_000);
+      expect(view.last()[0].title).toBe('phone');
+      // A second own write did find another before it: this may have been the phone's.
+      laptop.m.settled('note:1');
+      laptop.m.settled('note:1', true);
+      vi.advanceTimersByTime(4000);
+      expect(view.last()[0].title).toBe('phone');
+      vi.advanceTimersByTime(2100);
+      expect(view.last()[0].title).toBe('t');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps its own value when an earlier one of the other device comes in late', async () => {
+    const { laptop } = pair(() => 1000);
+    const view = laptop.show();
+    await flush();
+    laptop.m.local('note', 'note:1', { title: 'mine' }, null);
+    const late = { t: 'op', table: 'note', id: 'note:1', patch: { title: 'late', folder: 'b' }, hlc: [999, 0, 'x'] };
+    laptop.m.receive({ user: 'user:a', peer: 'x' }, late);
+    await flush();
+    expect(view.last()[0]).toMatchObject({ title: 't', folder: 'b' });
+    laptop.m.receive({ user: 'user:a', peer: 'x' }, { ...late, hlc: [1001, 0, 'x'] });
+    await flush();
+    expect(view.last()[0].title).toBe('late');
+  });
+
+  it('tells of each write another device shared, once it shows', async () => {
+    let clock = 0;
+    const { phone, laptop } = pair(() => ++clock);
+    const view = laptop.show();
+    await flush();
+    const told: unknown[] = [];
+    const stop = laptop.m.subscribeToSharedWrites((w) => told.push([w.id, w.fields, view.last()[0].title]));
+    phone.m.local('note', 'note:1', { title: 'x' }, null);
+    await flush();
+    // The same value as the row has by now is news all the same.
+    laptop.m.local('note', 'note:1', { folder: 'c' }, null);
+    phone.m.local('note', 'note:1', { title: 'x', folder: 'a' }, null);
+    await flush();
+    expect(told).toEqual([
+      ['note:1', ['title'], 'x'],
+      ['note:1', ['title', 'folder'], 'x'],
+    ]);
+    stop();
+    phone.m.local('note', 'note:1', { title: 'y' }, null);
+    await flush();
+    expect(told).toHaveLength(2);
+    // What the phone wrote waits for the server, until this device writes too.
+    const waits = () => ['title', 'folder', 'draft'].filter((f) => laptop.m.awaitsServer('note:1', f));
+    expect(waits()).toEqual(['title', 'folder']);
+    expect(phone.m.awaitsServer('note:1', 'title')).toBe(false);
+    laptop.m.local('note', 'note:1', { title: 'z' }, null);
+    expect(waits()).toEqual(['folder']);
   });
 });
 

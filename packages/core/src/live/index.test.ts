@@ -245,7 +245,7 @@ describe('createLiveFeed', () => {
     expect(await sub.ready).toEqual([r1]);
     expect(sets).toEqual([[r1]]);
     expect(
-      fake.calls.some((c) => c.sql === 'LIVE SELECT * FROM _00_list_ref_user_alice FETCH out')
+      fake.calls.some((c) => c.sql === 'LIVE SELECT * FROM _00_list_ref_user_alice WHERE clientId = <string>session::id() OR clientId IN $sids FETCH out')
     ).toBe(true);
     const hash = sub.key!;
     const inRid = new RecordId('_00_query', hash);
@@ -461,8 +461,8 @@ describe('createLiveFeed', () => {
     await sub.ready;
     expect(onError).toHaveBeenCalledTimes(1);
     expect(fake.calls.filter((c) => c.sql.startsWith('LIVE SELECT')).map((c) => c.sql)).toEqual([
-      'LIVE SELECT * FROM _00_list_ref_user_alice FETCH out',
-      'LIVE SELECT * FROM _00_list_ref_user_alice',
+      'LIVE SELECT * FROM _00_list_ref_user_alice WHERE clientId = <string>session::id() OR clientId IN $sids FETCH out',
+      'LIVE SELECT * FROM _00_list_ref_user_alice WHERE clientId = <string>session::id() OR clientId IN $sids',
     ]);
     const r2 = fake.put(n2, 1);
     fake.emit('CREATE', { in: new RecordId('_00_query', sub.key!), out: n2, version: 1 });

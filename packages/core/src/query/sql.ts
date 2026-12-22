@@ -4,6 +4,7 @@ import type { Vars } from '../kernel/effects';
 import { surql } from '../utils/surql';
 import type { SealedQuery } from '../utils/surql';
 import { ANON_LIST_REF_TABLE } from '../modules/ref-tables';
+import { UNKNOWN_SOCKET } from './session-ids';
 
 /** Every SurrealQL statement the query side sends, as pure builders. */
 
@@ -61,27 +62,35 @@ export const batchSnapshotSelect = (table: string): string =>
  * `inlineBodies` adds `FETCH out`, which resolves the edge's target into the
  * notification so the body arrives with the doorbell.
  *
- * On the anon table it is filtered to this client's own edges. Every
- * signed-out session shares that table, so unfiltered each one received (and
- * the server fetched a body for) every anonymous edge change of every other
- * session, and the client then dropped all but its own. An edge carries the
- * `session::id()` of whichever socket last registered its view, which is a
- * socket of this client but not necessarily the current one: a view stays
- * registered across a reconnect, and a reload keeps its salt and its views,
- * so their older edges still name an earlier socket. `sessionIds` are those
- * earlier sockets. The current one is matched by `session::id()` itself,
- * which SurrealDB evaluates in the subscriber's own session, so the filter
- * holds before the client has learned its new id.
+ * It is filtered to this client's own edges. Unfiltered, a session receives
+ * (and the server fetches a body for) every edge change of every session on
+ * the table, and the client then drops all but its own. On the anon table that
+ * is every signed-out visitor. On a user's table it is their other devices and
+ * tabs, and every page closed without a goodbye until its views expire: a
+ * 700 KB row shown by 12 such views came down 12 times per edit, to each
+ * device, 5 s on a good line with everything else behind it.
+ *
+ * An edge carries the `session::id()` of whichever socket last registered its
+ * view, which is a socket of this client but not necessarily the current one:
+ * a view stays registered across a reconnect, and a reload keeps its salt and
+ * its views, so their older edges still name an earlier socket. `sessionIds`
+ * are those earlier sockets. The current one is matched by `session::id()`
+ * itself, which SurrealDB evaluates in the subscriber's own session, so the
+ * filter holds before the client has learned its new id.
+ *
+ * Where one of them is not known (`UNKNOWN_SOCKET`), a user's table is heard
+ * unfiltered rather than not at all: too much of it is slow, too little is a
+ * row that no longer changes until the next poll. The anon table never is.
  *
  * The cast is load-bearing: `session::id()` is a uuid, `clientId` a string,
- * and without it nothing matches. Per-user tables need no filter.
+ * and without it nothing matches.
  */
 export function listRefLive(
   table: string,
   opts: { inlineBodies: boolean; sessionIds: ReadonlyArray<string> }
-): { sql: string; vars?: Vars } {
+): { sql: string; vars: Vars } {
   const join = opts.inlineBodies ? ' FETCH out' : '';
-  if (table !== ANON_LIST_REF_TABLE) return { sql: `LIVE SELECT * FROM ${table}${join}` };
+  if (table !== ANON_LIST_REF_TABLE && opts.sessionIds.includes(UNKNOWN_SOCKET)) return { sql: `LIVE SELECT * FROM ${table}${join}`, vars: {} };
   return {
     sql: `LIVE SELECT * FROM ${table} WHERE clientId = <string>session::id() OR clientId IN $sids${join}`,
     vars: { sids: [...opts.sessionIds] },

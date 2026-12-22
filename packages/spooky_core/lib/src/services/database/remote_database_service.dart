@@ -3,6 +3,7 @@ import 'dart:collection';
 import 'dart:math' as math;
 
 import '../../kernel/effects.dart' show StatementResult;
+import '../../query/session_ids.dart';
 import '../../surreal/remote_client.dart';
 import '../../types.dart';
 import '../../utils/surql.dart';
@@ -89,23 +90,18 @@ class RemoteDatabaseService {
   ///
   /// Each supervisor reconnect is a new session. A view registered before it
   /// stays registered, so its edges keep naming the socket that registered
-  /// them, and the anonymous LIVE filters on these ids (see `listRefLive`).
-  /// Capped: the SSP restamps an edge whenever its row changes, so an id that
-  /// falls off costs at most the LIVE removal of a row untouched since, which
-  /// the membership poll still catches.
-  List<String> get sessionIds => List.unmodifiable(_sessionIds);
-  final List<String> _sessionIds = [];
-  static const _maxSessionIds = 16;
+  /// them, and the LIVE filters on these ids (see `listRefLive`).
+  List<String> get sessionIds => _sessions.list;
+  final SessionIds _sessions = SessionIds();
 
   /// Ask the socket that just connected for its session id. Straight to the
   /// client: it needs no identity, so it need not wait for a slot.
   Future<void> _recordSessionId() async {
+    _sessions.opened();
     try {
       final result = await _client.query('RETURN <string>session::id()');
       final sid = result.isEmpty ? null : result.first;
-      if (sid is! String || _sessionIds.contains(sid)) return;
-      _sessionIds.add(sid);
-      if (_sessionIds.length > _maxSessionIds) _sessionIds.removeAt(0);
+      if (sid is String) _sessions.learned(sid);
     } catch (_) {
       // The socket now open is matched by `session::id()` itself.
     }

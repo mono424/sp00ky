@@ -4,7 +4,7 @@ import { fx } from '../kernel/effects';
 import { ACK_GRACE_MS, backoffMs } from '../kernel/constants';
 import { NO_BASE, type ClientState, type OutboxItem } from '../state/client-state';
 import * as R from '../state/reducers';
-import { hasPendingWrite } from '../state/selectors';
+import { hasPendingWrite, isNamedAbove } from '../state/selectors';
 import { classifySyncError } from '../utils/error-classification';
 import type { SagaEnv } from '../query/env';
 import { columnsFor } from '../query/env';
@@ -16,6 +16,7 @@ import {
   deletePendingRow,
   hydrateRowData,
   isClientAckError,
+  isSpliced,
   loadPendingRows,
   moveToFailedTx,
   parsePendingRow,
@@ -29,6 +30,7 @@ import {
   type PendingMutationRow,
   type UpdateProbe,
 } from './rows';
+import { SPLICE_BASE } from './text-splice';
 
 /**
  * Boot / bucket switch / leader takeover: mirror the outbox table into state.
@@ -115,6 +117,8 @@ const isRepeatedLogCreate = (row: { mutationType: string; tableName: string }, e
  * write the server kept.
  */
 export function* drain(env: SagaEnv): Saga<void> {
+  /** Rows whose splice the server refused, for its base (`SPLICE_BASE`) or anything else: they go again whole. */
+  const whole = new Set<string>();
   for (;;) {
     const state = (yield fx.state.read((s) => s)) as ClientState;
     if (state.tabRole === 'follower') return;
@@ -137,7 +141,7 @@ export function* drain(env: SagaEnv): Saga<void> {
 
     const inDoubt = new Set(batch.filter((i) => i.inDoubt).map((i) => i.id));
     const acks = state.userId !== null && !state.clientAcksUnsupported;
-    const req = remoteBatch(rows, inDoubt, acks);
+    const req = remoteBatch(rows, inDoubt, acks, whole);
     let results: StatementResult[];
     try {
       const raw = (yield fx.remote.query(req.sql, req.vars, env.pushTimeoutMs, 'high')) as unknown;
@@ -152,6 +156,13 @@ export function* drain(env: SagaEnv): Saga<void> {
         continue;
       }
       if (classifySyncError(error) === 'application') {
+        // Before anything else the splices are taken out: they are a way to
+        // say the write, not the write.
+        const spliced = rows.filter((_, i) => isSpliced(req, i));
+        if (spliced.length > 0) {
+          for (const row of spliced) whole.add(row.id);
+          continue;
+        }
         // The whole request was rejected before any statement ran: treat the
         // head as rejected, keep the rest for the next round.
         yield* rollback(env, rows[0], { message: error instanceof Error ? error.message : String(error), kind: 'application' });
@@ -188,10 +199,12 @@ export function* drain(env: SagaEnv): Saga<void> {
         } catch (error) {
           yield fx.emit({ type: 'log', level: 'error', message: 'outbox row delete failed after a successful push', data: { id: row.id, error } });
         }
-        yield fx.state.update(R.outboxAck(row.id, now));
-        yield fx.emit({ type: 'mutation:settled', mutationId: row.id, recordId: row.recordId, eventType: row.mutationType });
-        yield fx.emit({ type: 'tabs:broadcast', message: { type: 'mutation-settled', mutationId: row.id, recordId: row.recordId, eventType: row.mutationType } });
         const probe = probes[i];
+        yield fx.state.update(R.outboxAck(row.id, now, probe?.after ?? null));
+        const uncontested = yield* wasUncontested(row, probe, inDoubt.has(row.id));
+        const outcome = { mutationId: row.id, recordId: row.recordId, eventType: row.mutationType, ...(uncontested ? { uncontested } : {}) };
+        yield fx.emit({ type: 'mutation:settled', ...outcome });
+        yield fx.emit({ type: 'tabs:broadcast', message: { type: 'mutation-settled', ...outcome } });
         if (probe) {
           if (yield* settleUpdateVersion(row, probe, inDoubt.has(row.id))) refetch = true;
         } else {
@@ -206,6 +219,12 @@ export function* drain(env: SagaEnv): Saga<void> {
       // An earlier statement in this batch was rejected (or was a repeated
       // log row), so this one never ran: the next round sends it again.
       if (err.includes(BATCH_SKIPPED)) break;
+      // The server holds another text than this edit was made on. Nothing of
+      // the row ran, and the next round sends it whole.
+      if (err.includes(SPLICE_BASE) && !whole.has(row.id)) {
+        whole.add(row.id);
+        break;
+      }
       // The server has no `_00_client`: nothing of this row ran, and the next
       // round sends it again without acks.
       if (acks && isClientAckError(err)) {
@@ -214,6 +233,12 @@ export function* drain(env: SagaEnv): Saga<void> {
       }
       if (classifySyncError(new Error(err)) === 'network') {
         cutAt = i;
+        break;
+      }
+      // Refused for a reason that may lie in the splice alone (a limit, a
+      // function the server was told not to run): the whole text decides.
+      if (isSpliced(req, i)) {
+        whole.add(row.id);
         break;
       }
       yield* rollback(env, row, { message: err, kind: 'application' });
@@ -242,6 +267,22 @@ function* acksUnsupported(message: string): Saga<void> {
   });
 }
 
+/** The version an UPDATE was built on, as {@link settleUpdateVersion} explains it. */
+const baseOf = (row: PendingMutationRow, known: number | undefined): number | undefined => {
+  const stored = row.beforeRecord?._00_rv;
+  return known ?? (Number.isInteger(stored) ? (stored as number) : undefined);
+};
+
+/**
+ * Whether the server is known to have built an acknowledged UPDATE on the very
+ * version it was made on: nobody else's write of the row came in between, so
+ * one that was made before it is still on its way.
+ */
+function* wasUncontested(row: PendingMutationRow, probe: UpdateProbe | null | undefined, inDoubt: boolean): Saga<boolean> {
+  if (!probe || inDoubt || probe.exists === false || probe.before === null) return false;
+  return baseOf(row, (yield fx.state.read((s) => s.updateBases.get(row.recordId))) as number | undefined) === probe.before;
+}
+
 /**
  * Settle what the client holds for a row after the server acknowledged an
  * UPDATE of it, from what the UPDATE read in its transaction (see
@@ -264,6 +305,10 @@ function* acksUnsupported(message: string): Saga<void> {
  *   wrote in between. The local body is not the server's at any version:
  *   reset as above, and fetch. A later write of the row, built on 0, lands
  *   here again until a fetch has brought the server's body.
+ * - A body newer than the write landed under it before this answer came
+ *   (`held > after`): the write was put over that body (`landChunk`) although
+ *   the server has it the other way round. The held version comes down to
+ *   `after`, and a fetch is due where membership names a higher one.
  * - The server built on `base`: the local body is the server's at `after`.
  *   Once no other write of the row is pending, the held version and the
  *   row's `_00_rv` come down to `after` where the client guessed higher: an
@@ -296,20 +341,27 @@ function* settleUpdateVersion(row: PendingMutationRow, probe: UpdateProbe, inDou
     yield setBase(NO_BASE);
     return false;
   }
-  const stored = row.beforeRecord?._00_rv;
-  const base = known ?? (Number.isInteger(stored) ? (stored as number) : undefined);
+  const base = baseOf(row, known);
   yield setBase(after);
   if (base !== undefined && base !== before) {
     yield* dropGuess(id);
     return true;
   }
-  if (base === undefined || pending) return false;
-  const localRv = yield* readLocalRv(id);
+  // While another write is pending, that one's answer settles it.
+  if (pending) return false;
   const [held, role] = (yield fx.state.read((s) => [s.versions.get(id), s.tabRole])) as [number | undefined, ClientState['tabRole']];
+  const over = held !== undefined && held > after;
+  if (base === undefined) {
+    if (over) yield* dropGuess(id);
+    return over;
+  }
+  const localRv = yield* readLocalRv(id);
   if (localRv !== null && localRv > after) yield* setLocalRv(id, after);
-  if (held !== undefined && held > after) yield fx.state.update(R.setVersions([[id, after]]));
+  if (over) yield fx.state.update(R.setVersions([[id, after]]));
   if (role === 'leader') yield fx.emit({ type: 'tabs:broadcast', message: { type: 'version-settled', recordId: id, version: after } });
-  return false;
+  // Only a guess that was too high, or a newer body under the write? The
+  // membership of that body is known already and will not say it again.
+  return over && ((yield fx.state.read((s) => isNamedAbove(s, id, after))) as boolean);
 }
 
 /**

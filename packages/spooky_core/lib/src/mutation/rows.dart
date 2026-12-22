@@ -7,6 +7,7 @@ import '../types.dart';
 import '../utils/parser.dart';
 import '../utils/record_id_utils.dart';
 import 'mutation_id.dart' show mutationOwnerClientId, pendingTable;
+import 'text_splice.dart';
 
 const String failedTable = '_00_failed_mutations';
 const int pendingRowVersion = 2;
@@ -398,7 +399,7 @@ List<String>? _matchFields(
 /// Row [i]'s statement as its body and the value its block answers (see
 /// [remoteBatch]): `true`, or an UPDATE's [UpdateProbe].
 ({String body, String value}) _remoteStatement(List<PendingMutationRow> rows,
-    int i, Map<String, dynamic> vars, Set<String> inDoubt) {
+    int i, Map<String, dynamic> vars, Set<String> inDoubt, Set<String> whole) {
   const done = 'true';
   final row = rows[i];
   vars['id$i'] = parseRecordIdString(row.recordId);
@@ -425,7 +426,7 @@ List<String>? _matchFields(
         value: done,
       );
     case MutationEventType.update:
-      vars['data$i'] = row.data ?? const <String, dynamic>{};
+      final (:checks, :patch) = _updatePatch(row, i, vars, whole);
       // The ledger version on either side of the write, and whether the row
       // is there after it, read in its transaction: see [UpdateProbe].
       // Guarded, as a database without the `_00_version` table throws on
@@ -435,13 +436,51 @@ List<String>? _matchFields(
       return (
         body: "LET \$vk = type::record('_00_version', [\$id$i]); "
             'LET \$vb = $version; '
-            'UPDATE \$id$i MERGE \$data$i RETURN NONE',
+            '${checks}UPDATE \$id$i MERGE $patch RETURN NONE',
         value: '{ ok: true, vb: \$vb, va: $version, '
             'ex: record::exists(\$id$i) }',
       );
     case MutationEventType.delete:
       return (body: 'DELETE \$id$i', value: done);
   }
+}
+
+/// What the UPDATE of row [i] merges: its data as it is, except for a long
+/// text that differs from the one the write was made on in one stretch only.
+/// That goes as the stretch ([spliceOf]), and the server builds the text from
+/// the one it holds, once `checks` made sure that it is the same one. Not for
+/// a row named in [whole]: its splice was refused before.
+({String checks, String patch}) _updatePatch(PendingMutationRow row, int i,
+    Map<String, dynamic> vars, Set<String> whole) {
+  final before = whole.contains(row.id) ? null : row.beforeRecord;
+  final data = <String, dynamic>{};
+  final fields = <String>[];
+  final checks = StringBuffer();
+  for (final MapEntry(:key, :value)
+      in (row.data ?? const <String, dynamic>{}).entries) {
+    final splice = before == null ? null : spliceOf(before[key], value);
+    if (splice == null) {
+      data[key] = value;
+      fields.add('$key: \$data$i.$key');
+      continue;
+    }
+    vars['s${i}_$key'] = splice.toJson();
+    final s = '\$s${i}_$key';
+    final was = '\$was_$key';
+    // The field is read once, it is long. A row that is gone, or a field the
+    // user may not read, has none.
+    checks.write('LET $was = \$id$i.$key; '
+        'IF $was = NONE OR $was = NULL { THROW "$spliceBase" }; '
+        'IF string::len($was) != $s.length OR '
+        'crypto::joaat($was) != $s.hash { THROW "$spliceBase" }; ');
+    fields.add('$key: string::concat(string::slice($was, 0, $s.head), '
+        '$s.text, string::slice($was, $s.tail))');
+  }
+  vars['data$i'] = data;
+  return (
+    checks: '$checks',
+    patch: checks.isEmpty ? '\$data$i' : '{ ${fields.join(', ')} }',
+  );
 }
 
 /// A number read from a store or server value as an int, or null.
@@ -539,18 +578,25 @@ List<UpdateProbe?> updateProbes(List<StatementResult> results, int rows) {
 /// (see [_matchFields]) and is a no-op when it is its own, and an in-doubt
 /// UPDATE or DELETE runs again.
 ///
+/// An UPDATE of a long text that changed in one stretch carries that stretch
+/// alone, and throws [spliceBase] before it writes when the server's text is
+/// not the one the edit was made on (see `text_splice.dart`). Such a row goes
+/// again with the whole text: its mutation id in [whole]. So does one whose
+/// splice failed any other way ([isSpliced]).
+///
 /// The last statement answers every row's block value: `true`, an UPDATE's
 /// [UpdateProbe], or NONE for a row that did not run.
 ({String sql, Map<String, dynamic> vars}) remoteBatch(
     List<PendingMutationRow> rows,
     {Set<String> inDoubt = const {},
-    bool acks = false}) {
+    bool acks = false,
+    Set<String> whole = const {}}) {
   final vars = <String, dynamic>{};
   final stmts = <String>[];
   for (var i = 0; i < rows.length; i++) {
     final guard =
         i == 0 ? '' : 'IF !\$ok${i - 1} { THROW "$batchSkipped" }; ';
-    final (:body, :value) = _remoteStatement(rows, i, vars, inDoubt);
+    final (:body, :value) = _remoteStatement(rows, i, vars, inDoubt, whole);
     final row = rows[i];
     final client = acks ? mutationOwnerClientId(row.id) : null;
     final String statement;
@@ -588,6 +634,11 @@ List<UpdateProbe?> updateProbes(List<StatementResult> results, int rows) {
   stmts.add('RETURN [${oks.join(', ')}]');
   return (sql: stmts.join(';\n'), vars: vars);
 }
+
+/// Whether row [i] of a [remoteBatch] went out with a splice in place of a
+/// whole text, going by the batch's [vars].
+bool isSpliced(Map<String, dynamic> vars, int i) =>
+    vars.keys.any((key) => key.startsWith('s${i}_'));
 
 /// The server row naming the last mutation applied for the client that minted
 /// row [i] (`$c<i>`, the client id its mutation id carries), of the signed-in

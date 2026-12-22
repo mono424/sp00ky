@@ -84,6 +84,8 @@ describe('tabMessage', () => {
     const settled = await runPure(tabMessage(env, { type: 'mutation-settled', mutationId: 'm1', recordId: 'thing:1', eventType: 'create' }), { state: s(), now: 9 });
     expect(settled.state.outbox[0]).toMatchObject({ status: 'acked', ackedAt: 9 });
     expect(settled.emitted).toEqual([{ type: 'mutation:settled', mutationId: 'm1', recordId: 'thing:1', eventType: 'create' }]);
+    const alone = await runPure(tabMessage(env, { type: 'mutation-settled', mutationId: 'm1', recordId: 'thing:1', eventType: 'update', uncontested: true }), { state: s(), now: 9 });
+    expect(alone.emitted).toEqual([{ type: 'mutation:settled', mutationId: 'm1', recordId: 'thing:1', eventType: 'update', uncontested: true }]);
     const rolled = await runPure(tabMessage(env, { type: 'mutation-rolled-back', mutationId: 'm1', recordId: 'thing:1', eventType: 'create', error: 'denied' }), { state: s() });
     expect(rolled.state.outbox).toEqual([]);
     expect(rolled.state.dirty.has('a')).toBe(true);

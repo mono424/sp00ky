@@ -47,6 +47,7 @@ abstract class Sp00kyClient {
       [Map<String, dynamic>? vars]);
   Future<void> preload(String sql, Map<String, dynamic> params,
       {QueryTimeToLive ttl = defaultTtl});
+
   /// A registered query's rows as a broadcast [Stream]. With `@channel` or
   /// shared tables in the schema, channel peers' values are folded in (output
   /// only, never the store).
@@ -140,6 +141,13 @@ abstract class Sp00kyClient {
   void Function() subscribeToPendingMutations(void Function(int) cb);
   void Function() subscribeToFetchActivity(void Function(int) cb);
   void Function() subscribeToUnsyncedRecords(void Function(Set<String>) cb);
+
+  /// Called each time the server acknowledged an UPDATE of this device, with
+  /// the row's id and whether it is known that nobody else's write of the row
+  /// came in between ([MutationSettledEvent.uncontested]).
+  @internal
+  void Function() subscribeToSettledUpdates(
+      void Function(String recordId, bool uncontested) cb);
   void Function() subscribeToSyncHealth(void Function(SyncHealth) cb);
   Stream<SyncHealth> syncHealthStream() => broadcast(subscribeToSyncHealth);
   Future<List<FailedMutationRow>> listFailedMutations();
@@ -234,6 +242,19 @@ abstract class Sp00kyClient {
     return () {};
   }
 
+  /// Called for each update another of this user's devices shared
+  /// (`channels.share`), once it shows here: which row and which fields. For
+  /// an app that keeps an edit of its own on screen until the server has it:
+  /// the other device's is newer, so it lets go of those fields.
+  void Function() subscribeToSharedWrites(void Function(SharedWrite) cb) =>
+      activeChannels?.subscribeToSharedWrites(cb) ?? () {};
+
+  /// Whether [field] of the row [id] (`table:id`) shows what another device
+  /// wrote and the server has yet to confirm. For an app whose next write
+  /// depends on what the server holds, not on what the row shows.
+  bool awaitsServer(String id, String field) =>
+      activeChannels?.awaitsServer(id, field) ?? false;
+
   /// With `channels.share`, take part from the start: the user's other
   /// devices see this one, and hear what it shows, without a channel being
   /// opened first. Both clients call it at the end of `init()`.
@@ -296,6 +317,7 @@ abstract class Sp00kyClient {
   ChannelManager? _channelManager;
   bool _channelUserBound = false;
   void Function()? _channelAuthOff;
+  void Function()? _channelSyncOff;
 
   ChannelManager _buildChannels() {
     final cfg = config.channels;
@@ -363,6 +385,10 @@ abstract class Sp00kyClient {
         return;
       }
       _channelAuthOff = auth.subscribe(channels.setUser);
+      if (channels.sharing) {
+        _channelSyncOff = subscribeToSettledUpdates(
+            (id, uncontested) => channels.settled(id, uncontested: uncontested));
+      }
     }).catchError((Object error) {
       SpookyLogger.root('spooky.channel')
           .warn('channels have no signed-in user: $error');
@@ -419,13 +445,16 @@ abstract class Sp00kyClient {
       String table, String id, ChannelHandle? scope) async {
     final channels = activeChannels;
     // Awaited: the filter is checked against the row, which the delete removes.
-    await channels?.localDelete(table.isEmpty ? _tableOf(id) : table, id, scope);
+    await channels?.localDelete(
+        table.isEmpty ? _tableOf(id) : table, id, scope);
     await deleteRecord(table, id);
   }
 
   void closeModules() {
     _channelAuthOff?.call();
     _channelAuthOff = null;
+    _channelSyncOff?.call();
+    _channelSyncOff = null;
     _channelManager?.close();
     _flags?.closeAll();
     _releases?.closeAll();

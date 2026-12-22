@@ -1,6 +1,7 @@
 import type { Logger } from '../../services/logger/index';
 import type { ChannelTransport, PeerRef, TransportHooks } from './index';
 import { roomSupported, type RoomLink, type RoomLinkFactory, type RoomPeer } from './room';
+import { supersedeKey } from './wide';
 
 /**
  * One link per browser, shared by its tabs.
@@ -147,7 +148,9 @@ export function hubTransport(hooks: TransportHooks, opts: HubOptions): ChannelTr
   const hubSend = (from: string, to: string[], m: unknown): void => {
     const dest: RoomPeer[] = [];
     for (const [b, tabs] of browsers) if (to.some((t) => tabs.has(t))) dest.push(b);
-    if (dest.length > 0) link?.send(dest.length === browsers.size ? null : dest, { h: 'm', from, to, m } satisfies Between);
+    if (dest.length === 0) return;
+    const key = supersedeKey(m);
+    link?.send(dest.length === browsers.size ? null : dest, { h: 'm', from, to, m } satisfies Between, key && `${from} ${to.join(',')} ${key}`);
   };
 
   /** A message of another browser's tab: to this tab, and on to the others it names. */

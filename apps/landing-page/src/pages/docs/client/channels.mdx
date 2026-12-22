@@ -218,7 +218,30 @@ unless you turn it on, and you choose the tables:
 Nothing else changes: `db.create`, `db.update` and `db.delete` are sent as you make them, and the
 other device treats them like any peer's write (see [Write as usual](#3-write-as-usual) and
 [Creates and deletes](#creates-and-deletes)): shown at once, dropped again unless the normal sync
-confirms them within `confirmTimeoutMs`.
+confirms them in time. Your own word stands longer than another user's: `share.confirmTimeoutMs`,
+20 seconds unless you set it, because what takes long is a slow upload and not a stranger. Once the
+server shows it may have moved past such a value (it went on to one no device told of, or an earlier
+write of this device arrived there after somebody else's), the value has the 5 seconds of anybody
+else's left.
+
+A write of any size goes this way. One too big for a frame of the relay (a document kept as JSON) is
+compressed and sent in parts, up to a few megabytes; what is bigger waits for the normal sync. Big
+writes go one after the other, about 25 parts a second: while one waits, a later write of the same
+fields replaces it, and small writes pass it. So a drag that rewrites a big document on every step
+sends as much as the line takes, and always ends on the last state.
+
+### When the server makes something else of the write
+
+An event of your schema may move a value to another field or fill one in. The other device would then
+show the write as you made it, and never see it confirmed. `share.predict` says per table what
+becomes of a write, and the other devices show that:
+
+<CodeBlock code={predictCode} lang="ts" />
+
+The rule gets the fields of the update or create and the row as it was before (`undefined` for a
+create). The write itself goes to the server unchanged. The device that writes asks the rule too:
+where another device's value shows in a field the server is about to fill from this write, the new
+one replaces it.
 
 ### How the devices reach each other
 
@@ -254,6 +277,13 @@ little means that device waits for the normal sync, as it does today.
 least one other browser of yours is in the room, `connecting` or `failed` otherwise, `idle` when
 nothing is shared or nobody is signed in. `subscribeShareState(cb)` calls back on every change.
 
+`subscribeToSharedWrites(cb)` calls back for each update another of your devices shared, once it
+shows here, with `{ table, id, fields }`. You need it only when your app keeps an edit on screen by
+itself, on top of the row: the other device's edit is the newer one, so let go of those fields.
+
+`awaitsServer('note:1', 'title')` says whether that field shows what another device wrote while the
+server has yet to confirm it, for a write that depends on what the server holds by now.
+
 ### Every kind of client
 
 Browsers, Flutter apps and Rust apps of one user sit in the same room and understand each other.
@@ -262,7 +292,8 @@ relay (the direct link is between two browsers). Configure it the same way:
 
 <CodeBlock code={dartShareCode} lang="dart" />
 
-`client.shareState` and the `client.shareStates` stream report the link in Dart. For Rust see
+`client.shareState` and the `client.shareStates` stream report the link in Dart, and
+`client.subscribeToSharedWrites(cb)` and `client.awaitsServer(id, field)` are there too. For Rust see
 [the Rust guide](/docs/guide/rust#your-own-devices).
 
 <Note title="What this does not do">
@@ -409,6 +440,15 @@ export const shareCode = `const db = new SyncedDb({
     },
   },
 });`;
+
+export const predictCode = `share: {
+  tables: { document: true },
+  predict: {
+    // An event moves a big text from \`body_next\` to \`body\`.
+    document: ({ body_next, ...rest }) =>
+      body_next ? { ...rest, body: body_next } : rest,
+  },
+},`;
 
 export const dartShareCode = `final client = Sp00kyClient(Sp00kyConfig(
   // ...

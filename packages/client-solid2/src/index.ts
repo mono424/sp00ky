@@ -94,7 +94,7 @@ export {
 } from '@spooky-sync/core';
 export { useCrdtField } from './lib/use-crdt-field';
 export { useChannel, type UseChannel, type ChannelPeers, type ChannelQueries } from './lib/use-channel';
-export type { ChannelState, ChannelStatus, ChannelOp, ChannelsConfig, Sp00kyChannel } from '@spooky-sync/core';
+export type { ChannelState, ChannelStatus, ChannelOp, ChannelsConfig, SharedWrite, Sp00kyChannel } from '@spooky-sync/core';
 export { useFeatureFlag, type UseFeatureFlag } from './lib/use-feature-flag';
 export {
   useAppRelease,

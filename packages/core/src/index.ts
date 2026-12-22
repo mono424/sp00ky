@@ -14,6 +14,7 @@ export {
   type ChannelShareConfig,
   type ChannelShareRule,
   type ChannelState,
+  type SharedWrite,
   type ChannelStatus,
   type ChannelTransport,
   type ChannelTransportFactory,

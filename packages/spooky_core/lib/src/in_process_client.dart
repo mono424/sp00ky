@@ -696,6 +696,15 @@ class InProcessSp00kyClient extends Sp00kyClient {
         'unsynced:changed', (e) => cb((e as UnsyncedChangedEvent).recordIds));
   }
 
+  @override
+  void Function() subscribeToSettledUpdates(
+          void Function(String recordId, bool uncontested) cb) =>
+      _runtime.on('mutation:settled', (e) {
+        final settled = e as MutationSettledEvent;
+        if (settled.eventType != MutationEventType.update) return;
+        cb(settled.recordId, settled.uncontested);
+      });
+
   /// How many queries are pulling rows right now: what a global spinner reads.
   int get fetchingQueryCount => sel.fetchingQueryCount(_runtime.state);
 

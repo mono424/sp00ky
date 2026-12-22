@@ -1,10 +1,12 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math';
 
 import 'package:fake_async/fake_async.dart';
 import 'package:logging/logging.dart';
 import 'package:spooky_core/src/modules/channel/channel.dart';
 import 'package:spooky_core/src/modules/channel/room.dart';
+import 'package:spooky_core/src/modules/channel/wide.dart';
 import 'package:spooky_core/src/services/logger/logger.dart';
 import 'package:test/test.dart';
 
@@ -58,6 +60,13 @@ const connected = PeerLinkStatus.connected;
 const failed = PeerLinkStatus.failed;
 
 Duration ms(int n) => Duration(milliseconds: n);
+
+/// [n] characters gzip can do little with.
+String noise(int n, [int seed = 1]) {
+  final random = Random(seed);
+  return String.fromCharCodes(
+      [for (var i = 0; i < n; i++) 0x20 + random.nextInt(94)]);
+}
 
 /// A transport that only writes down what it is asked.
 class LogTransport implements ChannelTransport {
@@ -529,6 +538,154 @@ void main() {
       expect(sameUser('user:a', 'user:b'), isFalse);
       expect(sameUser('user:ua', 'user:a'), isFalse);
       expect(sameUser('admin:a', 'user:a'), isFalse);
+    });
+  });
+
+  group('roomLink: a message too big for one frame', () {
+    test('goes compressed, in as many parts as it takes, in order', () {
+      fakeAsync((async) {
+        final relay = FakeRelay();
+        final a = Member(relay, 'ann', 'a');
+        final b = Member(relay, 'ann', 'b');
+        async.flushMicrotasks();
+        // 700 KB of repeating JSON is one frame, 200 KB of noise is several.
+        final scene = {
+          'text': jsonEncode({'layer': 'x', 'y': 'é😀'}) * 24000
+        };
+        final hard = {'text': noise(200000)};
+        a.link.send(null, scene);
+        async.flushMicrotasks();
+        expect(relay.sockets[0].sent.where((f) => f['t'] == 'msg'),
+            hasLength(1));
+        a.link.send(['b'], hard);
+        a.link.send(null, {'n': 3});
+        async.elapse(ms(1000));
+        expect(b.messages, [
+          ['a', scene],
+          ['a', hard],
+          [
+            'a',
+            {'n': 3}
+          ],
+        ]);
+        expect(relay.sockets[0].sent.where((f) => f['t'] == 'msg').length,
+            greaterThan(4));
+        // The socket survived it, on both sides.
+        expect(a.status, [connecting, connected]);
+        expect(b.events, ['up a']);
+      });
+    });
+
+    test(
+        'only the last of the updates that wait for their turn is sent, and '
+        'small messages pass them', () {
+      fakeAsync((async) {
+        final relay = FakeRelay();
+        final a = Member(relay, 'ann', 'a');
+        final b = Member(relay, 'ann', 'b');
+        async.flushMicrotasks();
+        List<Object?> heard() => [for (final m in b.messages) (m[1] as Map)['n']];
+        void big(int n, String? key) => a.link
+            .send(null, {'n': n, 'text': noise(150000, n)}, key: key);
+        // A drag: a big text written over and over, and something small at the
+        // end.
+        for (var n = 1; n <= 20; n++) {
+          big(n, 'scene');
+        }
+        big(100, 'another');
+        a.link.send(null, {'n': 101});
+        async.flushMicrotasks();
+        expect(heard(), [1, 101]);
+        async.elapse(ms(5000));
+        expect(heard(), [1, 101, 20, 100]);
+        // A message that is no update waits like any other, and what follows
+        // it does too.
+        big(199, null);
+        big(200, null);
+        a.link.send(null, {'n': 201});
+        async.flushMicrotasks();
+        expect(heard().skip(4), [199]);
+        async.elapse(ms(1000));
+        expect(heard().skip(4), [199, 200, 201]);
+      });
+    });
+
+    test('is not kept for a socket that is gone', () {
+      fakeAsync((async) {
+        final relay = FakeRelay();
+        final a = Member(relay, 'ann', 'a');
+        final b = Member(relay, 'ann', 'b');
+        async.elapse(ms(1));
+        for (final n in [1, 2]) {
+          a.link.send(null, {'n': n, 'text': noise(150000, n)}, key: 'k$n');
+        }
+        async.flushMicrotasks();
+        relay.sockets[0].drop();
+        async.elapse(ms(5000));
+        expect(a.events, ['up b', 'down b', 'up b']);
+        a.link.send(null, {'n': 3});
+        async.elapse(ms(1000));
+        expect([for (final m in b.messages) (m[1] as Map)['n']], [1, 3]);
+      });
+    });
+
+    test('past every limit is dropped, and the room stays', () {
+      fakeAsync((async) {
+        final relay = FakeRelay();
+        final a = Member(relay, 'ann', 'a');
+        final b = Member(relay, 'ann', 'b');
+        async.flushMicrotasks();
+        a.link.send(null, {'text': noise(1200000)});
+        a.link.send(null, {'n': 2});
+        async.flushMicrotasks();
+        expect(b.messages, [
+          [
+            'a',
+            {'n': 2}
+          ]
+        ]);
+        expect(a.status, [connecting, connected]);
+      });
+    });
+
+    test('with a part missing is forgotten, and so are parts that are none',
+        () {
+      fakeAsync((async) {
+        final relay = FakeRelay();
+        final a = RawMember(relay, token: 't-ann', peer: 'a');
+        final b = Member(relay, 'ann', 'b');
+        async.flushMicrotasks();
+        final whole = {'text': noise(200000)};
+        final parts = packWide(jsonEncode(whole), 'x')!;
+        expect(parts.length, greaterThan(2));
+        void frame(Object? m) => a.send({'m': m});
+        parts.where((p) => p['i'] != 1).forEach(frame);
+        <Map<String, Object>>[
+          {'z': '', 'i': 0, 'n': 1, 'd': ''},
+          {'z': 'y', 'i': 2, 'n': 2, 'd': ''},
+          {'z': 'y', 'i': 0, 'n': 999, 'd': ''},
+          {'z': 'y', 'i': 0, 'n': 1, 'd': 'bm90IGd6aXA='},
+          {'z': 'y', 'i': 0, 'n': 1, 'd': 'not base64'},
+          {'z': 1},
+        ].forEach(frame);
+        frame({'n': 1});
+        async.flushMicrotasks();
+        expect(b.messages, [
+          [
+            'a',
+            {'n': 1}
+          ]
+        ]);
+        // The same message complete afterwards is one.
+        parts.forEach(frame);
+        async.flushMicrotasks();
+        expect(b.messages.last, ['a', whole]);
+      });
+    });
+
+    test('is not unpacked past its limit', () {
+      final bomb = packWide(jsonEncode({'text': 'a' * (17 * 1024 * 1024)}), 'x')!;
+      expect(unpackWide(bomb.map((p) => p['d']).join()), isNull);
     });
   });
 

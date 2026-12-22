@@ -217,6 +217,7 @@ class OutboxItem {
     required this.status,
     required this.ackedAt,
     required this.attempts,
+    this.ackedAs,
     this.inDoubt = false,
   });
 
@@ -226,6 +227,9 @@ class OutboxItem {
   final String table;
   final OutboxStatus status;
   final int? ackedAt;
+
+  /// The version the server gave an UPDATE it acknowledged, where it said so.
+  final int? ackedAs;
   final int attempts;
 
   /// A request carrying this row may have committed without the answer
@@ -238,6 +242,7 @@ class OutboxItem {
   OutboxItem copyWith({
     OutboxStatus? status,
     int? ackedAt,
+    int? ackedAs,
     int? attempts,
     bool? inDoubt,
   }) =>
@@ -248,6 +253,7 @@ class OutboxItem {
         table: table,
         status: status ?? this.status,
         ackedAt: ackedAt ?? this.ackedAt,
+        ackedAs: ackedAs ?? this.ackedAs,
         attempts: attempts ?? this.attempts,
         inDoubt: inDoubt ?? this.inDoubt,
       );

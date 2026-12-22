@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { RecordId } from 'surrealdb';
+import { joaat, SPLICE_BASE } from './text-splice';
 import * as rows from './rows';
 
 const rid = (t: string, i: string) => new RecordId(t, i);
@@ -231,6 +232,41 @@ describe('remoteBatch', () => {
     expect(rows.ACK_REFUSED).toBe('sp00ky: the server refused the _00_client ack');
     expect(rows.isClientAckError(`An error occurred: ${rows.ACK_REFUSED}`)).toBe(true);
     expect(rows.isClientAckError('Database record `thing:1` already exists')).toBe(false);
+  });
+
+  it('an UPDATE of a long text that changed in one stretch carries the stretch and checks what it goes into', () => {
+    const text = 'some "scene" '.repeat(2000);
+    const edited = `${text.slice(0, 5000)}XY${text.slice(5000)}`;
+    const row = (id: string, data: Record<string, unknown>, beforeRecord: Record<string, unknown> | null): rows.PendingMutationRow => ({
+      id,
+      mutationType: 'update',
+      recordId: 'thing:1',
+      tableName: 'thing',
+      data,
+      beforeRecord,
+      createdAt: 0,
+      v: 2,
+    });
+    const edit = row('m1', { text: edited, n: 1 }, { id: 'thing:1', text, n: 0 });
+    const { sql, vars } = rows.remoteBatch([edit]);
+    expect(vars.data0).toEqual({ n: 1 });
+    expect(vars.s0_text).toEqual({ head: 5000, tail: 5000, text: 'XY', length: text.length, hash: joaat(text) });
+    expect(JSON.stringify(vars).length).toBeLessThan(400);
+    const throws = `THROW "${SPLICE_BASE}"`;
+    expect(sql).toContain(
+      `LET $was_text = $id0.text; IF $was_text = NONE OR $was_text = NULL { ${throws} }; ` +
+        `IF string::len($was_text) != $s0_text.length OR crypto::joaat($was_text) != $s0_text.hash { ${throws} }; ` +
+        `UPDATE $id0 MERGE { text: string::concat(string::slice($was_text, 0, $s0_text.head), $s0_text.text, string::slice($was_text, $s0_text.tail)), n: $data0.n } RETURN NONE`
+    );
+    // Refused before, no text to compare with, or too much of it new: whole.
+    for (const batch of [
+      rows.remoteBatch([edit], new Set(), false, new Set(['m1'])),
+      rows.remoteBatch([row('m2', { text: edited, n: 1 }, null)]),
+      rows.remoteBatch([row('m3', { text: edited, n: 1 }, { id: 'thing:1', text: 'z'.repeat(9000), n: 0 })]),
+    ]) {
+      expect(batch.sql).toContain('UPDATE $id0 MERGE $data0 RETURN NONE');
+      expect(batch.vars.data0).toEqual({ text: edited, n: 1 });
+    }
   });
 
   it('updateProbes read the last statement per row', () => {

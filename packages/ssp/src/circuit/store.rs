@@ -474,9 +474,14 @@ impl Collection {
         })
     }
 
-    /// Whether `key` (`table:id`) names a row this collection holds.
+    /// Whether `key` (`table:id`) names a row this collection holds. The key
+    /// of another table never does, whatever its id: apps give the one row a
+    /// user has in several tables the user's id, and a step hands every table's
+    /// writes to every view it touches.
     pub fn has_key(&self, key: &str) -> bool {
-        self.rows.contains_key(raw_id(key))
+        key.strip_prefix(self.name.as_str())
+            .and_then(|rest| rest.strip_prefix(':'))
+            .is_some_and(|id| self.rows.contains_key(id))
     }
 
     /// Whether the membership z-set is currently materialized.
@@ -1176,7 +1181,8 @@ mod tests {
         keys.sort();
         assert_eq!(keys, vec!["thread:a", "thread:c"]);
         assert!(c.membership().values().all(|w| *w == 1));
-        assert!(c.has_key("thread:a") && c.has_key("c") && !c.has_key("thread:b"));
+        assert!(c.has_key("thread:a") && !c.has_key("thread:b"));
+        assert!(!c.has_key("comment:a") && !c.has_key("a"), "a key of this table only");
 
         c.release_membership();
         assert!(!c.membership_built());

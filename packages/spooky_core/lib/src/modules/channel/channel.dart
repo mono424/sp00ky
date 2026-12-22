@@ -140,6 +140,12 @@ class ChannelMessage implements ChannelWire {
         'patch': patch,
         'hlc': hlc.toJson(),
       };
+
+  /// What an update writes, as one name, or null for a create or a delete. Of
+  /// two updates with one name waiting to be sent, only the later is worth it.
+  String? get supersedeKey => kind == ChannelOpKind.update
+      ? jsonEncode([table, id, ...patch.keys.toList()..sort()])
+      : null;
 }
 
 /// How a channel is doing.
@@ -253,7 +259,11 @@ class ChannelShareRule {
 /// Sharing optimistic writes with the user's own other devices (see
 /// [ChannelsConfig.share]). Needs [ChannelsConfig.relay].
 class ChannelShareConfig {
-  const ChannelShareConfig({required this.tables});
+  const ChannelShareConfig({
+    required this.tables,
+    this.predict = const {},
+    this.confirmTimeoutMs = 20000,
+  });
 
   /// Per table: [ChannelShareRule.all] shares every row,
   /// [ChannelShareRule.where] only the rows its test passes. A table left out
@@ -261,7 +271,26 @@ class ChannelShareConfig {
   /// `-- @channel` mark: these writes only ever reach devices signed in as the
   /// same user.
   final Map<String, ChannelShareRule> tables;
+
+  /// Per table: what the server makes of a write, where that is not the write
+  /// as it stands (an event of the schema moves a value to another field, or
+  /// fills one in). The other devices show this instead, so they show what the
+  /// normal sync will bring, and it counts as confirmed when it does. Gets the
+  /// fields of an update or a create and the row as it was before (null for a
+  /// create). The write itself goes to the server unchanged.
+  final Map<String, ChannelPredictRule> predict;
+
+  /// How long a value, create or delete of the user's other device shows
+  /// without the server confirming it. Longer than for other users: it is the
+  /// user's own word, and what takes long is a slow upload. A value the server
+  /// may have passed by (it moved on to one nobody told of, or an earlier write
+  /// of this device got there later) has [ChannelsConfig.confirmTimeoutMs] from
+  /// then on.
+  final int confirmTimeoutMs;
 }
+
+/// See [ChannelShareConfig.predict].
+typedef ChannelPredictRule = Row Function(Row patch, Row? row);
 
 /// Where the room relay (`sp00ky-relay`) is, and how to reach it.
 class ChannelRelayConfig {
@@ -311,8 +340,9 @@ class ChannelsConfig {
   /// Replace the WebRTC transport.
   final ChannelTransportFactory? transport;
 
-  /// How long a peer's persistent value shows without the server confirming
-  /// it.
+  /// How long another user's persistent value shows without the server
+  /// confirming it. For the user's own devices see
+  /// [ChannelShareConfig.confirmTimeoutMs].
   final int confirmTimeoutMs;
 
   /// The room relay this user's devices meet on. One socket per client.
@@ -445,6 +475,8 @@ String? _json(Object? v) {
 
 bool sameValue(Object? a, Object? b) {
   if (identical(a, b) || a == b) return true;
+  // Two texts are compared by the line above, without spelling out long ones.
+  if (a is String && b is String) return false;
   final x = _json(a);
   return x != null && x == _json(b);
 }
@@ -575,7 +607,13 @@ class OverlayEntry {
     required this.from,
     required this.ephemeral,
     required this.expiresAt,
+    this.before = const [],
+    this.synced = unseen,
+    this.raced = false,
   });
+
+  /// [synced] while no subscription has shown the row.
+  static const Object unseen = _Unseen();
 
   final Object? value;
   final Hlc hlc;
@@ -584,14 +622,60 @@ class OverlayEntry {
   final String from;
   final bool ephemeral;
 
-  /// When a persistent peer value stops showing; null for ephemeral and own
-  /// values.
+  /// When a persistent value stops showing; null for ephemeral ones. A
+  /// persistent value of one's own only bridges the moment until the store
+  /// shows it ([_ownWriteMs]).
   final int? expiresAt;
+
+  /// The peer's values before this one that the server has yet to confirm,
+  /// oldest first. The synced row passes through them on its way here, so one
+  /// of them in it confirms nothing about this value, even where it is the
+  /// same: a switch there and back would show the way out once more.
+  final List<Object?> before;
+
+  /// What the synced row held when last looked at, or [unseen]. Only a change
+  /// of it is news.
+  final Object? synced;
+
+  /// An own write of the field was made before this one, and may reach the
+  /// server after it. The server then holds the own one for good.
+  final bool raced;
+
+  OverlayEntry _seen(Object? synced, [List<Object?>? before]) => OverlayEntry(
+        value: value,
+        hlc: hlc,
+        from: from,
+        ephemeral: ephemeral,
+        expiresAt: expiresAt,
+        before: before ?? this.before,
+        synced: synced,
+        raced: raced,
+      );
+
+  /// This value, gone at [at] at the latest.
+  OverlayEntry _until(int at, {bool? raced}) => OverlayEntry(
+        value: value,
+        hlc: hlc,
+        from: from,
+        ephemeral: ephemeral,
+        expiresAt: expiresAt == null ? null : min(expiresAt!, at),
+        before: before,
+        synced: synced,
+        raced: raced ?? this.raced,
+      );
+}
+
+class _Unseen {
+  const _Unseen();
 }
 
 typedef Overlay = Map<String, Map<String, OverlayEntry>>;
 
 const _overlayDepth = 4;
+
+/// Unconfirmed values of one field remembered behind the newest
+/// ([OverlayEntry.before]).
+const _maxBefore = 16;
 
 /// Rows with the overlay folded in, nested related rows included. Untouched
 /// rows (and the list itself, when nothing changed) keep their identity.
@@ -1229,6 +1313,17 @@ class ChannelRows {
 
 const _sweepEvery = Duration(seconds: 1);
 
+/// An own write is in the store long before this.
+const _ownWriteMs = 2000;
+
+/// How long an own write is remembered, to tell its order to those of the
+/// peers.
+const _ownOrderMs = 20000;
+
+/// A write of another of the user's own devices: which row ([id] is
+/// `table:id`) and which [fields].
+typedef SharedWrite = ({String table, String id, List<String> fields});
+
 String _randomPeerId(Random random) => [
       for (var i = 0; i < 8; i++)
         random.nextInt(256).toRadixString(16).padLeft(2, '0'),
@@ -1247,7 +1342,8 @@ class ChannelManager {
         _logger = logger,
         _transportFactory = transport,
         _now = now ?? (() => DateTime.now().millisecondsSinceEpoch),
-        _confirmMs = max(0, config?.confirmTimeoutMs ?? 5000) {
+        _confirmMs = max(0, config?.confirmTimeoutMs ?? 5000),
+        _ownConfirmMs = max(0, config?.share?.confirmTimeoutMs ?? 20000) {
     _peerId = _randomPeerId(random ?? Random.secure());
     _clock = Hlc(0, 0, _peerId);
     final share = config?.share?.tables ?? const <String, ChannelShareRule>{};
@@ -1280,10 +1376,18 @@ class ChannelManager {
   final int Function() _now;
   final int _confirmMs;
 
+  /// The same for the user's own devices.
+  final int _ownConfirmMs;
+
   /// Without it, peers' creates and deletes are ignored.
   final ChannelRows? rows;
 
   final Overlay _overlay = {};
+
+  /// When a field of a row was last written here, oldest first.
+  final Map<(String, String), ({Hlc hlc, int until, Object? value})>
+      _ownWrites = {};
+  final Set<void Function(SharedWrite)> _sharedWriteListeners = {};
   final Set<_Tap> _taps = {};
   final Set<_Channel> _channels = {};
   final Map<String, PeerRef> _connected = {};
@@ -1339,6 +1443,20 @@ class ChannelManager {
     return () => ch.listeners.remove(cb);
   }
 
+  /// Called for each update of a row by another of the user's own devices,
+  /// once it shows here.
+  void Function() subscribeToSharedWrites(void Function(SharedWrite) cb) {
+    _sharedWriteListeners.add(cb);
+    return () => _sharedWriteListeners.remove(cb);
+  }
+
+  /// Whether [field] of the row [id] shows what a peer wrote, and the server
+  /// has yet to confirm it.
+  bool awaitsServer(String id, String field) {
+    final e = _overlay[id]?[field];
+    return e != null && !e.ephemeral && e.from != 'self';
+  }
+
   /// What a registered query can show, as [tap] takes it.
   List<QueryInterest>? interestOf(QueryBuilder? query) =>
       query == null ? null : queryInterest(_tableColumns, query);
@@ -1371,6 +1489,7 @@ class ChannelManager {
     _announced = null;
     final touched = _overlay.keys.toSet();
     _overlay.clear();
+    _ownWrites.clear();
     for (final ch in _channels) {
       ch.users = ch.own ? {if (user != null) user} : peerUsers(ch.listed, user);
     }
@@ -1451,7 +1570,7 @@ class ChannelManager {
   }
 
   /// An own update: ephemeral fields go into the overlay (they have no other
-  /// home), persistent fields drop any peer value they supersede, and the whole
+  /// home), persistent fields replace any peer value they supersede, and the whole
   /// patch goes to the peers (of [scope], or of every channel whose filter the
   /// row matches).
   void local(String table, String id, Row persistent, Row? ephemeral,
@@ -1462,10 +1581,36 @@ class ChannelManager {
     final hlc = _tick();
     final fields = _overlay[rid];
     var touched = false;
+    // A peer's value sits on the field the server will put the write in, which
+    // need not be the one written ([ChannelShareConfig.predict]).
+    final made = _predicts(table)
+        ? _predicted(table, persistent, ChannelOpKind.update,
+            _rowOf(rid) ?? {'id': rid, ...persistent})
+        : const <String, dynamic>{};
+    _rememberOwn(rid, {...made, ...persistent}, hlc);
     if (fields != null) {
-      for (final f in persistent.keys) {
-        touched = fields.remove(f) != null || touched;
+      // Replaced, not dropped: the store has the write only in a moment, and
+      // until then the synced row holds what was there before the peer's
+      // value.
+      void replace(String f, Object? value, int ms) {
+        if (!fields.containsKey(f)) return;
+        fields[f] = OverlayEntry(
+            value: _asStored(value),
+            hlc: hlc,
+            from: 'self',
+            ephemeral: false,
+            expiresAt: _now() + ms);
+        touched = true;
       }
+
+      for (final MapEntry(key: f, :value) in persistent.entries) {
+        replace(f, value, _ownWriteMs);
+      }
+      // This one the store has from the server only.
+      for (final MapEntry(key: f, :value) in made.entries) {
+        if (!persistent.containsKey(f)) replace(f, value, _confirmMs);
+      }
+      if (touched) _ensureSweep();
     }
     if (ephemeral != null) {
       final map = fields ?? <String, OverlayEntry>{};
@@ -1611,24 +1756,97 @@ class ChannelManager {
     }
     final map = _overlay[rid] ?? <String, OverlayEntry>{};
     var touched = false;
+    final taken = <String>[];
     for (final MapEntry(key: field, :value) in patch.entries) {
       final prev = map[field];
       if (prev != null && compareHlc(prev.hlc, msg.hlc) >= 0) continue;
-      final ephemeral = columns[field]?.ephemeral ?? false;
-      map[field] = OverlayEntry(
-        value: value,
-        hlc: msg.hlc,
-        from: from.key,
-        ephemeral: ephemeral,
-        expiresAt: ephemeral ? null : _now() + _confirmMs,
-      );
+      // Written here since, though the peer had not heard of it yet.
+      final mine = _ownWrites[(rid, field)];
+      if (mine != null && compareHlc(mine.hlc, msg.hlc) >= 0) continue;
+      final raced = mine != null && mine.until > _now();
+      taken.add(field);
+      if (columns[field]?.ephemeral ?? false) {
+        map[field] = OverlayEntry(
+            value: value,
+            hlc: msg.hlc,
+            from: from.key,
+            ephemeral: true,
+            expiresAt: null);
+      } else {
+        final before = prev == null || prev.expiresAt == null
+            ? const <Object?>[]
+            : [...prev.before, prev.value];
+        final shown = _syncedRow(rid);
+        final synced = shown != null && shown.containsKey(field)
+            ? shown[field]
+            : OverlayEntry.unseen;
+        // The server was faster, and nothing else is on its way: no own write
+        // that has yet to show in the synced row either.
+        final landing =
+            raced && mine.until - _ownOrderMs + _ownWriteMs > _now();
+        if (before.isEmpty &&
+            !landing &&
+            !identical(synced, OverlayEntry.unseen) &&
+            sameValue(synced, value)) {
+          continue;
+        }
+        map[field] = OverlayEntry(
+          value: value,
+          hlc: msg.hlc,
+          from: from.key,
+          ephemeral: false,
+          expiresAt: _now() + _ttl(from),
+          before: before.length > _maxBefore
+              ? before.sublist(before.length - _maxBefore)
+              : before,
+          synced: synced,
+          raced: raced,
+        );
+      }
       touched = true;
     }
     if (map.isNotEmpty) _overlay[rid] = map;
-    if (!touched) return;
-    _ensureSweep();
-    _emitFor({rid});
+    if (touched) {
+      _ensureSweep();
+      _emitFor({rid});
+    }
+    if (taken.isEmpty || from.user != _user) return;
+    for (final cb in _sharedWriteListeners.toList()) {
+      cb((table: msg.table, id: rid, fields: taken));
+    }
   }
+
+  /// The server acknowledged an own update of [rid]. Where a peer wrote the
+  /// same field later, its value was let stand over the own one; but the
+  /// server goes by what reaches it last, and that may have been this. So the
+  /// peer's value has a short while left to show up in the synced row. Not so
+  /// after an [uncontested] one: with no other write before it, the peer's is
+  /// still on its way and will be the last.
+  void settled(String rid, {bool uncontested = false}) {
+    final fields = _overlay[rid];
+    if (fields == null || uncontested) return;
+    for (final MapEntry(key: f, value: e) in fields.entries.toList()) {
+      if (e.raced) fields[f] = e._until(_now() + _confirmMs, raced: false);
+    }
+  }
+
+  /// Note what was written here to a shared row, and forget what is too old to
+  /// matter.
+  void _rememberOwn(String rid, Row patch, Hlc hlc) {
+    final now = _now();
+    while (_ownWrites.isNotEmpty && _ownWrites.values.first.until <= now) {
+      _ownWrites.remove(_ownWrites.keys.first);
+    }
+    for (final MapEntry(key: f, :value) in patch.entries) {
+      // Removed first, so the map stays in order of time.
+      _ownWrites.remove((rid, f));
+      _ownWrites[(rid, f)] =
+          (hlc: hlc, until: now + _ownOrderMs, value: _asStored(value));
+    }
+  }
+
+  /// [value] in the shape the store's rows hold it.
+  static Object? _asStored(Object? value) => decodeValue(encodeValue(value));
 
   /// A peer created a row: into the store like an own optimistic create,
   /// unconfirmed.
@@ -1667,7 +1885,7 @@ class ChannelManager {
           value;
     }
     unawaited(
-        rows.create(msg.table, rid, persistent, _confirmMs).then((applied) {
+        rows.create(msg.table, rid, persistent, _ttl(from)).then((applied) {
       if (!applied || _closed || ephemeral.isEmpty) return;
       final map = _overlay[rid] ?? <String, OverlayEntry>{};
       for (final MapEntry(key: f, :value) in ephemeral.entries) {
@@ -1707,7 +1925,7 @@ class ChannelManager {
     }
     if (_overlay.remove(rid) != null) _emitFor({rid});
     try {
-      await rows.delete(table, rid, _confirmMs);
+      await rows.delete(table, rid, _ttl(from));
     } catch (error) {
       _logger?.debug('peer delete failed: $error');
     }
@@ -1723,6 +1941,9 @@ class ChannelManager {
     if (interest == null) return _drop(from, 'malformed interest');
     _interest[from.key] = interest;
   }
+
+  /// How long [from]'s word stands without the server's.
+  int _ttl(PeerRef from) => from.user == _user ? _ownConfirmMs : _confirmMs;
 
   bool _accepts(ChannelOp op) {
     final rule = _config?.accept[op.table];
@@ -1785,6 +2006,8 @@ class ChannelManager {
     }
     _channels.clear();
     _overlay.clear();
+    _ownWrites.clear();
+    _sharedWriteListeners.clear();
   }
 
   // ---- internals ---------------------------------------------------------------
@@ -1855,21 +2078,55 @@ class ChannelManager {
       ChannelOpKind kind, List<Row> rows) {
     final transport = _transport;
     if (transport == null || users.isEmpty) return;
-    final message = ChannelMessage(
-      kind: kind,
-      table: table,
-      id: rid,
-      patch: {for (final e in patch.entries) e.key: encodeValue(e.value)},
-      hlc: hlc,
-    );
+    ChannelMessage messageOf(Row fields) => ChannelMessage(
+          kind: kind,
+          table: table,
+          id: rid,
+          patch: {for (final e in fields.entries) e.key: encodeValue(e.value)},
+          hlc: hlc,
+        );
+    // One message object per audience: the transport sends the same object
+    // once.
+    ChannelMessage? forOthers;
+    ChannelMessage? forOwn;
+    // What the own devices show of the write, and the rows they look for it
+    // in: the server may move a row into a filter the write itself does not.
+    late final ownPatch = _predicted(table, patch, kind, rows.first);
+    late final ownRows = _predicts(table)
+        ? [
+            ...rows,
+            {...rows.first, ...ownPatch}
+          ]
+        : rows;
     for (final MapEntry(:key, value: peer) in _connected.entries.toList()) {
       if (!users.contains(peer.user)) continue;
       // One of the user's own devices that said what it shows, and it is not
       // this row: it has no use for the write, and the server brings it
       // anyway.
       final interest = peer.user == _user ? _interest[key] : null;
-      if (interest != null && !showsRow(interest, table, rows)) continue;
-      transport.send(peer, message);
+      if (interest != null && !showsRow(interest, table, ownRows)) continue;
+      transport.send(
+          peer,
+          peer.user == _user
+              ? forOwn ??= messageOf(ownPatch)
+              : forOthers ??= messageOf(patch));
+    }
+  }
+
+  bool _predicts(String table) =>
+      _ownChannel != null && _config?.share?.predict[table] != null;
+
+  /// What the user's other devices show for an own write
+  /// ([ChannelShareConfig.predict]).
+  Row _predicted(String table, Row patch, ChannelOpKind kind, Row before) {
+    final rule =
+        kind == ChannelOpKind.delete ? null : _config?.share?.predict[table];
+    if (rule == null) return patch;
+    try {
+      return rule(patch, kind == ChannelOpKind.create ? null : before);
+    } catch (error) {
+      _logger?.warn('channels.share.predict threw for $table: $error');
+      return patch;
     }
   }
 
@@ -1903,7 +2160,7 @@ class ChannelManager {
     for (final MapEntry(key: rid, value: fields) in _overlay.entries) {
       final own = [
         for (final e in fields.entries)
-          if (e.value.from == 'self') e
+          if (e.value.from == 'self' && e.value.ephemeral) e
       ];
       if (own.isEmpty) continue;
       final table = rid.substring(0, rid.indexOf(':'));
@@ -1922,14 +2179,21 @@ class ChannelManager {
     }
   }
 
-  Row? _rowOf(String rid) {
+  /// The row as the normal sync delivered it to a subscription, no peer value
+  /// in it.
+  Row? _syncedRow(String rid) {
     for (final tap in _taps) {
       final raw = tap.raw;
       if (raw == null || !_tapIds(tap).contains(rid)) continue;
       final row = _findRow(raw, rid, 0);
-      if (row != null) return applyOverlay([row], _overlay).first;
+      if (row != null) return row;
     }
     return null;
+  }
+
+  Row? _rowOf(String rid) {
+    final row = _syncedRow(rid);
+    return row == null ? null : applyOverlay([row], _overlay).first;
   }
 
   void _emit(_Tap tap) {
@@ -1957,13 +2221,45 @@ class ChannelManager {
       if (fields == null) continue;
       final row = _findRow(raw, rid, 0);
       if (row == null) continue;
-      fields.removeWhere((f, e) =>
-          !e.ephemeral &&
-          e.from != 'self' &&
-          row.containsKey(f) &&
-          sameValue(row[f], e.value));
+      for (final MapEntry(key: f, value: e) in fields.entries.toList()) {
+        if (e.ephemeral || !row.containsKey(f)) continue;
+        final synced = row[f];
+        if (e.from == 'self') {
+          if (sameValue(synced, e.value)) fields.remove(f);
+          continue;
+        }
+        if (!identical(e.synced, OverlayEntry.unseen) &&
+            sameValue(synced, e.synced)) {
+          continue;
+        }
+        final at = e.before.indexWhere((v) => sameValue(synced, v));
+        if (at >= 0) {
+          // On its way through the values before this one: up to there is
+          // done.
+          fields[f] = e._seen(synced, e.before.sublist(at + 1));
+        } else if (sameValue(synced, e.value)) {
+          fields.remove(f);
+        } else if (_isOwnEarlier(rid, f, synced, e.hlc)) {
+          // An own earlier write reaching the store says nothing of the
+          // server.
+          fields[f] = e._seen(synced);
+        } else {
+          // A value nobody told of: one before this that was not sent along,
+          // or the server went from another writer's value straight past this
+          // one.
+          fields[f] = e._until(_now() + _confirmMs)._seen(synced);
+        }
+      }
       if (fields.isEmpty) _overlay.remove(rid);
     }
+  }
+
+  /// Whether [value] is what was last written here to the field, before [hlc].
+  bool _isOwnEarlier(String rid, String field, Object? value, Hlc hlc) {
+    final mine = _ownWrites[(rid, field)];
+    return mine != null &&
+        compareHlc(mine.hlc, hlc) < 0 &&
+        sameValue(mine.value, value);
   }
 
   void _ensureSweep() {

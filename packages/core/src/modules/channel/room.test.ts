@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ChannelTransport, TransportHooks } from './index';
 import { roomLink, roomSupported, sameUser, splitTransport, type RoomLinkOptions } from './room';
 import { FakeRelay, fakeWebRtc, settle } from './rooms.fixture';
+import { packWide } from './wide';
 
 /** One browser of `user:<name>`: a link to the relay and what it heard on it. */
 function browser(relay: FakeRelay, name: string, peer: string, extra: Partial<RoomLinkOptions> = {}) {
@@ -282,6 +283,129 @@ describe('roomLink: the direct link of two browsers', () => {
     expect(relay.forwarded).toBe(again);
     a.link.close();
     b.link.close();
+  });
+
+  /** `n` characters gzip can do little with. */
+  const noise = (n: number, seed = 1): string => {
+    let x = seed;
+    let out = '';
+    while (out.length < n) {
+      x ^= x << 13;
+      x ^= x >>> 17;
+      x ^= x << 5;
+      out += String.fromCharCode(0x20 + ((x >>> 0) % 94));
+    }
+    return out;
+  };
+  const until = async (done: () => boolean) => {
+    for (let i = 0; i < 200 && !done(); i++) await settle(3);
+  };
+
+  it('sends a message too big for one frame compressed, in as many parts as it takes', async () => {
+    const relay = new FakeRelay();
+    const a = browser(relay, 'ann', 'a');
+    const b = browser(relay, 'ann', 'b');
+    await settle();
+    // 700 KB of repeating JSON is one frame, 200 KB of noise is several.
+    const scene = { text: JSON.stringify({ layer: 'x', y: 'é😀' }).repeat(24_000) };
+    const hard = { text: noise(200_000) };
+    a.link.send(null, scene);
+    await until(() => b.messages.length === 1);
+    expect(b.messages[0]).toEqual(['a', scene]);
+    expect(relay.sockets[0].sent.filter((f) => f.t === 'msg')).toHaveLength(1);
+    a.link.send(['b'], hard);
+    await until(() => b.messages.length === 2);
+    expect(b.messages[1]).toEqual(['a', hard]);
+    expect(relay.sockets[0].sent.filter((f) => f.t === 'msg').length).toBeGreaterThan(3);
+    // The socket survived it, on both sides.
+    expect(a.status).toEqual(['connecting', 'connected']);
+    expect(b.events).toEqual(['up a']);
+  });
+
+  it('keeps the order: what is sent behind a big message arrives behind it', async () => {
+    const relay = new FakeRelay();
+    const a = browser(relay, 'ann', 'a');
+    const b = browser(relay, 'ann', 'b');
+    await settle();
+    a.link.send(null, { n: 1, text: noise(90_000, 7) });
+    a.link.send(null, { n: 2 });
+    a.link.send(null, { n: 3, text: noise(120_000, 9) });
+    a.link.send(['b'], { n: 4 });
+    await until(() => b.messages.length === 4);
+    expect(b.messages.map(([, d]) => (d as { n: number }).n)).toEqual([1, 2, 3, 4]);
+    // And small ones go out at once again.
+    a.link.send(null, { n: 5 });
+    await settle();
+    expect(b.messages).toHaveLength(5);
+  });
+
+  it('sends only the last of the updates that wait for their turn, and lets small messages pass them', async () => {
+    const relay = new FakeRelay();
+    const a = browser(relay, 'ann', 'a');
+    const b = browser(relay, 'ann', 'b');
+    await settle();
+    // A drag: a big text written over and over, and something small at the end.
+    for (let n = 1; n <= 40; n++) a.link.send(null, { n, text: noise(150_000, n) }, 'scene');
+    a.link.send(null, { n: 100, text: noise(150_000, 50) }, 'another');
+    a.link.send(null, { n: 101 });
+    const heard = () => b.messages.map(([, d]) => (d as { n: number }).n);
+    await until(() => heard().length >= 2);
+    // The first was already being packed; what is small does not wait for the rest.
+    expect(heard()).toEqual([1, 101]);
+    a.link.send(null, { n: 102 });
+    await settle();
+    expect(heard()).toEqual([1, 101, 102]);
+    await vi.waitFor(() => expect(heard()).toEqual([1, 101, 102, 40, 100]), { timeout: 5000 });
+    // A message that is no update waits like any other, and what follows it does too.
+    a.link.send(null, { n: 200, text: noise(90_000, 60) });
+    a.link.send(null, { n: 201 });
+    await vi.waitFor(() => expect(heard().slice(5)).toEqual([200, 201]), { timeout: 5000 });
+  });
+
+  it('keeps nothing waiting for a socket that is gone', async () => {
+    const relay = new FakeRelay();
+    const a = browser(relay, 'ann', 'a');
+    const b = browser(relay, 'ann', 'b');
+    await settle();
+    for (const n of [1, 2]) a.link.send(null, { n, text: noise(150_000, n) }, `k${n}`);
+    await until(() => b.messages.length === 1);
+    relay.sockets[0].close();
+    await vi.waitFor(() => expect(a.events.filter((e) => e === 'up b')).toHaveLength(2), { timeout: 5000 });
+    a.link.send(null, { n: 3 });
+    await vi.waitFor(() => expect(b.messages).toHaveLength(2), { timeout: 5000 });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(b.messages.map(([, d]) => (d as { n: number }).n)).toEqual([1, 3]);
+  });
+
+  it('drops a message past every limit, and keeps the room', async () => {
+    const relay = new FakeRelay();
+    const a = browser(relay, 'ann', 'a');
+    const b = browser(relay, 'ann', 'b');
+    await settle();
+    a.link.send(null, { text: noise(1_200_000) });
+    a.link.send(null, { n: 2 });
+    await until(() => b.messages.length === 1);
+    expect(b.messages).toEqual([['a', { n: 2 }]]);
+    expect(a.status).toEqual(['connecting', 'connected']);
+  });
+
+  it('forgets a message with a part missing, and parts that are none', async () => {
+    const relay = new FakeRelay();
+    const a = browser(relay, 'ann', 'a');
+    const b = browser(relay, 'ann', 'b');
+    await settle();
+    const parts = (await packWide(JSON.stringify({ text: noise(200_000) }), 'x'))!;
+    expect(parts.length).toBeGreaterThan(2);
+    const frame = (m: unknown) => relay.sockets[0].send(JSON.stringify({ t: 'msg', d: { m } }));
+    parts.filter((x) => x.i !== 1).forEach(frame);
+    for (const junk of [{ z: '', i: 0, n: 1, d: '' }, { z: 'y', i: 2, n: 2, d: '' }, { z: 'y', i: 0, n: 999, d: '' }, { z: 'y', i: 0, n: 1, d: 'bm90IGd6aXA=' }, { z: 1 }]) frame(junk);
+    a.link.send(null, { n: 1 });
+    await until(() => b.messages.length > 0);
+    expect(b.messages).toEqual([['a', { n: 1 }]]);
+    // The same message complete afterwards is one.
+    parts.forEach(frame);
+    await until(() => b.messages.length === 2);
+    expect(b.messages).toHaveLength(2);
   });
 
   it('stays on the relay when the runtime has no WebRTC', async () => {

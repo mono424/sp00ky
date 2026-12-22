@@ -254,6 +254,8 @@ export type LeaderToFollowerMessage =
       mutationId: string;
       recordId: string;
       eventType: 'create' | 'update' | 'delete';
+      /** As in the `mutation:settled` event. */
+      uncontested?: boolean;
     }
   /** The leader's LIVE saw edges of these queries change; followers re-read
    *  membership for the ones they hold. */

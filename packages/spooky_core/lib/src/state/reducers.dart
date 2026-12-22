@@ -320,11 +320,12 @@ Reducer outboxReplace(List<OutboxItem> items) => (s) {
 Reducer outboxPush(OutboxItem item) =>
     (s) => markTableDirty(item.table)(s.copyWith(outbox: [...s.outbox, item]));
 
-Reducer outboxAck(String id, int now) => (s) {
+Reducer outboxAck(String id, int now, [int? ackedAs]) => (s) {
       final idx = s.outbox.indexWhere((i) => i.id == id);
       if (idx < 0) return s;
       final outbox = [...s.outbox];
-      outbox[idx] = outbox[idx].copyWith(status: OutboxStatus.acked, ackedAt: now);
+      outbox[idx] = outbox[idx].copyWith(
+          status: OutboxStatus.acked, ackedAt: now, ackedAs: ackedAs);
       return s.copyWith(outbox: outbox);
     };
 

@@ -1340,8 +1340,10 @@ pub fn build_edge_batch(
         // re-registers, so a version bump restamps the edge with the id its
         // view holds now. Otherwise an edge would name the socket that created
         // it for as long as it lived, and a client that no longer counts that
-        // socket would stop hearing the row change. Per-user tables never read
-        // `clientId`, so they skip the extra lookup. `?? clientId` keeps the
+        // socket would stop hearing the row change. On a per-user table the
+        // client filters too, but only while it can name every socket it had
+        // (it hears the table unfiltered otherwise, which the anon table is
+        // too big for), so these skip the extra lookup. `?? clientId` keeps the
         // old stamp when the view row has none: the field is `TYPE string`,
         // and a NONE would fail the whole transaction where a version-only
         // bump never could.
@@ -2354,8 +2356,9 @@ mod tests {
 
     #[test]
     fn a_per_user_version_bump_skips_the_client_lookup() {
-        // Nothing reads `clientId` on a per-user table; the lookup would be a
-        // subselect per delta for nothing.
+        // A client filters its per-user table by the sockets it had only while
+        // it knows them all, so the stamp an edge was created with is enough;
+        // the lookup would be a subselect per delta for nothing.
         let mut d = delta("view:abc", "user:a");
         d.updates = vec!["game:1".to_string()];
         let b = build_edge_batch(&[&d], RefMode::Dedicated, &ConstV(4));

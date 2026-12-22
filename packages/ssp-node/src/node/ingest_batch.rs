@@ -248,6 +248,7 @@ impl SspNode {
             let before = circuit.synthesized_row_versions();
             let (mut deltas, timing) = circuit.step_timed(ChangeSet { changes });
             restore_recreated_edges(&circuit, &mut deltas, &deleted, self.ref_mode, &mut cleanup);
+            cleanup.extend(raise_ledger(circuit.take_made_up_row_versions()));
             stages.store_apply_ms = timing.store_apply_ms;
             stages.circuit_step_ms = timing.circuit_step_ms;
             let counts = deltas.iter().map(|d| d.row_count).collect::<Vec<_>>();

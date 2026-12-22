@@ -16,6 +16,7 @@ use tokio::task::JoinHandle;
 
 use crate::error::{Error, Result};
 use crate::kernel::ports::{LiveCallback, RemotePort, StatementResult};
+use crate::query::session_ids::SessionIds;
 use crate::query::sql::list_ref_live;
 use crate::surreal::rpc::{LiveStream, RemoteSurrealClient, TransportEvent};
 use crate::types::{DatabaseConfig, InlineRow};
@@ -70,10 +71,6 @@ pub const INTERACTIVE_LANE_CAPACITY: usize = 3;
 /// The heartbeat statement, sent through both lanes.
 const PROBE_SQL: &str = "RETURN true";
 
-/// How many `session::id()`s are remembered (see
-/// [`RemoteDatabaseService::session_ids`]).
-const MAX_SESSION_IDS: usize = 16;
-
 struct Inner {
     config: DatabaseConfig,
     client: Rc<dyn RemoteSurrealClient>,
@@ -117,7 +114,7 @@ struct Inner {
     /// of asking again over a socket that is closed by then.
     handshake_rejection: RefCell<Option<(String, Error)>>,
 
-    session_ids: RefCell<Vec<String>>,
+    session_ids: RefCell<SessionIds>,
     on_handshake: RefCell<Option<Rc<dyn Fn()>>>,
 }
 
@@ -233,7 +230,7 @@ impl RemoteDatabaseService {
             connect_gate_timeout: Cell::new(Duration::from_secs(20)),
             handshake_timeout: Cell::new(Duration::from_secs(10)),
             handshake_rejection: RefCell::new(None),
-            session_ids: RefCell::new(Vec::new()),
+            session_ids: RefCell::default(),
             on_handshake: RefCell::new(None),
         }))
     }
@@ -312,12 +309,9 @@ impl RemoteDatabaseService {
     ///
     /// Each supervisor reconnect is a new session. A view registered before it
     /// stays registered, so its edges keep naming the socket that registered
-    /// them, and the anonymous LIVE filters on these ids (see `list_ref_live`).
-    /// Capped: the SSP restamps an edge whenever its row changes, so an id that
-    /// falls off costs at most the LIVE removal of a row untouched since, which
-    /// the membership poll still catches.
+    /// them, and the LIVE filters on these ids (see `list_ref_live`).
     pub fn session_ids(&self) -> Vec<String> {
-        self.0.session_ids.borrow().clone()
+        self.0.session_ids.borrow().list()
     }
 
     // ---- connection --------------------------------------------------------------
@@ -396,6 +390,7 @@ impl RemoteDatabaseService {
                 return Err(Error::Timeout(timeout.as_millis() as u64));
             }
         }
+        inner.session_ids.borrow_mut().opened();
         tokio::task::spawn_local(record_session_id(inner.clone()));
         tracing::info!(target: "spooky", "Connected to remote database");
         Ok(())
@@ -680,14 +675,7 @@ async fn record_session_id(inner: Rc<Inner>) {
     let Some(Value::String(sid)) = result.into_iter().next() else {
         return;
     };
-    let mut ids = inner.session_ids.borrow_mut();
-    if ids.contains(&sid) {
-        return;
-    }
-    ids.push(sid);
-    if ids.len() > MAX_SESSION_IDS {
-        ids.remove(0);
-    }
+    inner.session_ids.borrow_mut().learned(sid);
 }
 
 // ---- the port ----------------------------------------------------------------------
@@ -747,7 +735,7 @@ impl RemotePort for RemoteAdapter {
         // ignores it, or a row the session cannot read, simply yields no inline
         // row and the fetch path takes over.
         let (sql, vars) = list_ref_live(table, self.inline_bodies, &self.remote.session_ids());
-        let (uuid, mut stream) = self.remote.live(&sql, vars).await?;
+        let (uuid, mut stream) = self.remote.live(&sql, Some(vars)).await?;
         let task = tokio::task::spawn_local(async move {
             while let Some(message) = stream.recv().await {
                 if message.action == "KILLED" {
@@ -1565,7 +1553,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_ids_are_recorded_once_each_and_capped() {
+    async fn session_ids_are_recorded_once_each() {
         run_local(async {
             let (socket, remote) = held(6);
             for i in 0..20 {
@@ -1574,8 +1562,8 @@ mod tests {
                 pump().await;
             }
             let ids = remote.session_ids();
-            assert_eq!(ids.len(), MAX_SESSION_IDS);
-            assert_eq!(ids.first().unwrap(), "s2");
+            assert_eq!(ids.len(), 18);
+            assert_eq!(ids.first().unwrap(), "s0");
             assert_eq!(ids.last().unwrap(), "s17");
         })
         .await;
@@ -1652,7 +1640,10 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(uuid, "uuid-1");
-            assert_eq!(client.lives.borrow()[0].0, "LIVE SELECT * FROM _00_list_ref_user_a FETCH out");
+            assert_eq!(
+                client.lives.borrow()[0].0,
+                "LIVE SELECT * FROM _00_list_ref_user_a WHERE clientId = <string>session::id() OR clientId IN $sids FETCH out"
+            );
 
             let sink = client.sink.borrow().clone().unwrap();
             sink.send(edge(

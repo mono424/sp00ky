@@ -1,6 +1,7 @@
 import type { Logger } from '../../services/logger/index';
 import type { ChannelTransport, ChannelTransportFactory, ChannelWire, TransportHooks } from './index';
 import { webrtcTransport, type Signal, type SignalKind } from './webrtc';
+import { packWide, unpackWide, utf8Bytes, widePart, wideSupported, WideInbox, WHOLE_MAX_BYTES } from './wide';
 
 /**
  * The link between the browsers of one user.
@@ -16,6 +17,10 @@ import { webrtcTransport, type Signal, type SignalKind } from './webrtc';
  * (its offer and answer travel through the relay) and use it while it is up:
  * on one network that is a millisecond instead of a trip to the relay. A
  * third browser joining ends that, and everybody talks through the room.
+ *
+ * A message too big for one frame of the relay goes compressed and in parts
+ * (`wide.ts`), and those behind it wait their turn, so a browser hears them
+ * in the order they were written.
  *
  * Nothing here is kept or retried: a message lost on the way is one the
  * normal sync delivers a moment later.
@@ -94,6 +99,12 @@ export function roomLink(hooks: RoomLinkHooks, opts: RoomLinkOptions): RoomLink 
   let beat: ReturnType<typeof setInterval> | null = null;
   let awaitingPong = false;
   let onSignal: ((s: Signal) => void) | null = null;
+  /** Set while a big message is being packed: what is sent meanwhile goes after it. */
+  let sending: Promise<void> | null = null;
+  let wideId = 0;
+  /** Per member: the parts heard so far, and the message being unpacked. */
+  const inboxes = new Map<RoomPeer, WideInbox>();
+  const hearing = new Map<RoomPeer, Promise<void>>();
 
   const relay = (to: ReadonlyArray<RoomPeer> | null, d: unknown): void => {
     const ws = socket;
@@ -103,6 +114,62 @@ export function roomLink(hooks: RoomLinkHooks, opts: RoomLinkOptions): RoomLink 
     } catch (error) {
       log?.debug({ error, Category: 'sp00ky-client::channel' }, 'room send failed');
     }
+  };
+
+  /** One frame to the members named, over the direct link where it is up. */
+  const deliver = (to: ReadonlyArray<RoomPeer> | null, data: unknown): void => {
+    const self = hooks.self();
+    const targets = to === null ? [...peers] : to.filter((p) => peers.has(p));
+    const viaRelay: RoomPeer[] = [];
+    for (const p of targets) {
+      if (direct && self && directOpen.has(p)) direct.send({ user: self.user, peer: p }, data as ChannelWire);
+      else viaRelay.push(p);
+    }
+    if (viaRelay.length > 0) relay(viaRelay.length === peers.size ? null : viaRelay, { m: data });
+  };
+
+  /** A message too big for one frame. The members are named now: who joins while it is packed was not meant. */
+  const deliverWide = async (to: ReadonlyArray<RoomPeer>, text: string): Promise<void> => {
+    if (!wideSupported()) {
+      log?.debug({ size: text.length, Category: 'sp00ky-client::channel' }, 'message too big for the room, and nothing here to compress it');
+      return;
+    }
+    const parts = await packWide(text, `${++wideId}`);
+    if (closed || !welcomed) return;
+    if (!parts) {
+      log?.debug({ size: text.length, Category: 'sp00ky-client::channel' }, 'message too big for the room');
+      return;
+    }
+    for (const part of parts) deliver(to, part);
+  };
+
+  /** What a member sent: a message, or a part of a big one. */
+  const heard = (from: RoomPeer, data: unknown): void => {
+    const after = (job: () => void | Promise<void>): void => {
+      const next = (hearing.get(from) ?? Promise.resolve()).then(job).catch((error: unknown) => {
+        log?.debug({ error, Category: 'sp00ky-client::channel' }, 'room message failed');
+      });
+      hearing.set(from, next);
+      void next.then(() => {
+        if (hearing.get(from) === next) hearing.delete(from);
+      });
+    };
+    const tell = (message: unknown): void => {
+      if (!closed && peers.has(from)) hooks.onMessage(from, message);
+    };
+    if (data !== null && typeof data === 'object' && 'z' in data) {
+      const part = widePart(data);
+      if (!part) return;
+      const inbox = inboxes.get(from) ?? new WideInbox();
+      inboxes.set(from, inbox);
+      const whole = inbox.add(part);
+      if (whole === null) return;
+      after(async () => {
+        const message = await unpackWide(whole);
+        if (message !== undefined) tell(message);
+      });
+    } else if (hearing.has(from)) after(() => tell(data));
+    else tell(data);
   };
 
   // The direct link is the WebRTC transport the channels between users use,
@@ -119,7 +186,7 @@ export function roomLink(hooks: RoomLinkHooks, opts: RoomLinkOptions): RoomLink 
               else directOpen.delete(ref.peer);
             },
             onMessage: (ref, message) => {
-              if (peers.has(ref.peer)) hooks.onMessage(ref.peer, message);
+              if (peers.has(ref.peer)) heard(ref.peer, message);
             },
             onStatus: () => {},
           },
@@ -165,6 +232,7 @@ export function roomLink(hooks: RoomLinkHooks, opts: RoomLinkOptions): RoomLink 
     stopBeat();
     const was = [...peers];
     peers.clear();
+    inboxes.clear();
     welcomed = false;
     syncDirect();
     for (const p of was) hooks.onPeer(p, false);
@@ -227,6 +295,7 @@ export function roomLink(hooks: RoomLinkHooks, opts: RoomLinkOptions): RoomLink 
       }
       case 'leave': {
         if (typeof f.peer !== 'string' || !peers.delete(f.peer)) return;
+        inboxes.delete(f.peer);
         hooks.onPeer(f.peer, false);
         syncDirect();
         return;
@@ -246,7 +315,7 @@ export function roomLink(hooks: RoomLinkHooks, opts: RoomLinkOptions): RoomLink 
           });
           return;
         }
-        if ('m' in d) hooks.onMessage(f.from, d.m);
+        if ('m' in d) heard(f.from, d.m);
         return;
       }
       case 'pong':
@@ -307,14 +376,19 @@ export function roomLink(hooks: RoomLinkHooks, opts: RoomLinkOptions): RoomLink 
   return {
     send(to, data) {
       if (closed || !welcomed) return;
-      const self = hooks.self();
-      const targets = to === null ? [...peers] : to.filter((p) => peers.has(p));
-      const viaRelay: RoomPeer[] = [];
-      for (const p of targets) {
-        if (direct && self && directOpen.has(p)) direct.send({ user: self.user, peer: p }, data as ChannelWire);
-        else viaRelay.push(p);
-      }
-      if (viaRelay.length > 0) relay(viaRelay.length === peers.size ? null : viaRelay, { m: data });
+      const text = JSON.stringify(data);
+      const wide = utf8Bytes(text, WHOLE_MAX_BYTES) > WHOLE_MAX_BYTES;
+      if (!wide && !sending) return deliver(to, data);
+      const named = to ?? [...peers];
+      const next = (sending ?? Promise.resolve())
+        .then(() => (wide ? deliverWide(named, text) : closed || !welcomed ? undefined : deliver(named, data)))
+        .catch((error: unknown) => {
+          log?.debug({ error, Category: 'sp00ky-client::channel' }, 'room send failed');
+        });
+      sending = next;
+      void next.then(() => {
+        if (sending === next) sending = null;
+      });
     },
     close() {
       if (closed) return;
@@ -327,6 +401,7 @@ export function roomLink(hooks: RoomLinkHooks, opts: RoomLinkOptions): RoomLink 
       socket = null;
       welcomed = false;
       peers.clear();
+      inboxes.clear();
       directOpen.clear();
       try {
         ws?.close();

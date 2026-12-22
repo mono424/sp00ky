@@ -8,6 +8,7 @@ import { defaultEnv } from '../query/env';
 import { drain, loadOutbox, refreshFailedCount, rollback } from './push.saga';
 import type { StatementResult } from '../kernel/effects';
 import { ACK_REFUSED, BATCH_SKIPPED, type PendingMutationRow } from './rows';
+import { SPLICE_BASE } from './text-splice';
 
 const env = defaultEnv({ tables: [{ name: 'thing', columns: {} }] } as any, { outboxBatchSize: 2 });
 const ok = (result: unknown = null): StatementResult => ({ status: 'OK', result });
@@ -101,6 +102,31 @@ describe('drain', () => {
     ]);
     expect(out.timers.has('outbox')).toBe(false);
     expect(out.dispatched.filter((d) => d.type === 'SyncOutcome').every((d: any) => d.ok)).toBe(true);
+  });
+
+  it('an edit of a long text the server holds another version of goes out again whole, at once, and nothing is rolled back', async () => {
+    const text = 'some "scene" '.repeat(2000);
+    const row = (n: number) => pendingRow(n, 'update', { data: { text: `${text}${n}` }, beforeRecord: { id: `thing:${n}`, text, _00_rv: 7 } });
+    const pushed: Array<Record<string, any>> = [];
+    const out = await runPure(drain(env), {
+      state: stateWith([1, 2]),
+      handlers: {
+        'local.query': (e: any) => (e.sql === 'SELECT * FROM $ids' ? [e.vars.ids.map((id: RecordId) => row(Number(String(id.id).slice(1))))] : []),
+        'remote.query': (e: any) => {
+          pushed.push(e.vars);
+          return pushed.length === 1 ? [err(`An error occurred: ${SPLICE_BASE}`), skipped()] : [ok(), ok(), ok([{ ok: true, vb: 7, va: 8, ex: true }, { ok: true, vb: 7, va: 8, ex: true }])];
+        },
+      },
+    });
+    expect(pushed).toHaveLength(2);
+    expect(pushed[0].data0).toEqual({});
+    // The refused one whole, the other as before.
+    expect(pushed[1].data0).toEqual({ text: `${text}1` });
+    expect(pushed[1].data1).toEqual({});
+    expect(pushed[1].s1_text.text).toBe('2');
+    expect(out.state.outbox.every((i) => i.status === 'acked')).toBe(true);
+    expect(out.state.failedCount).toBe(0);
+    expect(out.timers.has('outbox')).toBe(false);
   });
 
   it('a CRDT edit-log CREATE that finds its row already there is acked, any other duplicate rolls back', async () => {

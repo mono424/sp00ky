@@ -199,12 +199,13 @@ function memoryNet() {
 const share: ChannelsConfig = { share: { tables: { note: true, tag: true, call: true } } };
 
 /** One device: a manager signed in as `user`, its local rows, and a way to subscribe. */
-function device(user: string, transport: ChannelTransportFactory, config: ChannelsConfig = share, held: Row[] = []) {
+function device(user: string, transport: ChannelTransportFactory, config: ChannelsConfig = share, held: Row[] = [], now?: () => number) {
   const store = new Map<string, Row>(held.map((r) => [String(r.id), r]));
   const calls: string[] = [];
   const m = new ChannelManager(schema, {
     transport,
     config,
+    now,
     rows: {
       create: async (_t, id, row) => {
         calls.push(`create ${id}`);
@@ -385,6 +386,96 @@ describe('ChannelManager: sharing with the own devices', () => {
     await flush();
     expect(mine.last()[0].view_id).toBe('v');
     expect(theirs.last()[0].view_id).toBe('v');
+  });
+});
+
+describe('ChannelManager: the word of an own device', () => {
+  const pair = (config: ChannelsConfig, rows: Row[] = [note('1')], now?: () => number) => {
+    const net = memoryNet();
+    const phone = device('user:a', net.factory, config, rows, now);
+    const laptop = device('user:a', net.factory, config, rows, now);
+    return { net, phone, laptop };
+  };
+
+  it('stands for share.confirmTimeoutMs, longer than that of another user', async () => {
+    vi.useFakeTimers();
+    try {
+      const { phone, laptop } = pair(share, [note('1')], () => Date.now());
+      const view = laptop.show();
+      await flush();
+      phone.m.local('note', 'note:1', { title: 'slow upload' }, null);
+      await flush();
+      vi.advanceTimersByTime(15_000);
+      expect(view.last()[0].title).toBe('slow upload');
+      vi.advanceTimersByTime(7_000);
+      expect(view.last()[0].title).toBe('t');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('shows what the server will make of a write where the app says so, and takes that as confirmed', async () => {
+    const config: ChannelsConfig = {
+      share: { tables: { note: true }, predict: { note: (patch, row) => ({ ...patch, title: `${row?.folder ?? '-'}/${patch.title}` }) } },
+    };
+    const { net, phone, laptop } = pair(config);
+    const seen: Row[][] = [];
+    const tap = laptop.m.tap((rows) => seen.push(rows));
+    tap.feed([note('1')]);
+    await flush();
+    phone.m.local('note', 'note:1', { title: 'x' }, null);
+    await flush();
+    expect(seen.at(-1)![0].title).toBe('a/x');
+    tap.feed([note('1', { title: 'a/x' })]);
+    // Confirmed: the next synced value shows, whoever wrote it.
+    tap.feed([note('1', { title: 'by somebody else' })]);
+    expect(seen.at(-1)![0].title).toBe('by somebody else');
+    phone.m.localCreate('note', 'note:2', { folder: 'a', title: 'new' });
+    await flush();
+    expect(net.ops().at(-1)!.message.patch).toEqual({ folder: 'a', title: '-/new' });
+    // A rule that throws sends the write as it is.
+    const bad = pair({ share: { tables: { note: true }, predict: { note: () => { throw new Error('boom'); } } } });
+    const view = bad.laptop.show();
+    await flush();
+    bad.phone.m.local('note', 'note:1', { title: 'plain' }, null);
+    await flush();
+    expect(view.last()[0].title).toBe('plain');
+  });
+
+  it('does not show the way out again after a switch there and back', async () => {
+    const { phone, laptop } = pair(share);
+    const seen: string[] = [];
+    const tap = laptop.m.tap((rows) => seen.push(String(rows[0].title)));
+    tap.feed([note('1')]);
+    await flush();
+    for (const title of ['away', 't', 'away', 't']) phone.m.local('note', 'note:1', { title }, null);
+    await flush();
+    seen.length = 0;
+    // The server gets to them one after the other.
+    for (const title of ['away', 't', 'away', 't']) tap.feed([note('1', { title })]);
+    expect(seen).toEqual(['t', 't', 't', 't']);
+    tap.feed([note('1', { title: 'later' })]);
+    expect(seen.at(-1)).toBe('later');
+  });
+
+  it('is done as well when the synced row skips a value on the way', async () => {
+    const { phone, laptop } = pair(share);
+    const seen: string[] = [];
+    const tap = laptop.m.tap((rows) => seen.push(String(rows[0].title)));
+    tap.feed([note('1')]);
+    await flush();
+    for (const title of ['1', '2', '3']) phone.m.local('note', 'note:1', { title }, null);
+    await flush();
+    tap.feed([note('1', { title: '1' })]);
+    tap.feed([note('1', { title: '3' })]);
+    tap.feed([note('1', { title: 'later' })]);
+    expect(seen.at(-1)).toBe('later');
+    // A write that came through the server first leaves nothing behind.
+    tap.feed([note('1', { title: 'quick' })]);
+    phone.m.local('note', 'note:1', { title: 'quick' }, null);
+    await flush();
+    tap.feed([note('1', { title: 'next' })]);
+    expect(seen.at(-1)).toBe('next');
   });
 });
 

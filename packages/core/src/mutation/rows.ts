@@ -8,6 +8,7 @@ import type { SealedQuery } from '../utils/surql';
 import { extractTablePart, parseRecordIdString } from '../utils/index';
 import { parseQueryParams } from '../utils/parser';
 import { mutationOwnerTabId } from './mutation-id';
+import { SPLICE_BASE, spliceOf } from './text-splice';
 
 export const PENDING_TABLE = '_00_pending_mutations';
 export const FAILED_TABLE = '_00_failed_mutations';
@@ -360,7 +361,8 @@ function remoteStatement(
   rows: ReadonlyArray<PendingMutationRow>,
   i: number,
   vars: Vars,
-  inDoubt: ReadonlySet<string>
+  inDoubt: ReadonlySet<string>,
+  whole: ReadonlySet<string>
 ): { body: string; value: string } {
   const row = rows[i];
   vars[`id${i}`] = parseRecordIdString(row.recordId);
@@ -379,20 +381,54 @@ function remoteStatement(
       const differs = [`($was${i} = NONE)`, ...match.map((key) => `($was${i}.${key} != $d${i}_${key})`)];
       return { body: `LET $was${i} = (SELECT * FROM ONLY $id${i}); IF ${differs.join(' OR ')} { ${create} }`, value: 'true' };
     }
-    case 'update':
-      vars[`data${i}`] = row.data ?? {};
+    case 'update': {
+      const { checks, patch } = updatePatch(row, i, vars, whole);
       // The ledger version on either side of the write, read in its
       // transaction, and whether the row is there at all: see `UpdateProbe`.
       // The ledger is read only where its row exists: `record::exists`
       // answers false on a database without the `_00_version` table, where
       // reading the row would fail the UPDATE.
       return {
-        body: `LET $vk = type::record('_00_version', [$id${i}]); LET $vb = IF record::exists($vk) { $vk.version }; UPDATE $id${i} MERGE $data${i} RETURN NONE`,
+        body: `LET $vk = type::record('_00_version', [$id${i}]); LET $vb = IF record::exists($vk) { $vk.version }; ${checks}UPDATE $id${i} MERGE ${patch} RETURN NONE`,
         value: `{ ok: true, vb: $vb, va: IF record::exists($vk) { $vk.version }, ex: record::exists($id${i}) }`,
       };
+    }
     case 'delete':
       return { body: `DELETE $id${i}`, value: 'true' };
   }
+}
+
+/**
+ * What the UPDATE of row `i` merges: its data as it is, except for a long
+ * text that differs from the one the write was made on in one stretch only.
+ * That goes as the stretch (`spliceOf`), and the server builds the text from
+ * the one it holds, once `checks` made sure that it is the same one. Not for
+ * a row named in `whole`: its splice was refused before.
+ */
+function updatePatch(row: PendingMutationRow, i: number, vars: Vars, whole: ReadonlySet<string>): { checks: string; patch: string } {
+  const before = whole.has(row.id) ? null : row.beforeRecord;
+  const data: Record<string, unknown> = {};
+  const fields: string[] = [];
+  let checks = '';
+  for (const [key, value] of Object.entries(row.data ?? {})) {
+    const splice = before ? spliceOf(before[key], value) : null;
+    if (!splice) {
+      data[key] = value;
+      fields.push(`${key}: $data${i}.${key}`);
+      continue;
+    }
+    const s = `$s${i}_${key}`;
+    vars[s.slice(1)] = splice;
+    // The field is read once, it is long. A row that is gone, or a field the
+    // user may not read, has none.
+    checks +=
+      `LET $was_${key} = $id${i}.${key}; ` +
+      `IF $was_${key} = NONE OR $was_${key} = NULL { THROW "${SPLICE_BASE}" }; ` +
+      `IF string::len($was_${key}) != ${s}.length OR crypto::joaat($was_${key}) != ${s}.hash { THROW "${SPLICE_BASE}" }; `;
+    fields.push(`${key}: string::concat(string::slice($was_${key}, 0, ${s}.head), ${s}.text, string::slice($was_${key}, ${s}.tail))`);
+  }
+  vars[`data${i}`] = data;
+  return { checks, patch: checks ? `{ ${fields.join(', ')} }` : `$data${i}` };
 }
 
 /**
@@ -468,14 +504,24 @@ export function updateProbes(results: ReadonlyArray<StatementResult | undefined>
  * CREATE checks the row already there instead (see `matchFields`) and is a
  * no-op when it is its own, and an in-doubt UPDATE or DELETE runs again.
  *
+ * An UPDATE of a long text that changed in one stretch carries that stretch
+ * alone, and throws `SPLICE_BASE` before it writes when the server's text is
+ * not the one the edit was made on (see `text-splice.ts`). Such a row goes
+ * again with the whole text: its mutation id in `whole`.
+ *
  * The last statement answers every row's block value: `true`, an UPDATE's
  * `UpdateProbe`, or NONE for a row that did not run.
  */
-export function remoteBatch(rows: ReadonlyArray<PendingMutationRow>, inDoubt: ReadonlySet<string> = new Set(), acks = false): RemoteBatch {
+export function remoteBatch(
+  rows: ReadonlyArray<PendingMutationRow>,
+  inDoubt: ReadonlySet<string> = new Set(),
+  acks = false,
+  whole: ReadonlySet<string> = new Set()
+): RemoteBatch {
   const vars: Vars = {};
   const stmts = rows.map((row, i) => {
     const guard = i === 0 ? '' : `IF !$ok${i - 1} { THROW "${BATCH_SKIPPED}" }; `;
-    const { body, value } = remoteStatement(rows, i, vars, inDoubt);
+    const { body, value } = remoteStatement(rows, i, vars, inDoubt, whole);
     const client = acks ? mutationOwnerTabId(row.id) : null;
     if (client === null) return `LET $ok${i} = { ${guard}${body}; ${value} }`;
     vars[`m${i}`] = row.id;

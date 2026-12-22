@@ -29,6 +29,7 @@ import {
   type PendingMutationRow,
   type UpdateProbe,
 } from './rows';
+import { SPLICE_BASE } from './text-splice';
 
 /**
  * Boot / bucket switch / leader takeover: mirror the outbox table into state.
@@ -115,6 +116,8 @@ const isRepeatedLogCreate = (row: { mutationType: string; tableName: string }, e
  * write the server kept.
  */
 export function* drain(env: SagaEnv): Saga<void> {
+  /** Rows whose splice the server refused (`SPLICE_BASE`): they go again whole. */
+  const whole = new Set<string>();
   for (;;) {
     const state = (yield fx.state.read((s) => s)) as ClientState;
     if (state.tabRole === 'follower') return;
@@ -137,7 +140,7 @@ export function* drain(env: SagaEnv): Saga<void> {
 
     const inDoubt = new Set(batch.filter((i) => i.inDoubt).map((i) => i.id));
     const acks = state.userId !== null && !state.clientAcksUnsupported;
-    const req = remoteBatch(rows, inDoubt, acks);
+    const req = remoteBatch(rows, inDoubt, acks, whole);
     let results: StatementResult[];
     try {
       const raw = (yield fx.remote.query(req.sql, req.vars, env.pushTimeoutMs, 'high')) as unknown;
@@ -206,6 +209,12 @@ export function* drain(env: SagaEnv): Saga<void> {
       // An earlier statement in this batch was rejected (or was a repeated
       // log row), so this one never ran: the next round sends it again.
       if (err.includes(BATCH_SKIPPED)) break;
+      // The server holds another text than this edit was made on. Nothing of
+      // the row ran, and the next round sends it whole.
+      if (err.includes(SPLICE_BASE) && !whole.has(row.id)) {
+        whole.add(row.id);
+        break;
+      }
       // The server has no `_00_client`: nothing of this row ran, and the next
       // round sends it again without acks.
       if (acks && isClientAckError(err)) {

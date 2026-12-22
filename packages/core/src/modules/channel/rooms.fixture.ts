@@ -18,6 +18,9 @@ interface Member {
 /** `t-<name>` is the session token of `user:<name>`; anything else is refused. */
 const userOf = (token: unknown): string | null => (typeof token === 'string' && token.startsWith('t-') ? `user:${token.slice(2)}` : null);
 
+/** `SPKY_RELAY_MAX_FRAME_BYTES` as the relay ships. */
+const MAX_FRAME_BYTES = 65536;
+
 export class FakeSocket {
   readyState = 0;
   onopen: (() => void) | null = null;
@@ -43,6 +46,8 @@ export class FakeSocket {
 
   send(text: string): void {
     if (this.readyState !== 1) throw new Error('socket is not open');
+    // The real one hangs up on a frame past its limit, without an error frame.
+    if (new TextEncoder().encode(text).length > MAX_FRAME_BYTES) return queueMicrotask(() => this.drop());
     const frame = JSON.parse(text) as Record<string, unknown>;
     this.sent.push(frame);
     queueMicrotask(() => this.relay.receive(this, frame));

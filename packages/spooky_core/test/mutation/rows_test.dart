@@ -1,6 +1,7 @@
 import 'package:spooky_core/src/kernel/effects.dart';
 import 'package:spooky_core/src/mutation/mutation_id.dart';
 import 'package:spooky_core/src/mutation/rows.dart';
+import 'package:spooky_core/src/mutation/text_splice.dart';
 import 'package:spooky_core/src/services/stream_processor/stream_processor_service.dart'
     show IngestOp;
 import 'package:spooky_core/src/state/client_state.dart';
@@ -183,6 +184,56 @@ void main() {
       expect(batch.vars['d0_x'], 1);
       expect(batch.vars['data1'], {'y': 2});
       expect((batch.vars['id2'] as RecordId).id, 'c');
+    });
+
+    test(
+        'an UPDATE of a long text that changed in one stretch carries the '
+        'stretch and checks what it goes into', () {
+      final text = 'some "scene" ' * 2000;
+      final edited = '${text.substring(0, 5000)}XY${text.substring(5000)}';
+      PendingMutationRow row(String id, Map<String, dynamic>? before) =>
+          PendingMutationRow(
+            id: id,
+            mutationType: MutationEventType.update,
+            recordId: 'thing:1',
+            tableName: 'thing',
+            data: {'text': edited, 'n': 1},
+            beforeRecord: before,
+            createdAt: 0,
+            v: 2,
+          );
+      final edit = row('m1', {'id': 'thing:1', 'text': text, 'n': 0});
+      final (:sql, :vars) = remoteBatch([edit]);
+      expect(vars['data0'], {'n': 1});
+      expect(vars['s0_text'], {
+        'head': 5000,
+        'tail': 5000,
+        'text': 'XY',
+        'length': text.length,
+        'hash': joaat(text),
+      });
+      const throws = 'THROW "$spliceBase"';
+      expect(
+          sql,
+          contains('LET \$was_text = \$id0.text; '
+              'IF \$was_text = NONE OR \$was_text = NULL { $throws }; '
+              'IF string::len(\$was_text) != \$s0_text.length OR '
+              'crypto::joaat(\$was_text) != \$s0_text.hash { $throws }; '
+              'UPDATE \$id0 MERGE { text: string::concat('
+              'string::slice(\$was_text, 0, \$s0_text.head), \$s0_text.text, '
+              'string::slice(\$was_text, \$s0_text.tail)), n: \$data0.n } '
+              'RETURN NONE'));
+      // Refused before, no text to compare with, or too much of it new: whole.
+      for (final batch in [
+        remoteBatch([edit], whole: {'m1'}),
+        remoteBatch([row('m2', null)]),
+        remoteBatch([
+          row('m3', {'id': 'thing:1', 'text': 'z' * 9000, 'n': 0})
+        ]),
+      ]) {
+        expect(batch.sql, contains('UPDATE \$id0 MERGE \$data0 RETURN NONE'));
+        expect(batch.vars['data0'], {'text': edited, 'n': 1});
+      }
     });
 
     test(

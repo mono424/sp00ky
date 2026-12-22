@@ -46,16 +46,20 @@ void main() {
     });
 
     test(
-        'the LIVE on a per-user table is unfiltered; FETCH out only when bodies ride inline',
+        "the LIVE on a user's table hears only this client's sockets too; FETCH out only when bodies ride inline",
         () {
       final user = listRefLive('_00_list_ref_user_x',
           inlineBodies: true, sessionIds: ['s1']);
-      expect(user.sql, 'LIVE SELECT * FROM _00_list_ref_user_x FETCH out');
-      expect(user.vars, isNull);
+      expect(user.sql,
+          'LIVE SELECT * FROM _00_list_ref_user_x WHERE clientId = <string>session::id() OR clientId IN \$sids FETCH out');
+      expect(user.vars, {
+        'sids': ['s1']
+      });
       final global =
           listRefLive('_00_list_ref', inlineBodies: false, sessionIds: []);
-      expect(global.sql, 'LIVE SELECT * FROM _00_list_ref');
-      expect(global.vars, isNull);
+      expect(global.sql,
+          'LIVE SELECT * FROM _00_list_ref WHERE clientId = <string>session::id() OR clientId IN \$sids');
+      expect(global.vars, {'sids': <String>[]});
     });
 
     test(
@@ -69,7 +73,7 @@ void main() {
       expect(live.vars, {'sids': sids});
       // A copy: the service's list keeps growing after the LIVE is sent.
       sids.add('later');
-      expect(live.vars!['sids'], ['earlier-1', 'earlier-2']);
+      expect(live.vars['sids'], ['earlier-1', 'earlier-2']);
       final bare =
           listRefLive('_00_list_ref_anon', inlineBodies: false, sessionIds: []);
       expect(bare.sql,

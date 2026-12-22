@@ -3,6 +3,7 @@ import 'package:spooky_core/src/kernel/events.dart';
 import 'package:spooky_core/src/mutation/mutation_id.dart' show pendingTable;
 import 'package:spooky_core/src/mutation/push_saga.dart';
 import 'package:spooky_core/src/mutation/rows.dart';
+import 'package:spooky_core/src/mutation/text_splice.dart' show spliceBase;
 import 'package:spooky_core/src/state/client_state.dart';
 import 'package:spooky_core/src/state/reducers.dart' as r;
 import 'package:spooky_core/src/surreal/value.dart';
@@ -172,6 +173,53 @@ void main() {
       expect(out.timers['outbox'], isNull);
       expect(out.dispatched.whereType<SyncOutcome>().map((o) => o.ok),
           everyElement(isTrue));
+    });
+
+    test(
+        'an edit of a long text the server holds another version of goes out '
+        'again whole, at once, and nothing is rolled back', () async {
+      final text = 'some "scene" ' * 2000;
+      Map<String, dynamic> doc(int n) => pendingDoc('m$n',
+          type: 'update',
+          recordId: 'thing:$n',
+          data: {'title': '$text$n'},
+          before: {'id': 'thing:$n', 'title': text, '_00_rv': 7});
+      final pushed = <Map<String, dynamic>>[];
+      final out = await runPure<void>(
+        (ctx) => drain(ctx, env()),
+        state: buildState([], [
+          r.outboxReplace([
+            for (final n in [1, 2])
+              buildOutboxItem(
+                  id: '$pendingTable:m$n',
+                  type: MutationEventType.update,
+                  recordId: 'thing:$n'),
+          ]),
+        ]),
+        handlers: defaults(over: {
+          'local.get':
+              storeWith({for (final n in [1, 2]) '$pendingTable:m$n': doc(n)}),
+          'remote.query': (e, __) {
+            pushed.add((e as RemoteQuery).vars!);
+            return pushed.length == 1
+                ? const [
+                    StatementResult.err('An error occurred: $spliceBase'),
+                    StatementResult.err('An error occurred: $batchSkipped'),
+                  ]
+                : const [StatementResult.ok(null), StatementResult.ok(null)];
+          },
+        }),
+      );
+      expect(pushed, hasLength(2));
+      expect(pushed[0]['data0'], isEmpty);
+      // The refused one whole, the other as before.
+      expect(pushed[1]['data0'], {'title': '${text}1'});
+      expect(pushed[1]['data1'], isEmpty);
+      expect((pushed[1]['s1_title'] as Map)['text'], '2');
+      expect(out.state.outbox.map((i) => i.status),
+          everyElement(OutboxStatus.acked));
+      expect(out.state.failedCount, 0);
+      expect(out.timers['outbox'], isNull);
     });
 
     test('a transient server state keeps the tail queued instead of dropping it',

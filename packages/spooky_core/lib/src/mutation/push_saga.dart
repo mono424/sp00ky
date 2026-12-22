@@ -10,6 +10,7 @@ import '../utils/error_classification.dart';
 import '../utils/record_id_utils.dart';
 import 'mutation_id.dart' show pendingTable;
 import 'rows.dart';
+import 'text_splice.dart' show spliceBase;
 
 /// Boot or bucket switch: mirror the outbox table into state. Rows that can
 /// never be replayed (a create without its payload) go straight to the tray.
@@ -81,6 +82,8 @@ Future<void> drain(Ctx ctx, SagaEnv env) async {
   // fail every statement in a way the classifier reads as a rejection, and a
   // rejection rolls the write back: the local-first write would delete itself.
   if (!env.hasRemote) return;
+  // Rows whose splice the server refused ([spliceBase]): they go again whole.
+  final whole = <String>{};
   for (;;) {
     final state = await ctx(Fx.stateRead((s) => s));
     final pending =
@@ -106,7 +109,8 @@ Future<void> drain(Ctx ctx, SagaEnv env) async {
         if (i.inDoubt) i.id
     };
     final acks = state.userId != null && !state.clientAcksUnsupported;
-    final req = remoteBatch(rows, inDoubt: inDoubt, acks: acks);
+    final req = remoteBatch(rows,
+        inDoubt: inDoubt, acks: acks, whole: whole);
     List<StatementResult> results;
     try {
       results = await ctx(Fx.remoteWrite(req.sql,
@@ -193,6 +197,11 @@ Future<void> drain(Ctx ctx, SagaEnv env) async {
       // An earlier statement in this batch was rejected, so this one never
       // ran: the next round sends it again.
       if (res.error?.contains(batchSkipped) ?? false) break;
+      // The server holds another text than this edit was made on. Nothing of
+      // the row ran, and the next round sends it whole.
+      if ((res.error?.contains(spliceBase) ?? false) && whole.add(row.id)) {
+        break;
+      }
       // The server has no `_00_client`: nothing of this row ran, and the next
       // round sends it again without acks.
       if (acks && isClientAckError(res.error ?? '')) {

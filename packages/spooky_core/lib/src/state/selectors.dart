@@ -82,14 +82,36 @@ Set<String> unsyncedRecordIds(ClientState s) => {
 int fetchingQueryCount(ClientState s) =>
     s.queries.values.where((e) => isForegroundFetching(e.lifecycle)).length;
 
+/// More versions than a row can be ahead of its membership by lag, guesses or
+/// merged writes.
+const _renumbered = 1000;
+
+/// Whether the held body of [id] is missing or older than version [v] of its
+/// membership.
+///
+/// Also when the held number is far above everything the server names the row
+/// with. The number is then from another count: the SSP makes versions up for
+/// a row whose own did not advance (its floor is the highest version of any
+/// row), and a rebuilt SSP reads them back from the ledger, a million lower.
+/// Compared as they are, the held body would win for good and no change of the
+/// row would ever show again.
+bool _isStale(ClientState s, String id, int v) {
+  final held = s.versions[id] ?? -1;
+  if (held < v) return true;
+  if (held <= v + _renumbered) return false;
+  // Another query may still name it in the held count: then that one stands.
+  bool names((String, int) rv) => rv.$1 == id && held <= rv.$2 + _renumbered;
+  return !s.queries.values.any(
+      (e) => e.remoteArray.any(names) || e.subqueryRemoteArray.any(names));
+}
+
 /// Membership entries whose body is missing or older locally.
 RecordVersionArray needed(ClientState s, QueryHash hash) {
   final e = s.queries[hash];
   if (e == null || !hasServerMembership(e.lifecycle)) return const [];
   final deletes = pendingDeleteIds(s);
   return e.remoteArray
-      .where((rv) =>
-          !deletes.contains(rv.$1) && (s.versions[rv.$1] ?? -1) < rv.$2)
+      .where((rv) => !deletes.contains(rv.$1) && _isStale(s, rv.$1, rv.$2))
       .toList();
 }
 
@@ -98,7 +120,7 @@ RecordVersionArray neededChildren(ClientState s, QueryHash hash) {
   final e = s.queries[hash];
   if (e == null || e.subqueryRemoteArray.isEmpty) return const [];
   return e.subqueryRemoteArray
-      .where((rv) => (s.versions[rv.$1] ?? -1) < rv.$2)
+      .where((rv) => _isStale(s, rv.$1, rv.$2))
       .toList();
 }
 

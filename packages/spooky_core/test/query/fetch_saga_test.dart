@@ -1,5 +1,6 @@
 import 'package:spooky_core/src/kernel/effects.dart';
 import 'package:spooky_core/src/kernel/events.dart';
+import 'package:spooky_core/src/mutation/mutation_id.dart' show pendingTable;
 import 'package:spooky_core/src/query/fetch_saga.dart';
 import 'package:spooky_core/src/state/client_state.dart';
 import 'package:spooky_core/src/state/lifecycle.dart';
@@ -7,6 +8,7 @@ import 'package:spooky_core/src/state/reducers.dart' as r;
 import 'package:spooky_core/src/testing/build.dart';
 import 'package:spooky_core/src/testing/fake_adapters.dart' show FakeLocal;
 import 'package:spooky_core/src/testing/run_pure.dart';
+import 'package:spooky_core/src/types.dart' show MutationEventType;
 import 'package:spooky_core/src/utils/parser.dart' show ColumnSchema;
 import 'package:test/test.dart';
 
@@ -237,6 +239,124 @@ void main() {
       expect(row['title'], 'new');
       expect(row['_00_rv'], 2);
       expect(row['_00_crdt'], 'blob', reason: 'local bookkeeping survives');
+    });
+  });
+
+  group('landChunk and the own updates still queued', () {
+    Map<String, dynamic> queued(String id, Map<String, dynamic> data) => {
+          'id': '$pendingTable:$id',
+          'mutationType': 'update',
+          'recordId': 'thing:1',
+          'tableName': 'thing',
+          'data': data,
+          'createdAt': 1,
+          'v': 2,
+        };
+    OutboxItem item(String id,
+            {String recordId = 'thing:1',
+            OutboxStatus status = OutboxStatus.pending}) =>
+        buildOutboxItem(
+            id: '$pendingTable:$id',
+            type: MutationEventType.update,
+            recordId: recordId,
+            status: status);
+    final server = [
+      StatementResult.ok([
+        {'id': 'thing:1', 'title': 'server', 'note': 'server'}
+      ])
+    ];
+    const schema = <String, dynamic>{
+      'thing': {
+        'columns': <String, ColumnSchema>{
+          'title': ColumnSchema(type: 'string'),
+          'club': ColumnSchema(recordId: true, optional: true),
+          'note': ColumnSchema(type: 'string', optional: true),
+        }
+      },
+    };
+
+    test('they stay over the body of the server, the last one winning',
+        () async {
+      final out = await runPure<void>(
+        (ctx) => fetchRows(ctx, env(schema: schema)),
+        state: primed([
+          liveQuery('a', [('thing:1', 4)])
+        ], [
+          r.outboxReplace([
+            item('1'),
+            item('2'),
+            item('0', status: OutboxStatus.acked),
+            item('9', recordId: 'thing:other'),
+          ])
+        ]),
+        handlers: defaults(over: {
+          'remote.query': (_, __) => server,
+          // Read back in any order; only the queued ones of this row are
+          // asked for.
+          'local.getMany': (e, __) {
+            expect((e as LocalGetMany).ids,
+                ['$pendingTable:1', '$pendingTable:2']);
+            return [
+              queued('2', {'title': 'second'}),
+              queued('1', {'title': 'first', 'club': 'club:mine'}),
+            ];
+          },
+        }),
+      );
+      final put =
+          (out.ofKind('local.tx').single as LocalTx).ops.single as PutOp;
+      expect(put.data, {
+        'id': 'thing:1',
+        'title': 'second',
+        'club': 'club:mine',
+        'note': 'server',
+        '_00_rv': 4,
+      });
+      expect(put.clear, isEmpty, reason: 'the club is set, only not there yet');
+      final record =
+          (out.ofKind('ssp.ingest').single as SspIngest).records.single.record;
+      expect(record, put.data);
+      expect(out.state.versions['thing:1'], 4);
+    });
+
+    test('one made while the body landed goes back over it, a debounced one too',
+        () async {
+      var writes = 0;
+      final out = await runPure<void>(
+        (ctx) => fetchRows(ctx, env(schema: schema)),
+        state: primed([
+          liveQuery('a', [('thing:1', 4)])
+        ]),
+        handlers: defaults(over: {
+          'remote.query': (_, __) => server,
+          'local.getMany': (_, __) => [
+                queued('1', {'title': 'typed'})
+              ],
+          'local.tx': (_, ctx) {
+            if (writes++ > 0) return null;
+            ctx.state = r.compose([
+              r.outboxReplace([item('1')]),
+              r.mergePendingWrite(const PendingWrite(
+                key: 'k',
+                table: 'thing',
+                recordId: 'thing:1',
+                data: {'note': 'typing'},
+                before: null,
+                firstAt: 1,
+                mutationId: '$pendingTable:9',
+              )),
+            ])(ctx.state);
+            return null;
+          },
+        }),
+      );
+      final puts = out.ofKind('local.tx').cast<LocalTx>().toList();
+      expect(puts, hasLength(2));
+      expect((puts[1].ops.single as PutOp).data,
+          {'title': 'typed', 'note': 'typing'});
+      expect(
+          (out.ofKind('ssp.ingest').single as SspIngest).records.single.record,
+          containsPair('note', 'typing'));
     });
   });
 }

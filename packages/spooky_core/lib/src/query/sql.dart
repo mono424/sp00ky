@@ -1,5 +1,4 @@
 import '../kernel/effects.dart' show StatementResult;
-import '../modules/ref_tables.dart' show anonListRefTable;
 import '../surreal/value.dart';
 import '../types.dart';
 
@@ -81,26 +80,28 @@ String batchSnapshotSelect(String table) =>
 /// [inlineBodies] adds `FETCH out`, which resolves the edge's target into the
 /// notification so the body arrives with the doorbell.
 ///
-/// On the anon table it is filtered to this client's own edges. Every
-/// signed-out session shares that table, so unfiltered each one received (and
-/// the server fetched a body for) every anonymous edge change of every other
-/// session, and the client then dropped all but its own. An edge carries the
-/// `session::id()` of whichever socket last registered its view, which is a
-/// socket of this client but not necessarily the current one: a view stays
-/// registered across a reconnect, so its older edges still name an earlier
-/// socket. [sessionIds] are those earlier sockets. The current one is matched
-/// by `session::id()` itself, which SurrealDB evaluates in the subscriber's own
-/// session, so the filter holds before the client has learned its new id.
+/// It is filtered to this client's own edges. Unfiltered, a session receives
+/// (and the server fetches a body for) every edge change of every session on
+/// the table, and the client then drops all but its own. On the anon table that
+/// is every signed-out visitor. On a user's table it is their other devices and
+/// tabs, and every page closed without a goodbye until its views expire: a
+/// 700 KB row shown by 12 such views came down 12 times per edit, to each
+/// device, 5 s on a good line with everything else behind it.
+///
+/// An edge carries the `session::id()` of whichever socket last registered its
+/// view, which is a socket of this client but not necessarily the current one:
+/// a view stays registered across a reconnect, so its older edges still name an
+/// earlier socket. [sessionIds] are those earlier sockets. The current one is
+/// matched by `session::id()` itself, which SurrealDB evaluates in the
+/// subscriber's own session, so the filter holds before the client has learned
+/// its new id.
 ///
 /// The cast is load-bearing: `session::id()` is a uuid, `clientId` a string,
-/// and without it nothing matches. Per-user tables need no filter. Mirrors
-/// `listRefLive` in `packages/core/src/query/sql.ts`.
-({String sql, Map<String, dynamic>? vars}) listRefLive(String table,
+/// and without it nothing matches. Mirrors `listRefLive` in
+/// `packages/core/src/query/sql.ts`.
+({String sql, Map<String, dynamic> vars}) listRefLive(String table,
     {required bool inlineBodies, required List<String> sessionIds}) {
   final join = inlineBodies ? ' FETCH out' : '';
-  if (table != anonListRefTable) {
-    return (sql: 'LIVE SELECT * FROM $table$join', vars: null);
-  }
   return (
     sql: 'LIVE SELECT * FROM $table WHERE clientId = <string>session::id() '
         'OR clientId IN \$sids$join',

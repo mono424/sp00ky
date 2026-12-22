@@ -6,6 +6,7 @@ import 'package:web_socket_channel/web_socket_channel.dart';
 
 import '../../services/logger/logger.dart';
 import 'channel.dart';
+import 'wide.dart';
 
 /// The link between the devices of one user (`channels.share`).
 ///
@@ -29,6 +30,9 @@ import 'channel.dart';
 /// Two browsers alone in a room also open a WebRTC link to each other through
 /// the relay. A Dart client does not: it ignores that signaling, and the
 /// browser simply keeps talking through the relay.
+///
+/// A message too big for one frame of the relay goes compressed and in parts
+/// (`wide.dart`).
 ///
 /// Nothing here is kept or retried: a message lost on the way is one the
 /// normal sync delivers a moment later.
@@ -155,6 +159,10 @@ class _RoomLink implements RoomLink {
   Timer? _retry;
   Timer? _beat;
   bool _awaitingPong = false;
+  int _wideId = 0;
+
+  /// Per member: the parts heard so far of its big messages.
+  final Map<String, WideInbox> _inboxes = {};
 
   SpookyLogger? get _log => opts.logger;
 
@@ -174,7 +182,30 @@ class _RoomLink implements RoomLink {
           ];
     if (targets.isEmpty) return;
     // To all of them is one frame without a list.
-    _relay(targets.length == _peers.length ? null : targets, {'m': data});
+    final dest = targets.length == _peers.length ? null : targets;
+    final text = jsonEncode(data);
+    if (!longerThan(text, wholeMaxBytes)) return _relay(dest, {'m': data});
+    final parts = packWide(text, '${++_wideId}');
+    if (parts == null) {
+      _log?.debug('message too big for the room: ${text.length} characters');
+      return;
+    }
+    for (final part in parts) {
+      _relay(dest, {'m': part});
+    }
+  }
+
+  /// What a member sent: a message, or a part of a big one.
+  void _heard(String from, Object? data) {
+    if (data is! Map || !data.containsKey('z')) {
+      return hooks.onMessage(from, data);
+    }
+    final part = widePart(data);
+    if (part == null) return;
+    final whole = (_inboxes[from] ??= WideInbox()).add(part);
+    if (whole == null) return;
+    final message = unpackWide(whole);
+    if (message != null) hooks.onMessage(from, message);
   }
 
   @override
@@ -187,6 +218,7 @@ class _RoomLink implements RoomLink {
     final ws = _socket;
     _welcomed = false;
     _peers.clear();
+    _inboxes.clear();
     if (ws != null) _hangUp(ws);
   }
 
@@ -252,6 +284,7 @@ class _RoomLink implements RoomLink {
     _stopBeat();
     final was = _peers.toList();
     _peers.clear();
+    _inboxes.clear();
     _welcomed = false;
     for (final p in was) {
       hooks.onPeer(p, false);
@@ -353,6 +386,7 @@ class _RoomLink implements RoomLink {
       case 'leave':
         final peer = parsed['peer'];
         if (peer is! String || !_peers.remove(peer)) return;
+        _inboxes.remove(peer);
         hooks.onPeer(peer, false);
       case 'msg':
         final from = parsed['from'];
@@ -361,7 +395,7 @@ class _RoomLink implements RoomLink {
         // `s` is the signaling of the direct WebRTC link two browsers open.
         // This client has none, so the browser stays on the relay.
         if (d.containsKey('s')) return;
-        if (d.containsKey('m')) hooks.onMessage(from, d['m']);
+        if (d.containsKey('m')) _heard(from, d['m']);
       case 'pong':
         _awaitingPong = false;
       case 'error':

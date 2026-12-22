@@ -3,6 +3,9 @@ import 'dart:convert';
 
 import 'package:web_socket_channel/web_socket_channel.dart';
 
+/// `SPKY_RELAY_MAX_FRAME_BYTES` as the relay ships.
+const _maxFrameBytes = 65536;
+
 /// A stand-in for `sp00ky-relay`, speaking protocol v1 as
 /// `apps/relay/README.md` documents it, in memory. The Dart twin of
 /// `FakeRelay` in `packages/core/src/modules/channel/rooms.fixture.ts`.
@@ -176,6 +179,10 @@ class FakeSocket implements WebSocketChannel {
 
   void _send(String text) {
     if (_state == _closed) throw StateError('Cannot add event after closing');
+    // The real one hangs up on a frame past its limit, without an error frame.
+    if (utf8.encode(text).length > _maxFrameBytes) {
+      return scheduleMicrotask(drop);
+    }
     final frame = (jsonDecode(text) as Map).cast<String, dynamic>();
     sent.add(frame);
     if (_state == _connecting) {

@@ -253,7 +253,11 @@ class ChannelShareRule {
 /// Sharing optimistic writes with the user's own other devices (see
 /// [ChannelsConfig.share]). Needs [ChannelsConfig.relay].
 class ChannelShareConfig {
-  const ChannelShareConfig({required this.tables});
+  const ChannelShareConfig({
+    required this.tables,
+    this.predict = const {},
+    this.confirmTimeoutMs = 20000,
+  });
 
   /// Per table: [ChannelShareRule.all] shares every row,
   /// [ChannelShareRule.where] only the rows its test passes. A table left out
@@ -261,7 +265,23 @@ class ChannelShareConfig {
   /// `-- @channel` mark: these writes only ever reach devices signed in as the
   /// same user.
   final Map<String, ChannelShareRule> tables;
+
+  /// Per table: what the server makes of a write, where that is not the write
+  /// as it stands (an event of the schema moves a value to another field, or
+  /// fills one in). The other devices show this instead, so they show what the
+  /// normal sync will bring, and it counts as confirmed when it does. Gets the
+  /// fields of an update or a create and the row as it was before (null for a
+  /// create). The write itself goes to the server unchanged.
+  final Map<String, ChannelPredictRule> predict;
+
+  /// How long a value, create or delete of the user's other device shows
+  /// without the server confirming it. Longer than for other users: it is the
+  /// user's own word, and what takes long is a slow upload.
+  final int confirmTimeoutMs;
 }
+
+/// See [ChannelShareConfig.predict].
+typedef ChannelPredictRule = Row Function(Row patch, Row? row);
 
 /// Where the room relay (`sp00ky-relay`) is, and how to reach it.
 class ChannelRelayConfig {
@@ -311,8 +331,9 @@ class ChannelsConfig {
   /// Replace the WebRTC transport.
   final ChannelTransportFactory? transport;
 
-  /// How long a peer's persistent value shows without the server confirming
-  /// it.
+  /// How long another user's persistent value shows without the server
+  /// confirming it. For the user's own devices see
+  /// [ChannelShareConfig.confirmTimeoutMs].
   final int confirmTimeoutMs;
 
   /// The room relay this user's devices meet on. One socket per client.
@@ -445,6 +466,8 @@ String? _json(Object? v) {
 
 bool sameValue(Object? a, Object? b) {
   if (identical(a, b) || a == b) return true;
+  // Two texts are compared by the line above, without spelling out long ones.
+  if (a is String && b is String) return false;
   final x = _json(a);
   return x != null && x == _json(b);
 }
@@ -575,7 +598,12 @@ class OverlayEntry {
     required this.from,
     required this.ephemeral,
     required this.expiresAt,
+    this.before = const [],
+    this.synced = unseen,
   });
+
+  /// [synced] while no subscription has shown the row.
+  static const Object unseen = _Unseen();
 
   final Object? value;
   final Hlc hlc;
@@ -587,11 +615,39 @@ class OverlayEntry {
   /// When a persistent peer value stops showing; null for ephemeral and own
   /// values.
   final int? expiresAt;
+
+  /// The peer's values before this one that the server has yet to confirm,
+  /// oldest first. The synced row passes through them on its way here, so one
+  /// of them in it confirms nothing about this value, even where it is the
+  /// same: a switch there and back would show the way out once more.
+  final List<Object?> before;
+
+  /// What the synced row held when last looked at, or [unseen]. Only a change
+  /// of it is news.
+  final Object? synced;
+
+  OverlayEntry _seen(Object? synced, [List<Object?>? before]) => OverlayEntry(
+        value: value,
+        hlc: hlc,
+        from: from,
+        ephemeral: ephemeral,
+        expiresAt: expiresAt,
+        before: before ?? this.before,
+        synced: synced,
+      );
+}
+
+class _Unseen {
+  const _Unseen();
 }
 
 typedef Overlay = Map<String, Map<String, OverlayEntry>>;
 
 const _overlayDepth = 4;
+
+/// Unconfirmed values of one field remembered behind the newest
+/// ([OverlayEntry.before]).
+const _maxBefore = 16;
 
 /// Rows with the overlay folded in, nested related rows included. Untouched
 /// rows (and the list itself, when nothing changed) keep their identity.
@@ -1247,7 +1303,8 @@ class ChannelManager {
         _logger = logger,
         _transportFactory = transport,
         _now = now ?? (() => DateTime.now().millisecondsSinceEpoch),
-        _confirmMs = max(0, config?.confirmTimeoutMs ?? 5000) {
+        _confirmMs = max(0, config?.confirmTimeoutMs ?? 5000),
+        _ownConfirmMs = max(0, config?.share?.confirmTimeoutMs ?? 20000) {
     _peerId = _randomPeerId(random ?? Random.secure());
     _clock = Hlc(0, 0, _peerId);
     final share = config?.share?.tables ?? const <String, ChannelShareRule>{};
@@ -1279,6 +1336,9 @@ class ChannelManager {
   final ChannelTransportFactory? _transportFactory;
   final int Function() _now;
   final int _confirmMs;
+
+  /// The same for the user's own devices.
+  final int _ownConfirmMs;
 
   /// Without it, peers' creates and deletes are ignored.
   final ChannelRows? rows;
@@ -1614,14 +1674,39 @@ class ChannelManager {
     for (final MapEntry(key: field, :value) in patch.entries) {
       final prev = map[field];
       if (prev != null && compareHlc(prev.hlc, msg.hlc) >= 0) continue;
-      final ephemeral = columns[field]?.ephemeral ?? false;
-      map[field] = OverlayEntry(
-        value: value,
-        hlc: msg.hlc,
-        from: from.key,
-        ephemeral: ephemeral,
-        expiresAt: ephemeral ? null : _now() + _confirmMs,
-      );
+      if (columns[field]?.ephemeral ?? false) {
+        map[field] = OverlayEntry(
+            value: value,
+            hlc: msg.hlc,
+            from: from.key,
+            ephemeral: true,
+            expiresAt: null);
+      } else {
+        final before = prev == null || prev.expiresAt == null
+            ? const <Object?>[]
+            : [...prev.before, prev.value];
+        final shown = _syncedRow(rid);
+        final synced = shown != null && shown.containsKey(field)
+            ? shown[field]
+            : OverlayEntry.unseen;
+        // The server was faster, and nothing else is on its way.
+        if (before.isEmpty &&
+            !identical(synced, OverlayEntry.unseen) &&
+            sameValue(synced, value)) {
+          continue;
+        }
+        map[field] = OverlayEntry(
+          value: value,
+          hlc: msg.hlc,
+          from: from.key,
+          ephemeral: false,
+          expiresAt: _now() + _ttl(from),
+          before: before.length > _maxBefore
+              ? before.sublist(before.length - _maxBefore)
+              : before,
+          synced: synced,
+        );
+      }
       touched = true;
     }
     if (map.isNotEmpty) _overlay[rid] = map;
@@ -1667,7 +1752,7 @@ class ChannelManager {
           value;
     }
     unawaited(
-        rows.create(msg.table, rid, persistent, _confirmMs).then((applied) {
+        rows.create(msg.table, rid, persistent, _ttl(from)).then((applied) {
       if (!applied || _closed || ephemeral.isEmpty) return;
       final map = _overlay[rid] ?? <String, OverlayEntry>{};
       for (final MapEntry(key: f, :value) in ephemeral.entries) {
@@ -1707,7 +1792,7 @@ class ChannelManager {
     }
     if (_overlay.remove(rid) != null) _emitFor({rid});
     try {
-      await rows.delete(table, rid, _confirmMs);
+      await rows.delete(table, rid, _ttl(from));
     } catch (error) {
       _logger?.debug('peer delete failed: $error');
     }
@@ -1723,6 +1808,9 @@ class ChannelManager {
     if (interest == null) return _drop(from, 'malformed interest');
     _interest[from.key] = interest;
   }
+
+  /// How long [from]'s word stands without the server's.
+  int _ttl(PeerRef from) => from.user == _user ? _ownConfirmMs : _confirmMs;
 
   bool _accepts(ChannelOp op) {
     final rule = _config?.accept[op.table];
@@ -1855,13 +1943,17 @@ class ChannelManager {
       ChannelOpKind kind, List<Row> rows) {
     final transport = _transport;
     if (transport == null || users.isEmpty) return;
-    final message = ChannelMessage(
-      kind: kind,
-      table: table,
-      id: rid,
-      patch: {for (final e in patch.entries) e.key: encodeValue(e.value)},
-      hlc: hlc,
-    );
+    ChannelMessage messageOf(Row fields) => ChannelMessage(
+          kind: kind,
+          table: table,
+          id: rid,
+          patch: {for (final e in fields.entries) e.key: encodeValue(e.value)},
+          hlc: hlc,
+        );
+    // One message object per audience: the transport sends the same object
+    // once.
+    ChannelMessage? forOthers;
+    ChannelMessage? forOwn;
     for (final MapEntry(:key, value: peer) in _connected.entries.toList()) {
       if (!users.contains(peer.user)) continue;
       // One of the user's own devices that said what it shows, and it is not
@@ -1869,7 +1961,25 @@ class ChannelManager {
       // anyway.
       final interest = peer.user == _user ? _interest[key] : null;
       if (interest != null && !showsRow(interest, table, rows)) continue;
-      transport.send(peer, message);
+      transport.send(
+          peer,
+          peer.user == _user
+              ? forOwn ??= messageOf(_predicted(table, patch, kind, rows.first))
+              : forOthers ??= messageOf(patch));
+    }
+  }
+
+  /// What the user's other devices show for an own write
+  /// ([ChannelShareConfig.predict]).
+  Row _predicted(String table, Row patch, ChannelOpKind kind, Row before) {
+    final rule =
+        kind == ChannelOpKind.delete ? null : _config?.share?.predict[table];
+    if (rule == null) return patch;
+    try {
+      return rule(patch, kind == ChannelOpKind.create ? null : before);
+    } catch (error) {
+      _logger?.warn('channels.share.predict threw for $table: $error');
+      return patch;
     }
   }
 
@@ -1922,14 +2032,21 @@ class ChannelManager {
     }
   }
 
-  Row? _rowOf(String rid) {
+  /// The row as the normal sync delivered it to a subscription, no peer value
+  /// in it.
+  Row? _syncedRow(String rid) {
     for (final tap in _taps) {
       final raw = tap.raw;
       if (raw == null || !_tapIds(tap).contains(rid)) continue;
       final row = _findRow(raw, rid, 0);
-      if (row != null) return applyOverlay([row], _overlay).first;
+      if (row != null) return row;
     }
     return null;
+  }
+
+  Row? _rowOf(String rid) {
+    final row = _syncedRow(rid);
+    return row == null ? null : applyOverlay([row], _overlay).first;
   }
 
   void _emit(_Tap tap) {
@@ -1957,11 +2074,24 @@ class ChannelManager {
       if (fields == null) continue;
       final row = _findRow(raw, rid, 0);
       if (row == null) continue;
-      fields.removeWhere((f, e) =>
-          !e.ephemeral &&
-          e.from != 'self' &&
-          row.containsKey(f) &&
-          sameValue(row[f], e.value));
+      for (final MapEntry(key: f, value: e) in fields.entries.toList()) {
+        if (e.ephemeral || e.from == 'self' || !row.containsKey(f)) continue;
+        final synced = row[f];
+        if (!identical(e.synced, OverlayEntry.unseen) &&
+            sameValue(synced, e.synced)) {
+          continue;
+        }
+        final at = e.before.indexWhere((v) => sameValue(synced, v));
+        if (at >= 0) {
+          // On its way through the values before this one: up to there is
+          // done.
+          fields[f] = e._seen(synced, e.before.sublist(at + 1));
+        } else if (sameValue(synced, e.value)) {
+          fields.remove(f);
+        } else {
+          fields[f] = e._seen(synced);
+        }
+      }
       if (fields.isEmpty) _overlay.remove(rid);
     }
   }

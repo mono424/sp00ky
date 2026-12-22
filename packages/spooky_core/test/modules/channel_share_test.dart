@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:fake_async/fake_async.dart';
 import 'package:logging/logging.dart';
 import 'package:spooky_core/src/modules/channel/channel.dart';
 import 'package:spooky_core/src/modules/query_builder.dart';
@@ -518,6 +519,124 @@ void main() {
       await flush();
       expect(mine.last[0]['view_id'], 'v');
       expect(theirs.last[0]['view_id'], 'v');
+    });
+  });
+
+  group('ChannelManager: the word of an own device', () {
+    (MemoryNet, Device, Device) pair(ChannelsConfig config,
+        [int Function()? now]) {
+      final net = MemoryNet();
+      Device device() => Device('user:a', net.factory,
+          config: config, held: [note('1')], now: now);
+      return (net, device(), device());
+    }
+
+    test('stands for share.confirmTimeoutMs, longer than another user\'s', () {
+      fakeAsync((async) {
+        final (_, phone, laptop) =
+            pair(share, () => async.elapsed.inMilliseconds);
+        final view = laptop.show();
+        async.flushMicrotasks();
+        phone.m.local('note', 'note:1', {'title': 'slow upload'}, null);
+        async.elapse(const Duration(seconds: 15));
+        expect(view.last.single['title'], 'slow upload');
+        async.elapse(const Duration(seconds: 7));
+        expect(view.last.single['title'], 't');
+        phone.m.close();
+        laptop.m.close();
+      });
+    });
+
+    test(
+        'shows what the server will make of a write where the app says so, '
+        'and takes that as confirmed', () async {
+      final (net, phone, laptop) = pair(ChannelsConfig(
+          share: ChannelShareConfig(tables: const {
+        'note': ChannelShareRule.all
+      }, predict: {
+        'note': (patch, row) =>
+            {...patch, 'title': '${row?['folder'] ?? '-'}/${patch['title']}'},
+      })));
+      final seen = <List<Row>>[];
+      final tap = laptop.m.tap(seen.add, laptop.m.interestOf(null));
+      tap.feed([note('1')]);
+      await flush();
+      phone.m.local('note', 'note:1', {'title': 'x'}, null);
+      await flush();
+      expect(seen.last.single['title'], 'a/x');
+      tap.feed([
+        note('1', {'title': 'a/x'})
+      ]);
+      // Confirmed: the next synced value shows, whoever wrote it.
+      tap.feed([
+        note('1', {'title': 'by somebody else'})
+      ]);
+      expect(seen.last.single['title'], 'by somebody else');
+      phone.m.localCreate('note', 'note:2', {'folder': 'a', 'title': 'new'});
+      await flush();
+      expect(net.ops.last.message['patch'], {'folder': 'a', 'title': '-/new'});
+    });
+
+    test('a predict rule that throws sends the write as it is', () async {
+      final (_, phone, laptop) = pair(ChannelsConfig(
+          share: ChannelShareConfig(tables: const {
+        'note': ChannelShareRule.all
+      }, predict: {
+        'note': (_, __) => throw StateError('boom')
+      })));
+      final view = laptop.show();
+      await flush();
+      phone.m.local('note', 'note:1', {'title': 'plain'}, null);
+      await flush();
+      expect(view.last.single['title'], 'plain');
+    });
+
+    test('does not show the way out again after a switch there and back',
+        () async {
+      final (_, phone, laptop) = pair(share);
+      final seen = <Object?>[];
+      final tap = laptop.m.tap((rows) => seen.add(rows.single['title']),
+          laptop.m.interestOf(null));
+      void synced(String title) => tap.feed([
+            note('1', {'title': title})
+          ]);
+      synced('t');
+      await flush();
+      for (final title in ['away', 't', 'away', 't']) {
+        phone.m.local('note', 'note:1', {'title': title}, null);
+      }
+      await flush();
+      seen.clear();
+      // The server gets to them one after the other.
+      ['away', 't', 'away', 't'].forEach(synced);
+      expect(seen, ['t', 't', 't', 't']);
+      synced('later');
+      expect(seen.last, 'later');
+    });
+
+    test('is done as well when the synced row skips a value on the way',
+        () async {
+      final (_, phone, laptop) = pair(share);
+      final seen = <Object?>[];
+      final tap = laptop.m.tap((rows) => seen.add(rows.single['title']),
+          laptop.m.interestOf(null));
+      void synced(String title) => tap.feed([
+            note('1', {'title': title})
+          ]);
+      synced('t');
+      await flush();
+      for (final title in ['1', '2', '3']) {
+        phone.m.local('note', 'note:1', {'title': title}, null);
+      }
+      await flush();
+      ['1', '3', 'later'].forEach(synced);
+      expect(seen.last, 'later');
+      // A write that came through the server first leaves nothing behind.
+      synced('quick');
+      phone.m.local('note', 'note:1', {'title': 'quick'}, null);
+      await flush();
+      synced('next');
+      expect(seen.last, 'next');
     });
   });
 

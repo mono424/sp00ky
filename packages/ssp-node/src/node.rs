@@ -2282,6 +2282,7 @@ impl SspNode {
                     cleanup.push(crate::edges::PublicationCleanup::DropUser(payload.id.clone()));
                 }
             }
+            cleanup.extend(raise_ledger(circuit.take_made_up_row_versions()));
             let enqueue = web_time::Instant::now();
             self.edge_update_tx.enqueue(permit, deltas, &circuit, source, false, cleanup);
             ingest_stages.enqueue_ms = enqueue.elapsed().as_secs_f64() * 1000.0;
@@ -3298,6 +3299,25 @@ async fn keep_view_metrics_dirty(view_metrics: &crate::view_metrics::ViewMetrics
 
 fn valid_record_id(id: &str) -> bool {
     matches!(id.split_once(':'), Some((t, k)) if !t.is_empty() && !k.is_empty())
+}
+
+/// Raise the ledger rows of `versions` (see `Circuit::take_made_up_row_versions`)
+/// to the versions the views name those records with, so the next write of one
+/// goes on from there. One statement, in queue order behind the edges that
+/// carry them. A ledger row that is gone, still under its old random id, or
+/// further by now stays as it is.
+pub(crate) fn raise_ledger(versions: Vec<(String, i64)>) -> Option<crate::edges::PublicationCleanup> {
+    let rows = versions
+        .iter()
+        .filter(|(id, _)| valid_record_id(id))
+        .map(|(id, version)| format!("{{ key: _00_version:[{id}], version: {version} }}"))
+        .collect::<Vec<_>>();
+    (!rows.is_empty()).then(|| {
+        crate::edges::PublicationCleanup::Statement(format!(
+            "FOR $r IN [{}] {{ UPDATE $r.key SET version = $r.version WHERE version < $r.version RETURN NONE }}",
+            rows.join(", ")
+        ))
+    })
 }
 
 /// Edge cleanup a deleted row owes beyond its own view deltas: every edge to

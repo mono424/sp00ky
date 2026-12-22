@@ -162,6 +162,9 @@ pub struct Circuit {
     /// so the two are counted apart rather than pooled into one number that
     /// can only be reported as a guess.
     synthesized_row_versions_missing: u64,
+    /// The versions the floor made up since the shell last asked, by record
+    /// (`take_made_up_row_versions`).
+    made_up_row_versions: Vec<(String, i64)>,
     /// Per-table raw `PERMISSIONS FOR select WHERE <expr>` text, loaded from
     /// SurrealDB at boot. The registration pipeline routes each scan's
     /// permission through the same converter that handles user queries and
@@ -211,6 +214,10 @@ pub struct Circuit {
 /// How long a built index outlives its last reader before
 /// [`Circuit::release_unused_indexes`] frees it.
 pub const INDEX_IDLE_RELEASE: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Made-up versions kept for the shell to fetch. Past it they are only
+/// counted: a row left out gets its ledger raised at its next made-up one.
+const MAX_MADE_UP_ROW_VERSIONS: usize = 4096;
 
 /// The idle grace every new or restored circuit starts with:
 /// [`INDEX_IDLE_RELEASE`], unless `SPKY_SSP_INDEX_IDLE_RELEASE_SECS` names
@@ -507,6 +514,7 @@ impl Circuit {
             rv_floor: 0,
             synthesized_row_versions: 0,
             synthesized_row_versions_missing: 0,
+            made_up_row_versions: Vec::new(),
             permissions: HashMap::new(),
             link_targets: HashMap::new(),
             opaque_fields: HashMap::new(),
@@ -2194,6 +2202,7 @@ impl Circuit {
             rv_floor: 0,
             synthesized_row_versions: 0,
             synthesized_row_versions_missing: 0,
+            made_up_row_versions: Vec::new(),
             permissions: HashMap::new(),
             // Re-seeded from INFO FOR DB / INFO FOR TABLE after restore, same as
             // `permissions` (none of the three is part of the serialized snapshot).
@@ -2327,6 +2336,33 @@ impl Circuit {
         self.synthesized_row_versions_missing
     }
 
+    /// The made-up versions a stored row carries now, since the last call.
+    ///
+    /// The shell raises the ledger (`_00_version`) to them. Without that the
+    /// two counts stay apart for good: the ledger goes on from its own number,
+    /// every later write of the row arrives below the stored one and gets a
+    /// made-up version again, and a client that checks what it holds against
+    /// the ledger takes each of its own writes for a conflict. A circuit
+    /// rebuilt from the ledger would then number the row far lower than
+    /// clients hold it, and they would ignore its changes.
+    ///
+    /// A replayed body that changed nothing landed nowhere, so its version is
+    /// left out.
+    pub fn take_made_up_row_versions(&mut self) -> Vec<(String, i64)> {
+        let made_up = std::mem::take(&mut self.made_up_row_versions);
+        made_up
+            .into_iter()
+            .filter(|(id, version)| {
+                id.split_once(':').is_some_and(|(table, raw)| {
+                    self.store
+                        .collections
+                        .get(table)
+                        .is_some_and(|coll| coll.rows.rv_of(raw) == Some(*version))
+                })
+            })
+            .collect()
+    }
+
     /// Stamp `data` with a version subscribers will act on.
     ///
     /// `_00_rv` is the one thing a subscribed client compares against its local
@@ -2377,6 +2413,9 @@ impl Circuit {
         self.synthesized_row_versions += 1;
         if incoming.is_none() {
             self.synthesized_row_versions_missing += 1;
+        }
+        if self.made_up_row_versions.len() < MAX_MADE_UP_ROW_VERSIONS {
+            self.made_up_row_versions.push((format!("{table}:{raw}"), next));
         }
         if let Sp00kyValue::Object(map) = &mut data {
             map.insert("_00_rv".to_string(), Sp00kyValue::Int(next));

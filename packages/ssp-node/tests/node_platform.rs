@@ -2897,6 +2897,58 @@ async fn ingest_floors_missing_or_stale_row_versions() {
     assert_eq!(h.node.processor.read().await.synthesized_row_versions(), 2);
 }
 
+/// A made-up version goes back into the ledger, so the next write of the row
+/// is stamped above it and the ledger, the views and the clients count alike
+/// again. Without it the row was made up a version on every write from then on
+/// (whitepawn, 2026-12-22: ledger 127, edges 1344472).
+#[tokio::test]
+async fn a_made_up_row_version_raises_the_ledger() {
+    for batch in [false, true] {
+        let h = build(HarnessOpts::default()).await;
+        h.node.apply_circuit_policy().await;
+        h.raw_db
+            .query("CREATE _00_version:[thread:1] SET record_id = thread:1, version = 6; CREATE _00_version:[thread:2] SET record_id = thread:2, version = 50;")
+            .await
+            .unwrap();
+        let ledger = |id: &'static str| {
+            let db = h.raw_db.clone();
+            async move {
+                let mut r = db.query(format!("RETURN _00_version:[{id}].version")).await.unwrap();
+                r.take::<Option<i64>>(0).unwrap()
+            }
+        };
+        let send = |records: Vec<serde_json::Value>| {
+            let node = h.node.clone();
+            async move {
+                if batch {
+                    let r = node.route(authed(Method::Post, "/ingest/batch", json!({ "records": records }))).await.unwrap();
+                    assert_eq!(r.status, 200, "{:?}", json_of(&r));
+                } else {
+                    for record in records {
+                        let r = node.route(authed(Method::Post, "/ingest", record)).await.unwrap();
+                        assert_eq!(r.status, 200, "{:?}", json_of(&r));
+                    }
+                }
+            }
+        };
+        let row = |op: &str, id: &str, title: &str, rv: i64| json!({ "table": "thread", "op": op, "id": id, "record": { "title": title, "_00_rv": rv } });
+
+        send(vec![row("CREATE", "thread:1", "a", 6), row("CREATE", "thread:2", "a", 50)]).await;
+        // thread:1 changes without its version moving; thread:2 is replayed.
+        send(vec![row("UPDATE", "thread:1", "b", 6), row("UPDATE", "thread:2", "a", 50)]).await;
+        publication_drained(&h).await;
+        let shown = h.node.processor.read().await.store.get_record_version_by_key("thread:1");
+        assert_eq!(shown, Some(51), "above every version seen so far");
+        assert_eq!(ledger("thread:1").await, Some(51));
+        assert_eq!(ledger("thread:2").await, Some(50), "a replay that landed nowhere raises nothing");
+
+        // The next write is stamped from the raised ledger and needs no floor.
+        let made_up = h.node.processor.read().await.synthesized_row_versions();
+        send(vec![row("UPDATE", "thread:1", "c", 52)]).await;
+        assert_eq!(h.node.processor.read().await.synthesized_row_versions(), made_up);
+    }
+}
+
 #[tokio::test]
 async fn reload_repairs_versions_deleted_memberships_and_shared_empty_views() {
     let h = build(HarnessOpts { merge_views: true, ..Default::default() }).await;

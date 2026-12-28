@@ -285,6 +285,11 @@ once) produced one transaction per record, so SurrealDB fired a <code>LIVE</code
 notification per record and a connecting client streamed its whole window
 over seconds of serialized round-trips. Batching collapses that into a
 few <code>LIVE</code> deliveries.</p>
+<p>Several new edges of one view go out as <code>INSERT RELATION</code> statements of up
+to 100 rows, which costs SurrealDB a fraction of one <code>RELATE</code> per row. The
+edges of a view that ends are deleted 100 at a time, each step in its own
+short transaction, so a big view that closes does not hold up everyone
+else’s updates.</p>
 <p>The window is set by <code>SPKY_SSP_QUERY_UPDATE_THROTTLE_MS</code> (default <code>20</code>;
 <code>0</code> starts each publication immediately). It is an idle-to-active debounce:
 updates that arrive while a publication is in flight are merged into the

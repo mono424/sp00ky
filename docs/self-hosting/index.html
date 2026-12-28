@@ -53,11 +53,14 @@ service and point your proxy at <code>surrealdb:8000</code> instead.</p><div cla
   surrealdb:
     image: surrealdb/surrealdb:v3.1.0-beta.3
     user: root
-    command: start --allow-all rocksdb:/data/db
+    command: start --bind 0.0.0.0:8000 --allow-all rocksdb:/data/db
     environment:
       SURREAL_USER: root
       SURREAL_PASS: ${SURREAL_PASS}
       SURREAL_CAPS_ALLOW_EXPERIMENTAL: files,surrealism
+      # Room for a big list's live notifications. At the default of 100,
+      # SurrealDB closes the client's WebSocket when one opens.
+      SURREAL_WEBSOCKET_RESPONSE_CHANNEL_SIZE: &#34;4096&#34;
     volumes:
       - surrealdb:/data
     restart: unless-stopped
@@ -103,11 +106,14 @@ volumes:
 <span class="line"><span style="--shiki-light:#22863A;--shiki-dark:#85E89D">  surrealdb</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8">:</span></span>
 <span class="line"><span style="--shiki-light:#22863A;--shiki-dark:#85E89D">    image</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8">: </span><span style="--shiki-light:#032F62;--shiki-dark:#9ECBFF">surrealdb/surrealdb:v3.1.0-beta.3</span></span>
 <span class="line"><span style="--shiki-light:#22863A;--shiki-dark:#85E89D">    user</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8">: </span><span style="--shiki-light:#032F62;--shiki-dark:#9ECBFF">root</span></span>
-<span class="line"><span style="--shiki-light:#22863A;--shiki-dark:#85E89D">    command</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8">: </span><span style="--shiki-light:#032F62;--shiki-dark:#9ECBFF">start --allow-all rocksdb:/data/db</span></span>
+<span class="line"><span style="--shiki-light:#22863A;--shiki-dark:#85E89D">    command</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8">: </span><span style="--shiki-light:#032F62;--shiki-dark:#9ECBFF">start --bind 0.0.0.0:8000 --allow-all rocksdb:/data/db</span></span>
 <span class="line"><span style="--shiki-light:#22863A;--shiki-dark:#85E89D">    environment</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8">:</span></span>
 <span class="line"><span style="--shiki-light:#22863A;--shiki-dark:#85E89D">      SURREAL_USER</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8">: </span><span style="--shiki-light:#032F62;--shiki-dark:#9ECBFF">root</span></span>
 <span class="line"><span style="--shiki-light:#22863A;--shiki-dark:#85E89D">      SURREAL_PASS</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8">: </span><span style="--shiki-light:#032F62;--shiki-dark:#9ECBFF">${SURREAL_PASS}</span></span>
 <span class="line"><span style="--shiki-light:#22863A;--shiki-dark:#85E89D">      SURREAL_CAPS_ALLOW_EXPERIMENTAL</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8">: </span><span style="--shiki-light:#032F62;--shiki-dark:#9ECBFF">files,surrealism</span></span>
+<span class="line"><span style="--shiki-light:#6A737D;--shiki-dark:#6A737D">      # Room for a big list's live notifications. At the default of 100,</span></span>
+<span class="line"><span style="--shiki-light:#6A737D;--shiki-dark:#6A737D">      # SurrealDB closes the client's WebSocket when one opens.</span></span>
+<span class="line"><span style="--shiki-light:#22863A;--shiki-dark:#85E89D">      SURREAL_WEBSOCKET_RESPONSE_CHANNEL_SIZE</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8">: </span><span style="--shiki-light:#032F62;--shiki-dark:#9ECBFF">"4096"</span></span>
 <span class="line"><span style="--shiki-light:#22863A;--shiki-dark:#85E89D">    volumes</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8">:</span></span>
 <span class="line"><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8">      - </span><span style="--shiki-light:#032F62;--shiki-dark:#9ECBFF">surrealdb:/data</span></span>
 <span class="line"><span style="--shiki-light:#22863A;--shiki-dark:#85E89D">    restart</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8">: </span><span style="--shiki-light:#032F62;--shiki-dark:#9ECBFF">unless-stopped</span></span>

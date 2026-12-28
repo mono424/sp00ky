@@ -381,6 +381,21 @@ pub struct SspRetireResponse {
     pub drained: bool,
 }
 
+/// `POST /handover/catch-up`, sent to a ready standby while its predecessor
+/// still serves. The standby registers every view it has not heard of yet: the
+/// ones clients opened while it was booting, which it got no copy of. Building
+/// their indexes can take minutes, and this is the moment when nobody waits
+/// for it. Empty body; answered once nothing is missing. Repeatable.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SspCatchUpRequest {}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SspCatchUpResponse {
+    /// Views this call registered.
+    #[serde(default)]
+    pub registered: usize,
+}
+
 /// `POST /handover/promote`, sent to the standby once its predecessor has
 /// retired. The standby compares the predecessor's digests with its own,
 /// republishes only the views that differ (or that the predecessor never

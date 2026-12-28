@@ -95,6 +95,9 @@ pub enum RouteId {
     /// Blue/green handover (scheduler -> SSP, `ssp_protocol::SspRetireRequest`):
     /// stop serving, drain, report membership digests.
     HandoverRetire,
+    /// Blue/green handover: a standby registers the views it missed while its
+    /// predecessor still serves (`SspCatchUpRequest`).
+    HandoverCatchUp,
     /// Blue/green handover: a standby takes over (`SspPromoteRequest`).
     HandoverPromote,
     /// Blue/green handover: undo a retire whose promotion failed.
@@ -138,6 +141,7 @@ impl RouteId {
             (Post, ["impersonate", "mint"]) => RouteId::ImpersonateMint,
             (Post, ["impersonate", "users"]) => RouteId::ImpersonateUsers,
             (Post, ["handover", "retire"]) => RouteId::HandoverRetire,
+            (Post, ["handover", "catch-up"]) => RouteId::HandoverCatchUp,
             (Post, ["handover", "promote"]) => RouteId::HandoverPromote,
             (Post, ["handover", "resume"]) => RouteId::HandoverResume,
             (Put, ["backends"]) => RouteId::BackendsUpdate,
@@ -182,6 +186,7 @@ mod tests {
             (Method::Put, "/backends", RouteId::BackendsUpdate),
             (Method::Post, "/impersonate/mint", RouteId::ImpersonateMint),
             (Method::Post, "/handover/retire", RouteId::HandoverRetire),
+            (Method::Post, "/handover/catch-up", RouteId::HandoverCatchUp),
             (Method::Post, "/handover/promote", RouteId::HandoverPromote),
             (Method::Post, "/handover/resume", RouteId::HandoverResume),
             (Method::Get, "/backup/status/b1", RouteId::BackupStatusById { backup_id: "b1".into() }),
@@ -204,6 +209,7 @@ mod tests {
         assert!(RouteId::DebugHeartbeat.requires_auth());
         assert!(RouteId::ImpersonateMint.requires_auth());
         assert!(RouteId::HandoverRetire.requires_auth());
+        assert!(RouteId::HandoverCatchUp.requires_auth());
         assert!(RouteId::HandoverPromote.requires_auth());
         assert!(RouteId::HandoverResume.requires_auth());
         assert!(!RouteId::Health.requires_auth());

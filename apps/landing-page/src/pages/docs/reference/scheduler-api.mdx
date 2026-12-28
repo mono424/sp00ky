@@ -841,24 +841,31 @@ Start the new SSP with its own `SPKY_SSP_ID` and advertise address, the same
 row-checkpoint directory (`SPKY_SSP_SNAPSHOT_DIR`), its own
 `SPKY_SSP_ARENA_DIR`, and `SPKY_SSP_REPLACES` set to the id of the SSP it
 replaces. It registers as that SSP's **standby**: it loads its rows (warm,
-from the shared checkpoints), follows every event and receives a copy of every
-view registration, but gets no views or jobs and writes nothing. Once it has
-caught up the scheduler promotes it:
+from the shared checkpoints), follows every event and, once ready, receives a
+copy of every view registration, but gets no views or jobs and writes nothing.
+Then the scheduler promotes it:
 
-1. View registrations are held for the swap.
-2. The old SSP is taken off the live path and asked to retire
+1. While the old SSP still serves, the standby registers the views clients
+   opened during its boot and builds their indexes
+   (`POST /handover/catch-up`). On large tables this can take minutes; nobody
+   waits for it. After 7 minutes the swap goes on without it, and the views
+   still missing are registered in step 4.
+2. View registrations are held for the swap, and the standby catches up once
+   more on the ones that were still under way. The old SSP goes on publishing.
+3. The old SSP is taken off the live path and asked to retire
    (`POST /handover/retire`): it drains its publication queue and answers with
    a membership digest per view.
-3. The standby is promoted (`POST /handover/promote`): it republishes only the
+4. The standby is promoted (`POST /handover/promote`): it republishes only the
    views whose membership differs from the old SSP's, then publishes like any
    SSP. Views move to it and registrations resume.
-4. The old SSP stays `retired` (it keeps heartbeating so jobs it is still
+5. The old SSP stays `retired` (it keeps heartbeating so jobs it is still
    running are not re-run) until you stop it.
 
 If the swap fails, the old SSP is resumed and gets back every event it missed.
 
 A standby whose predecessor is still coming up (re-registering after a
-scheduler restart) waits for it. One whose predecessor is not registered at
+scheduler restart), or that is behind on ingest itself, is promoted once that is
+over. One whose predecessor is not registered at
 all takes over as an ordinary SSP, and the predecessor is refused with a `409`
 if it tries to register again, so the two never serve side by side.
 
@@ -878,7 +885,8 @@ The pool as a handover watches it, plus the last promotions:
 }
 ```
 
-`state` is one of `bootstrapping`, `replaying`, `ready`, `lagging`,
+A promotion's `phase` is one of `catching_up`, `holding`, `retiring`,
+`promoting`, `done`, `failed`. `state` is one of `bootstrapping`, `replaying`, `ready`, `lagging`,
 `retiring`, `retired`. The swap is complete when the new SSP is `ready` with
 `standby: false` and the old one is `retired` or gone.
 

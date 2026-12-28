@@ -1,10 +1,11 @@
-//! Blue/green SSP handover: standby, retire, promote, resume.
+//! Blue/green SSP handover: standby, catch-up, retire, promote, resume.
 //!
 //! A replacement SSP registers with `replaces: <live ssp>` and, when the
 //! scheduler answers `standby: true`, boots like any SSP but writes nothing to
 //! the database: it follows ingest and the registration set (the scheduler
 //! forwards it a shadow of every register/unregister) so its circuit tracks
-//! its predecessor's. Once it has caught up the scheduler retires the
+//! its predecessor's. Once it is ready the scheduler has it register the views
+//! that were opened while it booted ([`SspNode::handover_catch_up`]), retires the
 //! predecessor, which drains its publication queue and reports the membership
 //! digest of every registration, and then promotes the standby, which
 //! republishes only the registrations whose digest it does not reproduce.
@@ -30,7 +31,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tracing::{info, warn};
 
-use ssp_protocol::{SspPromoteRequest, SspPromoteResponse, SspRetireRequest, SspRetireResponse};
+use ssp_protocol::{SspCatchUpResponse, SspPromoteRequest, SspPromoteResponse, SspRetireRequest, SspRetireResponse};
 
 use crate::api::{ApiRequest, ApiResponse};
 use crate::node::SspNode;
@@ -91,6 +92,13 @@ impl SspNode {
             return err_json(422, "bad_body", "invalid retire payload");
         };
         match self.handover_retire(body, drain).await {
+            Ok(resp) => ApiResponse::json(200, json!(resp)),
+            Err(refused) => refused,
+        }
+    }
+
+    pub(crate) async fn handover_catch_up_handler(&self) -> ApiResponse {
+        match self.handover_catch_up().await {
             Ok(resp) => ApiResponse::json(200, json!(resp)),
             Err(refused) => refused,
         }
@@ -174,6 +182,95 @@ impl SspNode {
         ApiResponse::json(200, json!({ "status": status, "resumed": resumed }))
     }
 
+    /// `POST /handover/catch-up`: register every view of `_00_query` this
+    /// standby does not hold, while its predecessor still serves.
+    ///
+    /// The scheduler copies registrations to a standby only once it is ready,
+    /// so a view opened while it booted is unknown to it. Left to the
+    /// promotion, those views were registered after the predecessor had
+    /// stopped, and building their indexes kept live updates from everybody
+    /// for minutes. Here nobody waits for it: ingest goes on between the build
+    /// steps, and nothing is written to the database.
+    ///
+    /// Reads the rows again until nothing is missing, so a view opened during
+    /// a long build is picked up too. A row that cannot be registered
+    /// (quarantined, no query text, refused) is tried once. Not standby: 200
+    /// with zeros, nothing done.
+    pub async fn handover_catch_up(&self) -> Result<SspCatchUpResponse, ApiResponse> {
+        let mut registered = 0;
+        if !self.is_standby() {
+            return Ok(SspCatchUpResponse { registered });
+        }
+        self.require_ready_standby().await?;
+        let started = web_time::Instant::now();
+        let mut tried: HashSet<String> = HashSet::new();
+        loop {
+            let rows = self.read_persisted_views().await.map_err(|e| {
+                warn!(error = %e, "Catch-up aborted: could not read _00_query");
+                err_json(503, "db_error", format!("could not read _00_query: {e}"))
+            })?;
+            let missing: Vec<&String> = {
+                let circuit = self.processor.read().await;
+                rows.keys().filter(|id| !tried.contains(*id) && circuit.registration(id).is_none()).collect()
+            };
+            if missing.is_empty() {
+                break;
+            }
+            info!(views = missing.len(), "Catching up: registering views opened while this standby booted");
+            for id in missing {
+                registered += usize::from(self.register_missed_view(&rows[id]).await);
+                tried.insert(id.clone());
+            }
+        }
+        info!(registered, ms = started.elapsed().as_millis() as u64, "Standby holds every registered view");
+        Ok(SspCatchUpResponse { registered })
+    }
+
+    async fn require_ready_standby(&self) -> Result<(), ApiResponse> {
+        match *self.status.read().await {
+            SspStatus::Ready => Ok(()),
+            status => Err(err_json(503, error_codes::NOT_READY, format!("standby is in {status:?} state"))),
+        }
+    }
+
+    /// Register one persisted view this standby does not hold, without
+    /// publishing it. Its indexes are built first, a step at a time under the
+    /// read lock like a live registration's, so ingest is never held for
+    /// longer than a step. Returns whether it is registered now and was not
+    /// before.
+    async fn register_missed_view(&self, row: &Value) -> bool {
+        let prepared = crate::bootstrap::prepare_persisted_view(&*self.processor.read().await, row);
+        let Some(view) = prepared else { return false };
+        while self.is_standby() {
+            let (done, _) = self.processor.read().await.prewarm_query_indexes_step(
+                &view.plan,
+                view.safe_params.as_ref(),
+                crate::node::INDEX_BUILD_STEP,
+            );
+            if done {
+                break;
+            }
+            crate::node::yield_now().await;
+        }
+        let id = {
+            let mut circuit = self.processor.write().await;
+            // Under the lock a promotion flips standby under: a view that
+            // appeared after it would never be published. Under the same lock,
+            // the scheduler's copy of the registration may have got here first.
+            if !self.is_standby()
+                || *self.status.read().await != SspStatus::Ready
+                || circuit.registration(&view.plan.id).is_some()
+            {
+                return false;
+            }
+            crate::bootstrap::register_persisted_view(&mut circuit, row)
+        };
+        let Some(id) = id else { return false };
+        self.platform.telemetry.gauge_add("view_count", 1);
+        self.view_metrics.write().await.entry(id).or_default();
+        true
+    }
+
     /// `POST /handover/promote`: this standby takes over from its retired
     /// predecessor.
     ///
@@ -194,10 +291,7 @@ impl SspNode {
         if !self.is_standby() {
             return Ok(SspPromoteResponse::default());
         }
-        let status = *self.status.read().await;
-        if status != SspStatus::Ready {
-            return Err(err_json(503, error_codes::NOT_READY, format!("standby is in {status:?} state")));
-        }
+        self.require_ready_standby().await?;
         let digests: Option<HashMap<String, String>> = req
             .digests
             .map(|d| d.into_iter().map(|(id, digest)| (ssp::canonical_query_id(&id), digest)).collect());
@@ -224,6 +318,19 @@ impl SspNode {
         } else {
             None
         };
+        // A view the predecessor held and this standby still lacks (opened
+        // after the catch-up, its copy lost on the way, or no catch-up from an
+        // older scheduler) is registered from its row, as a boot would. A row
+        // that is gone is skipped. Before the critical section: an index built
+        // inside it would hold every write.
+        let mut registered_late = 0;
+        if let (Some(digests), Some(rows)) = (&digests, &rows) {
+            for id in digests.keys().filter(|id| kept(id) && !registered.contains(*id)) {
+                if let Some(row) = rows.get(id) {
+                    registered_late += usize::from(self.register_missed_view(row).await);
+                }
+            }
+        }
 
         // 2. The critical section.
         let publication = self.publication_gate.lock().await;
@@ -234,7 +341,6 @@ impl SspNode {
         };
         let mut dropped_ids = Vec::new();
         let mut vanished_ids = Vec::new();
-        let mut registered_ids = Vec::new();
         let (metadata, views) = {
             let mut circuit = self.processor.write().await;
             if !self.is_standby() {
@@ -254,24 +360,7 @@ impl SspNode {
                 }
             }
 
-            // 2b. Registrations the predecessor held and this standby does
-            //     not (a shadow registration that never arrived): register
-            //     them from their rows, as a boot would. A row that is gone
-            //     is skipped.
-            if let (Some(digests), Some(rows)) = (&digests, &rows) {
-                for id in digests.keys() {
-                    if !kept(id) || circuit.registration(id).is_some() {
-                        continue;
-                    }
-                    if let Some(row) = rows.get(id) {
-                        if let Some(id) = crate::bootstrap::register_persisted_view(&mut circuit, row) {
-                            registered_ids.push(id);
-                        }
-                    }
-                }
-            }
-
-            // 2c. Compare. Republish what the digests do not vouch for; drop
+            // 2b. Compare. Republish what the digests do not vouch for; drop
             //     an unvouched registration whose row is gone (swept by the
             //     predecessor's TTL sweep, which a standby never hears of).
             let mine = circuit.membership_digests();
@@ -290,7 +379,7 @@ impl SspNode {
                 circuit.detach_subscriber(id);
             }
 
-            // 2d. Snapshot what to republish, at this exact point.
+            // 2c. Snapshot what to republish, at this exact point.
             let mut deltas = Vec::with_capacity(republish.len());
             for id in &republish {
                 let Some((graph, auth)) = circuit.registration(id) else { continue };
@@ -300,7 +389,7 @@ impl SspNode {
             }
             let metadata: Vec<(String, usize)> = deltas.iter().map(|d| (d.query_id.clone(), d.row_count)).collect();
 
-            // 2e. Out of standby, then the snapshots, still under the lock.
+            // 2d. Out of standby, then the snapshots, still under the lock.
             self.edge_update_tx.set_standby(false);
             if deltas.is_empty() {
                 drop(permit);
@@ -331,13 +420,10 @@ impl SspNode {
             for id in dropped_ids.iter().chain(&vanished_ids) {
                 metrics.remove(id);
             }
-            for id in &registered_ids {
-                metrics.entry(id.clone()).or_default();
-            }
         }
-        let net = registered_ids.len() as i64 - (dropped_ids.len() + vanished_ids.len()) as i64;
-        if net != 0 {
-            self.platform.telemetry.gauge_add("view_count", net);
+        let gone = (dropped_ids.len() + vanished_ids.len()) as i64;
+        if gone != 0 {
+            self.platform.telemetry.gauge_add("view_count", -gone);
         }
         self.job_dispatcher.set_paused(false);
 
@@ -346,7 +432,7 @@ impl SspNode {
             republished = metadata.len(),
             dropped = dropped_ids.len(),
             vanished = vanished_ids.len(),
-            registered = registered_ids.len(),
+            registered = registered_late,
             digests = digests.as_ref().map(|d| d.len() as i64).unwrap_or(-1),
             "Promoted out of standby: publishing"
         );

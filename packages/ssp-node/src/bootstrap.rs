@@ -480,13 +480,13 @@ pub fn persisted_view_key(view_row: &Value) -> Option<String> {
     Some(view_id.strip_prefix("_00_query:").unwrap_or(&view_id).to_string())
 }
 
-/// Register one persisted `_00_query` row into `circuit` the way a boot does:
-/// prepared against the circuit's current schema, attached to an existing
-/// graph when merging finds one computing the same thing, and with no
-/// publication (the caller decides what, if anything, to publish). Returns
-/// the canonical registration id, or `None` when the row is unusable,
-/// quarantined, or its registration is refused (logged).
-pub fn register_persisted_view(circuit: &mut Circuit, view_row: &Value) -> Option<String> {
+/// A persisted `_00_query` row prepared against a circuit's current schema.
+/// `None` when the row is unusable, quarantined, or its registration is
+/// refused (logged).
+pub(crate) fn prepare_persisted_view(
+    circuit: &Circuit,
+    view_row: &Value,
+) -> Option<ssp::service::view::DbspRegistrationData> {
     let raw_id = persisted_view_key(view_row)?;
     // Quarantined by an earlier process: its edges cannot be written, so a
     // graph for it would only produce publications that fail (see
@@ -510,18 +510,26 @@ pub fn register_persisted_view(circuit: &mut Circuit, view_row: &Value) -> Optio
         "lastActiveAt": get("lastActiveAt"),
         "params": view_row.get("params").cloned().unwrap_or(json!({})),
     });
-    let data = match ssp::service::view::prepare_registration_dbsp(
+    ssp::service::view::prepare_registration_dbsp(
         payload,
         circuit.permissions(),
         circuit.link_targets(),
         circuit.opaque_fields(),
-    ) {
-        Ok(data) => data,
-        Err(e) => {
-            warn!(target: "ssp::policy", view_id = %raw_id, error = %e, "Failed to re-register view");
-            return None;
-        }
-    };
+    )
+    .map_err(|e| warn!(target: "ssp::policy", view_id = %raw_id, error = %e, "Failed to re-register view"))
+    .ok()
+}
+
+/// Register one persisted `_00_query` row into `circuit` the way a boot does:
+/// prepared against the circuit's current schema, attached to an existing
+/// graph when merging finds one computing the same thing, and with no
+/// publication (the caller decides what, if anything, to publish). Returns
+/// the canonical registration id, or `None` when [`prepare_persisted_view`]
+/// refuses the row.
+pub fn register_persisted_view(circuit: &mut Circuit, view_row: &Value) -> Option<String> {
+    let data = prepare_persisted_view(circuit, view_row)?;
+    let raw_id = persisted_view_key(view_row)?;
+    let auth_id = view_row.get("auth_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let query_id = data.plan.id.clone();
     // Merge here as well as on the live path, or every restart un-merges the
     // whole tenant: these rows are exactly the registrations that were

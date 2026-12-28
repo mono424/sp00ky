@@ -8,9 +8,15 @@
 //! registration and teardown sent to blue, and writes nothing to the
 //! database. It is never chosen for a view or a job.
 //!
-//! Once green is caught up, [`promote`] swaps them:
+//! Once green is ready, [`promote`] swaps them:
 //!
-//! 1. Hold view registrations (`view_gate`), so none lands mid-swap.
+//! 0. `POST /handover/catch-up` to green, while blue serves on: green registers
+//!    the views clients opened while it was booting, which it got no copy of,
+//!    and builds their indexes. That can take minutes. Done after step 3
+//!    instead, nobody would get a live update for that long.
+//! 1. Hold view registrations (`view_gate`), so none lands mid-swap, and ask
+//!    green to catch up once more: the registrations blue was still working on
+//!    in step 0 are complete now. Blue goes on delivering live updates.
 //! 2. Take blue off the live path (`Retiring`: its events queue, so a failed
 //!    swap can hand them back) and wait for the fan-out to settle.
 //! 3. `POST /handover/retire` to blue: it stops taking work, drains its
@@ -44,6 +50,15 @@ use crate::transport::HttpTransport;
 /// Deadline for blue's retire, which drains its publication queue (the SSP
 /// caps that at 60 s by default).
 const RETIRE_TIMEOUT: Duration = Duration::from_secs(90);
+/// Longest wait for green's catch-up. Past it the swap goes on, and the
+/// promotion registers what is left. Together with green's boot this has to
+/// stay well below the control plane's deadline for the whole swap (15 min).
+const CATCH_UP_TIMEOUT: Duration = Duration::from_secs(420);
+/// Longest wait for the second catch-up, which holds new registrations. Only
+/// the views opened in the last moments of the first are left for it.
+const HELD_CATCH_UP_TIMEOUT: Duration = Duration::from_secs(60);
+const CATCH_UP_RETRY: Duration = Duration::from_secs(2);
+const CATCH_UP_TRIES: usize = 3;
 /// Deadline for green's promote, which may republish views.
 const PROMOTE_TIMEOUT: Duration = Duration::from_secs(300);
 /// Promotions kept for `/handover/ssps`.
@@ -74,7 +89,7 @@ impl Default for SspHandover {
 pub struct PromotionReport {
     pub standby: String,
     pub predecessor: String,
-    /// `holding` | `retiring` | `promoting` | `done` | `failed`
+    /// `catching_up` | `holding` | `retiring` | `promoting` | `done` | `failed`
     pub phase: String,
     pub error: Option<String>,
     pub started_ms: u64,
@@ -162,18 +177,18 @@ pub struct PromoteDeps {
     pub ingest: IngestState,
 }
 
-/// How often a standby whose predecessor is still coming up asks again.
-const WAIT_FOR_PREDECESSOR: Duration = Duration::from_secs(3);
+/// How often a promotion that cannot run yet is tried again.
+const NOT_YET_RETRY: Duration = Duration::from_secs(3);
 
 /// Start promoting `standby` in the background, if it is a ready standby.
 /// While its predecessor is still coming up (re-registering after a scheduler
-/// restart), it waits and tries again.
+/// restart) or the standby is behind on ingest, it waits and tries again.
 pub fn spawn_promotion(deps: PromoteDeps, standby: String) {
     tokio::spawn(async move {
         loop {
             match promote(&deps, &standby).await {
                 Ok(Promotion::Done) => return,
-                Ok(Promotion::WaitForPredecessor) => tokio::time::sleep(WAIT_FOR_PREDECESSOR).await,
+                Ok(Promotion::NotYet) => tokio::time::sleep(NOT_YET_RETRY).await,
                 Err(e) => {
                     error!(standby = %standby, error = %e, "SSP promotion failed; the predecessor keeps serving");
                     return;
@@ -188,8 +203,45 @@ pub fn spawn_promotion(deps: PromoteDeps, standby: String) {
 pub enum Promotion {
     /// Promoted, or nothing to do (not a standby any more).
     Done,
-    /// The predecessor is registered but not serving yet: ask again shortly.
-    WaitForPredecessor,
+    /// The predecessor is registered but not serving yet, or the standby is
+    /// behind on ingest: ask again shortly.
+    NotYet,
+}
+
+/// The two SSPs of a swap, as the pool has them.
+struct Swap {
+    predecessor: String,
+    /// `None` when the predecessor no longer serves.
+    predecessor_url: Option<String>,
+    standby_url: String,
+    /// Whether other SSPs serve next to these two.
+    others: bool,
+}
+
+impl Swap {
+    /// `Err` when there is nothing to swap (now, or at all).
+    async fn of(deps: &PromoteDeps, standby: &str) -> anyhow::Result<Result<Self, Promotion>> {
+        let pool = deps.ssp_pool.read().await;
+        let Some(predecessor) = pool.standby_predecessor(standby).map(str::to_string) else {
+            return Ok(Err(Promotion::Done)); // promoted already, or no longer a standby
+        };
+        let Some(standby_url) = pool.get(standby).map(|s| s.url.clone()) else {
+            return Ok(Err(Promotion::Done)); // the standby left the pool
+        };
+        if pool.is_coming_up(&predecessor) || pool.is_lagging(standby) {
+            return Ok(Err(Promotion::NotYet));
+        }
+        anyhow::ensure!(pool.is_ready(standby), "standby '{standby}' is not ready");
+        let predecessor_url = pool
+            .is_serving(&predecessor)
+            .then(|| pool.get(&predecessor).map(|s| s.url.clone()))
+            .flatten();
+        let others = pool
+            .all()
+            .iter()
+            .any(|s| s.id != predecessor && s.id != standby && pool.is_serving(&s.id));
+        Ok(Ok(Self { predecessor, predecessor_url, standby_url, others }))
+    }
 }
 
 /// Promote every ready standby: after a scheduler handover, a standby that was
@@ -212,36 +264,30 @@ pub async fn promote_ready_standbys(deps: PromoteDeps) {
 pub async fn promote(deps: &PromoteDeps, standby: &str) -> anyhow::Result<Promotion> {
     let _one_at_a_time = shared().promoting.lock().await;
 
-    let (predecessor, predecessor_url, standby_url, others) = {
-        let pool = deps.ssp_pool.read().await;
-        let Some(predecessor) = pool.standby_predecessor(standby).map(str::to_string) else {
-            return Ok(Promotion::Done); // promoted already, or no longer a standby
-        };
-        if !pool.get(standby).is_some() {
-            return Ok(Promotion::Done); // the standby left the pool
-        }
-        if pool.is_coming_up(&predecessor) {
-            return Ok(Promotion::WaitForPredecessor);
-        }
-        anyhow::ensure!(pool.is_ready(standby), "standby '{standby}' is not ready");
-        let standby_url = pool
-            .get(standby)
-            .map(|s| s.url.clone())
-            .ok_or_else(|| anyhow::anyhow!("standby '{standby}' left the pool"))?;
-        let predecessor_url = pool
-            .is_serving(&predecessor)
-            .then(|| pool.get(&predecessor).map(|s| s.url.clone()))
-            .flatten();
-        let others = pool
-            .all()
-            .iter()
-            .any(|s| s.id != predecessor && s.id != standby && pool.is_serving(&s.id));
-        (predecessor, predecessor_url, standby_url, others)
+    let mut swap = match Swap::of(deps, standby).await? {
+        Ok(swap) => swap,
+        Err(nothing_to_do) => return Ok(nothing_to_do),
     };
+    // Only while somebody serves: with the predecessor gone, every second
+    // before the promotion is an outage.
+    let serving = swap.predecessor_url.is_some();
+    if serving {
+        shared().report(standby, &swap.predecessor, "catching_up");
+        catch_up(deps, standby, &swap.standby_url, CATCH_UP_TIMEOUT).await;
+    }
 
-    shared().report(standby, &predecessor, "holding");
-    info!(standby, predecessor = %predecessor, "Promoting SSP standby");
+    shared().report(standby, &swap.predecessor, "holding");
     let _views = shared().view_gate.write().await;
+    if serving {
+        catch_up(deps, standby, &swap.standby_url, HELD_CATCH_UP_TIMEOUT).await;
+        // Minutes may have passed: either SSP can be gone or behind by now.
+        swap = match Swap::of(deps, standby).await? {
+            Ok(swap) => swap,
+            Err(nothing_to_do) => return Ok(nothing_to_do),
+        };
+    }
+    let Swap { predecessor, predecessor_url, standby_url, others } = swap;
+    info!(standby, predecessor = %predecessor, "Promoting SSP standby");
 
     // The predecessor died while its standby bootstrapped: nothing to retire,
     // and nothing published can be trusted to match. Republish everything.
@@ -311,6 +357,41 @@ pub async fn promote(deps: &PromoteDeps, standby: &str) -> anyhow::Result<Promot
         return abandon(deps, standby, &predecessor, &predecessor_url, why).await.map(|()| Promotion::Done);
     }
     commit_or_fail(deps, standby, &predecessor, promoted, Some(&predecessor_url)).await.map(|()| Promotion::Done)
+}
+
+/// Have the standby register the views it has not heard of, while its
+/// predecessor serves. Best effort: the promotion registers what is missing.
+async fn catch_up(deps: &PromoteDeps, standby: &str, standby_url: &str, timeout: Duration) {
+    let started = std::time::Instant::now();
+    for attempt in 1..=CATCH_UP_TRIES {
+        let answer = deps
+            .transport
+            .post_to_ssp_with_timeout(
+                standby_url,
+                "/handover/catch-up",
+                &ssp_protocol::SspCatchUpRequest {},
+                timeout.saturating_sub(started.elapsed()),
+            )
+            .await;
+        match answer {
+            Ok((status, body)) if status.is_success() => {
+                let caught_up: ssp_protocol::SspCatchUpResponse = serde_json::from_str(&body).unwrap_or_default();
+                info!(standby, registered = caught_up.registered, ms = started.elapsed().as_millis() as u64, "Standby caught up on views");
+                return;
+            }
+            Ok((status, _)) if status == reqwest::StatusCode::NOT_FOUND => {
+                info!(standby, "Standby predates the view catch-up; the promotion registers the views it misses");
+                return;
+            }
+            Ok((status, body)) => warn!(standby, attempt, %status, body, "Standby's view catch-up was refused"),
+            Err(e) => warn!(standby, attempt, error = %e, "Standby's view catch-up failed"),
+        }
+        if started.elapsed() >= timeout {
+            break;
+        }
+        tokio::time::sleep(CATCH_UP_RETRY).await;
+    }
+    warn!(standby, "Going on with the swap; the promotion registers the views the standby still misses, live updates wait for it");
 }
 
 async fn promote_call(

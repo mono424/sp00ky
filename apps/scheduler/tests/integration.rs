@@ -1381,6 +1381,104 @@ mod ssp_management_tests {
     }
 }
 
+/// The swap of an SSP for its standby (`scheduler::ssp_handover::promote`),
+/// against SSPs that only record what they are asked.
+mod ssp_handover_tests {
+    use super::*;
+    use scheduler::ssp_handover::{promote, shared, PromoteDeps, Promotion};
+
+    /// `<ssp> <path>`, with whether blue served and registrations were let
+    /// through at that moment.
+    type Calls = Arc<std::sync::Mutex<Vec<(String, bool, bool)>>>;
+
+    async fn recording_ssp(h: &TestHarness, name: &'static str, catch_up: StatusCode, calls: &Calls) -> String {
+        let (pool, calls) = (Arc::clone(&h.ssp_pool), Arc::clone(calls));
+        let app = Router::new().fallback(move |req: Request<axum::body::Body>| {
+            let (pool, calls) = (Arc::clone(&pool), Arc::clone(&calls));
+            async move {
+                let path = req.uri().path().to_string();
+                let serving = pool.read().await.is_serving("blue");
+                let open = shared().view_gate.try_read().is_ok();
+                calls.lock().unwrap().push((format!("{name} {path}"), serving, open));
+                match path.as_str() {
+                    "/handover/catch-up" => (catch_up, axum::Json(json!({ "registered": 82 }))),
+                    "/handover/retire" => (StatusCode::OK, axum::Json(json!({ "digests": { "v1": "m1:a" }, "drained": true }))),
+                    _ => (StatusCode::OK, axum::Json(json!({ "views": 1, "republished": 0, "dropped": 0 }))),
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        addr
+    }
+
+    /// Blue serving, green its ready standby.
+    async fn pair(catch_up: StatusCode) -> (TestHarness, PromoteDeps, Calls) {
+        let h = TestHarness::new().await;
+        let calls = Calls::default();
+        let blue = recording_ssp(&h, "blue", StatusCode::OK, &calls).await;
+        let green = recording_ssp(&h, "green", catch_up, &calls).await;
+        h.add_ready_ssp("blue", &blue).await;
+        h.add_ready_ssp("green", &green).await;
+        h.ssp_pool.write().await.mark_standby("green", "blue");
+        let deps = PromoteDeps {
+            ssp_pool: Arc::clone(&h.ssp_pool),
+            transport: Arc::clone(&h.transport),
+            query_tracker: Arc::clone(&h.query_tracker),
+            fanout: Arc::clone(&h.fanout),
+            ingest: h.ingest_state(),
+        };
+        (h, deps, calls)
+    }
+
+    fn call(what: &str, serving: bool, open: bool) -> (String, bool, bool) {
+        (what.to_string(), serving, open)
+    }
+
+    #[tokio::test]
+    async fn the_standby_catches_up_on_views_while_its_predecessor_serves() {
+        // Asked a second time with registrations held: one that was under way
+        // during the first is known by then. The predecessor still serves.
+        // 404: a standby from before the catch-up, swapped all the same.
+        for catch_up in [StatusCode::OK, StatusCode::NOT_FOUND] {
+            let (h, deps, calls) = pair(catch_up).await;
+            assert_eq!(promote(&deps, "green").await.unwrap(), Promotion::Done);
+            assert_eq!(
+                *calls.lock().unwrap(),
+                [
+                    call("green /handover/catch-up", true, true),
+                    call("green /handover/catch-up", true, false),
+                    call("blue /handover/retire", false, false),
+                    call("green /handover/promote", false, false),
+                ],
+                "{catch_up}"
+            );
+            let pool = h.ssp_pool.read().await;
+            assert!(pool.is_serving("green") && pool.is_retired("blue"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_standby_whose_predecessor_is_gone_is_promoted_at_once() {
+        let (h, deps, calls) = pair(StatusCode::OK).await;
+        h.ssp_pool.write().await.remove("blue");
+        assert_eq!(promote(&deps, "green").await.unwrap(), Promotion::Done);
+        assert_eq!(*calls.lock().unwrap(), [call("green /handover/promote", false, false)]);
+    }
+
+    /// Behind on ingest, it used to fail the swap for good: nothing promotes
+    /// it again once redelivery has caught it up.
+    #[tokio::test]
+    async fn a_lagging_standby_is_promoted_later() {
+        let (h, deps, calls) = pair(StatusCode::OK).await;
+        assert!(h.ssp_pool.write().await.mark_lagging("green"));
+        assert_eq!(promote(&deps, "green").await.unwrap(), Promotion::NotYet);
+        assert!(calls.lock().unwrap().is_empty());
+        assert!(h.ssp_pool.read().await.is_serving("blue"));
+    }
+}
+
 // ===========================================================================
 // Module 3: Proxy Tests
 // ===========================================================================

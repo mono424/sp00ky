@@ -3536,7 +3536,7 @@ async fn published_v1() -> Harness {
 #[tokio::test]
 async fn handover_routes_require_the_bearer() {
     let h = build(HarnessOpts::default()).await;
-    for path in ["/handover/retire", "/handover/promote", "/handover/resume"] {
+    for path in ["/handover/catch-up", "/handover/retire", "/handover/promote", "/handover/resume"] {
         let r = h.node.route(req(Method::Post, path, None, json!({}))).await.unwrap();
         assert_eq!(r.status, 401, "{path}");
     }
@@ -3714,6 +3714,132 @@ async fn promote_registers_a_view_the_predecessor_held_and_the_standby_missed() 
     assert_eq!(json_of(&r), &json!({ "views": 1, "republished": 0, "dropped": 0 }));
     assert!(h.node.processor.read().await.is_registered("v1"), "registered from its _00_query row");
     assert_eq!(h.node.processor.read().await.membership_digests(), blue);
+}
+
+async fn catch_up(h: &Harness) -> Value {
+    let r = h.node.route(authed(Method::Post, "/handover/catch-up", json!({}))).await.unwrap();
+    assert_eq!(r.status, 200, "{:?}", json_of(&r));
+    json_of(&r).clone()
+}
+
+// A view opened while the standby booted: its `_00_query` row is there, the
+// standby was never told. Left to the promotion, its index was built after the
+// predecessor had stopped (283 s without live updates for a whole tenant).
+#[tokio::test]
+async fn catch_up_registers_a_view_opened_while_the_standby_booted() {
+    let h = published_v1().await;
+    assert_eq!(catch_up(&h).await, json!({ "registered": 0 }), "a serving SSP has nothing to catch up on");
+    let blue = h.node.processor.read().await.membership_digests();
+    h.node.processor.write().await.detach_subscriber("v1");
+    h.node.set_standby(true);
+    // Marked so any write to the row would show, and next to it a row nothing
+    // can be registered from: it must not keep the catch-up going.
+    h.raw_db.query("UPDATE _00_query:v1 SET state = 'blue'; UPSERT _00_query:broken SET clientId = 'tab-a';").await.unwrap().check().unwrap();
+
+    assert_eq!(catch_up(&h).await, json!({ "registered": 1 }));
+    assert!(h.node.processor.read().await.is_registered("v1"));
+    assert_eq!(h.node.processor.read().await.membership_digests(), blue);
+    assert!(h.node.is_standby(), "still a standby");
+    assert_eq!(state_of(&h, "v1").await, "blue", "and nothing written");
+    assert_eq!(catch_up(&h).await, json!({ "registered": 0 }), "repeatable");
+
+    // The view follows ingest like any other, and the promotion finds it.
+    assert_eq!(h.node.route(authed(Method::Post, "/ingest", ingest_thread("2", 1))).await.unwrap().status, 200);
+    let r = promote(&h, json!({ "digests": blue })).await;
+    assert_eq!(json_of(&r), &json!({ "views": 1, "republished": 1, "dropped": 0 }));
+    assert_eq!(edge_count_of(&h, "v1").await, 2);
+}
+
+/// A standby with 100,000 games and the row of a view, never registered here,
+/// whose window needs an index over all of them.
+async fn standby_missing_an_indexed_view() -> Harness {
+    let h = build(HarnessOpts { ref_mode: ssp_protocol::RefMode::Single, ..Default::default() }).await;
+    {
+        let mut c = h.node.processor.write().await;
+        c.set_table_meta("game", ssp::circuit::TableMeta {
+            permission: "true".into(),
+            indexes: vec![ssp::circuit::index::IndexDef {
+                name: "game_db_sort".into(),
+                fields: vec!["database".into(), "sort_index".into()],
+            }],
+            ..Default::default()
+        });
+        c.load((0..100_000u64).map(|i| {
+            ssp::circuit::Record::new("game", &format!("g{i}"), json!({
+                "database": format!("game_database:{}", i % 7),
+                "sort_index": (i * 7_919) % 100_000,
+            }))
+        }));
+    }
+    h.raw_db
+        .query(
+            "UPSERT _00_query:v1 SET clientId = 'c', params = { database: 'game_database:0' },
+                surql = 'SELECT * FROM game WHERE database = $database ORDER BY sort_index ASC LIMIT 3';",
+        )
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+    h.node.set_standby(true);
+    h
+}
+
+async fn index_build_under_way(h: &Harness) {
+    while h.node.processor.read().await.built_indexes().is_empty() {
+        tokio::task::yield_now().await;
+    }
+}
+
+async fn ingest_lands_while(h: &Harness, path: &str, body: Value) {
+    let started = std::time::Instant::now();
+    let handover = async {
+        let r = h.node.route(authed(Method::Post, path, body)).await.unwrap();
+        (r.status, started.elapsed())
+    };
+    let ingest = async {
+        index_build_under_way(h).await;
+        let sent_at = started.elapsed();
+        let row = json!({ "table": "game", "op": "CREATE", "id": "game:n1", "record": { "database": "game_database:0", "sort_index": -1 } });
+        let r = h.node.route(authed(Method::Post, "/ingest", row)).await.unwrap();
+        (r.status, sent_at, started.elapsed())
+    };
+    let ((status, done_at), (ingest_status, sent_at, ingested_at)) = tokio::join!(handover, ingest);
+    assert_eq!((status, ingest_status), (200, 200), "{path}");
+    let (ingest_took, build_left) = (ingested_at - sent_at, done_at - sent_at);
+    assert!(ingest_took * 4 < build_left, "{path}: the ingest took {ingest_took:?} while the build had {build_left:?} left");
+    let keys = h.node.processor.read().await.view_keys("v1");
+    assert!(keys.contains(&"game:n1".to_string()), "{path}: {keys:?}");
+}
+
+#[tokio::test]
+async fn an_ingest_lands_while_a_standby_catches_up() {
+    let h = standby_missing_an_indexed_view().await;
+    ingest_lands_while(&h, "/handover/catch-up", json!({})).await;
+}
+
+// Without a catch-up (an older scheduler) the promotion registers the view.
+#[tokio::test]
+async fn an_ingest_lands_while_a_promotion_registers_a_missed_view() {
+    let h = standby_missing_an_indexed_view().await;
+    ingest_lands_while(&h, "/handover/promote", json!({ "digests": { "v1": "m1:blue" } })).await;
+    assert!(!h.node.is_standby());
+    publication_drained(&h).await;
+    assert_eq!(edge_count_of(&h, "v1").await, 3, "published with the row that came in meanwhile");
+}
+
+// The scheduler gave up waiting and promotes while the catch-up still runs: a
+// view registered after the switch would never be published.
+#[tokio::test]
+async fn a_catch_up_overtaken_by_the_promotion_registers_nothing_more() {
+    let h = standby_missing_an_indexed_view().await;
+    let promotion = async {
+        index_build_under_way(&h).await;
+        promote(&h, json!({ "digests": {} })).await
+    };
+    let (caught_up, promoted) = tokio::join!(catch_up(&h), promotion);
+    assert_eq!(promoted.status, 200);
+    assert_eq!(caught_up, json!({ "registered": 0 }));
+    assert!(!h.node.processor.read().await.is_registered("v1"));
 }
 
 #[tokio::test]

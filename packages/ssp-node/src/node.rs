@@ -52,7 +52,7 @@ fn waits_for_initial_publish(initial_state: &str, initial_row_count: i64, queue_
 /// How long a registration holds the circuit read lock for one step of a first
 /// index build before it lets writers in; see the prewarm loop in
 /// `register_view_handler`.
-const INDEX_BUILD_STEP: std::time::Duration = std::time::Duration::from_millis(25);
+pub(crate) const INDEX_BUILD_STEP: std::time::Duration = std::time::Duration::from_millis(25);
 
 /// Give the executor one turn. tokio's own `yield_now` needs its `rt` feature,
 /// which this crate leaves out so it still builds for wasm32.
@@ -378,6 +378,7 @@ impl SspNode {
             RouteId::Ingest => self.ingest_handler(&req).await?,
             RouteId::IngestBatch => self.ingest_batch_handler(&req).await?,
             RouteId::HandoverRetire => self.handover_retire_handler(&req, opts.retire_drain).await,
+            RouteId::HandoverCatchUp => self.handover_catch_up_handler().await,
             RouteId::HandoverPromote => self.handover_promote_handler(&req).await,
             RouteId::HandoverResume => self.handover_resume().await,
             // Known route, not migrated yet — the shell's framework layer

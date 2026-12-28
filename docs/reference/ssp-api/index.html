@@ -616,7 +616,7 @@ A standby bootstraps like any SSP (warm, from the row checkpoints it shares
 with its predecessor), takes ingest and shadow view registrations, and goes
 <code>ready</code>, but writes nothing to the database: no edges, no <code>_00_query</code> state,
 no metrics, no TTL sweep, no jobs, no row checkpoints. <code>GET /health</code> reports
-<code>&quot;standby&quot;: true</code>. The scheduler then swaps it in through three bearer-auth
+<code>&quot;standby&quot;: true</code>. The scheduler then swaps it in through four bearer-auth
 routes (flow on the
 <a href="/docs/reference/scheduler-api#bluegreen-handover">scheduler side</a>):</p>
 
@@ -644,7 +644,12 @@ routes (flow on the
 
 
 
-<table><thead><tr><th>Route</th><th>Sent to</th><th>Does</th></tr></thead><tbody><tr><td><code>POST /handover/retire</code></td><td>the SSP being replaced</td><td>Status <code>retired</code>: <code>/ingest</code>, <code>/view/register</code> and <code>/view/unregister</code> answer <code>503 {&quot;code&quot;:&quot;retired&quot;}</code>; TTL sweep, metrics flush and new job claims stop (running jobs finish); the publication queue drains (up to <code>SPKY_SSP_RETIRE_DRAIN_SECS</code>, default 60); row checkpoints stop for good. Answers <code>{ &quot;digests&quot;: { &quot;&lt;query id&gt;&quot;: &quot;m1:...&quot; }, &quot;drained&quot;: true }</code>.</td></tr><tr><td><code>POST /handover/promote</code></td><td>the standby</td><td>Atomically with ingest: drops views outside <code>keep</code> (without touching their edges), registers views the predecessor had and it lacks, republishes only views whose digest differs, then leaves standby. Answers <code>{ &quot;views&quot;, &quot;republished&quot;, &quot;dropped&quot; }</code>. <code>503</code> before any change when it cannot proceed.</td></tr><tr><td><code>POST /handover/resume</code></td><td>the SSP being replaced</td><td>Takes a retire back after a failed promotion. Always <code>200</code>.</td></tr></tbody></table>
+
+
+
+
+
+<table><thead><tr><th>Route</th><th>Sent to</th><th>Does</th></tr></thead><tbody><tr><td><code>POST /handover/catch-up</code></td><td>the standby, while the old SSP still serves</td><td>Registers every view of <code>_00_query</code> it does not hold (clients opened them while it booted) and builds their indexes a step at a time, so ingest goes on. Writes nothing. Answers <code>{ &quot;registered&quot;: 3 }</code> once nothing is missing; repeatable, and a no-op on an SSP that is not a standby.</td></tr><tr><td><code>POST /handover/retire</code></td><td>the SSP being replaced</td><td>Status <code>retired</code>: <code>/ingest</code>, <code>/view/register</code> and <code>/view/unregister</code> answer <code>503 {&quot;code&quot;:&quot;retired&quot;}</code>; TTL sweep, metrics flush and new job claims stop (running jobs finish); the publication queue drains (up to <code>SPKY_SSP_RETIRE_DRAIN_SECS</code>, default 60); row checkpoints stop for good. Answers <code>{ &quot;digests&quot;: { &quot;&lt;query id&gt;&quot;: &quot;m1:...&quot; }, &quot;drained&quot;: true }</code>.</td></tr><tr><td><code>POST /handover/promote</code></td><td>the standby</td><td>Registers views the predecessor had and it still lacks, then, atomically with ingest: drops views outside <code>keep</code> (without touching their edges), republishes only views whose digest differs, and leaves standby. Answers <code>{ &quot;views&quot;, &quot;republished&quot;, &quot;dropped&quot; }</code>. <code>503</code> before any change when it cannot proceed.</td></tr><tr><td><code>POST /handover/resume</code></td><td>the SSP being replaced</td><td>Takes a retire back after a failed promotion. Always <code>200</code>.</td></tr></tbody></table>
 <p>A digest covers a view’s members with their row versions, so views whose
 edges already match are not touched. A retired SSP keeps heartbeating (its
 running jobs are not re-run), ignores <code>404</code>/<code>409</code> from the scheduler, answers

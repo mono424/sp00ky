@@ -720,11 +720,17 @@ once it has handed over.</p>
 row-checkpoint directory (<code>SPKY_SSP_SNAPSHOT_DIR</code>), its own
 <code>SPKY_SSP_ARENA_DIR</code>, and <code>SPKY_SSP_REPLACES</code> set to the id of the SSP it
 replaces. It registers as that SSP’s <strong>standby</strong>: it loads its rows (warm,
-from the shared checkpoints), follows every event and receives a copy of every
-view registration, but gets no views or jobs and writes nothing. Once it has
-caught up the scheduler promotes it:</p>
+from the shared checkpoints), follows every event and, once ready, receives a
+copy of every view registration, but gets no views or jobs and writes nothing.
+Then the scheduler promotes it:</p>
 <ol>
-<li>View registrations are held for the swap.</li>
+<li>While the old SSP still serves, the standby registers the views clients
+opened during its boot and builds their indexes
+(<code>POST /handover/catch-up</code>). On large tables this can take minutes; nobody
+waits for it. After 7 minutes the swap goes on without it, and the views
+still missing are registered in step 4.</li>
+<li>View registrations are held for the swap, and the standby catches up once
+more on the ones that were still under way. The old SSP goes on publishing.</li>
 <li>The old SSP is taken off the live path and asked to retire
 (<code>POST /handover/retire</code>): it drains its publication queue and answers with
 a membership digest per view.</li>
@@ -736,7 +742,8 @@ running are not re-run) until you stop it.</li>
 </ol>
 <p>If the swap fails, the old SSP is resumed and gets back every event it missed.</p>
 <p>A standby whose predecessor is still coming up (re-registering after a
-scheduler restart) waits for it. One whose predecessor is not registered at
+scheduler restart), or that is behind on ingest itself, is promoted once that is
+over. One whose predecessor is not registered at
 all takes over as an ordinary SSP, and the predecessor is refused with a <code>409</code>
 if it tries to register again, so the two never serve side by side.</p>
 <h4 id="get-handoverssps">GET /handover/ssps</h4>
@@ -750,7 +757,8 @@ if it tries to register again, so the two never serve side by side.</p>
 <span class="line"><span style="color:#24292E;--shiki-dark:#E1E4E8">    { </span><span style="color:#005CC5;--shiki-dark:#79B8FF">&quot;standby&quot;</span><span style="color:#24292E;--shiki-dark:#E1E4E8">: </span><span style="color:#032F62;--shiki-dark:#9ECBFF">&quot;ssp-0-g1a2b3c&quot;</span><span style="color:#24292E;--shiki-dark:#E1E4E8">, </span><span style="color:#005CC5;--shiki-dark:#79B8FF">&quot;predecessor&quot;</span><span style="color:#24292E;--shiki-dark:#E1E4E8">: </span><span style="color:#032F62;--shiki-dark:#9ECBFF">&quot;ssp-0&quot;</span><span style="color:#24292E;--shiki-dark:#E1E4E8">, </span><span style="color:#005CC5;--shiki-dark:#79B8FF">&quot;phase&quot;</span><span style="color:#24292E;--shiki-dark:#E1E4E8">: </span><span style="color:#032F62;--shiki-dark:#9ECBFF">&quot;done&quot;</span><span style="color:#24292E;--shiki-dark:#E1E4E8">, </span><span style="color:#005CC5;--shiki-dark:#79B8FF">&quot;error&quot;</span><span style="color:#24292E;--shiki-dark:#E1E4E8">: </span><span style="color:#005CC5;--shiki-dark:#79B8FF">null</span><span style="color:#24292E;--shiki-dark:#E1E4E8">, </span><span style="color:#005CC5;--shiki-dark:#79B8FF">&quot;started_ms&quot;</span><span style="color:#24292E;--shiki-dark:#E1E4E8">: </span><span style="color:#005CC5;--shiki-dark:#79B8FF">0</span><span style="color:#24292E;--shiki-dark:#E1E4E8">, </span><span style="color:#005CC5;--shiki-dark:#79B8FF">&quot;finished_ms&quot;</span><span style="color:#24292E;--shiki-dark:#E1E4E8">: </span><span style="color:#005CC5;--shiki-dark:#79B8FF">0</span><span style="color:#24292E;--shiki-dark:#E1E4E8">, </span><span style="color:#005CC5;--shiki-dark:#79B8FF">&quot;republished&quot;</span><span style="color:#24292E;--shiki-dark:#E1E4E8">: </span><span style="color:#005CC5;--shiki-dark:#79B8FF">0</span><span style="color:#24292E;--shiki-dark:#E1E4E8"> }</span></span>
 <span class="line"><span style="color:#24292E;--shiki-dark:#E1E4E8">  ]</span></span>
 <span class="line"><span style="color:#24292E;--shiki-dark:#E1E4E8">}</span></span></code></pre>
-<p><code>state</code> is one of <code>bootstrapping</code>, <code>replaying</code>, <code>ready</code>, <code>lagging</code>,
+<p>A promotion’s <code>phase</code> is one of <code>catching_up</code>, <code>holding</code>, <code>retiring</code>,
+<code>promoting</code>, <code>done</code>, <code>failed</code>. <code>state</code> is one of <code>bootstrapping</code>, <code>replaying</code>, <code>ready</code>, <code>lagging</code>,
 <code>retiring</code>, <code>retired</code>. The swap is complete when the new SSP is <code>ready</code> with
 <code>standby: false</code> and the old one is <code>retired</code> or gone.</p>
 <hr/>

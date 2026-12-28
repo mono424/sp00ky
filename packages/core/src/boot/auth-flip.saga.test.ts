@@ -105,6 +105,47 @@ describe('authFlip', () => {
     expect(out.dispatched.filter((d) => d.type === 'ReleaseSuperseded')).toEqual([{ type: 'ReleaseSuperseded', ids: [threadsId, userId] }]);
     expect(out.dispatched.map((d) => d.type)).toContain('EnsureRegistered');
   });
+  it('holds registrations until the queries carry their new ids, and lets them go when the switch fails too', async () => {
+    const held: boolean[] = [];
+    const run = (fails: boolean) => {
+      const svc = fakeServices({
+        'auth.sessionAuthId': () => 'user:u1',
+        'auth.access': () => 'account',
+        'local.currentBucketId': () => 'anon',
+        'local.beginSwitch': () => {
+          if (fails) throw new Error('store gone');
+          return () => undefined;
+        },
+        'local.usesSurqlSchema': () => false,
+        'auth.token': () => 'jwt',
+        'auth.currentUser': () => null,
+      });
+      const steps: string[] = [];
+      const p = runPure(authFlip(env, 'user:u1'), {
+        state: { ...buildState([buildEntry({ def: { hash: 'q' } })]), sessionId: 'anon-salt', bucketId: 'anon' },
+        handlers: {
+          service: (e, ctx) => {
+            held.push(ctx.state.rekeying);
+            return svc.handler(e, ctx);
+          },
+          'local.getById': () => null,
+          'ssp.register': () => ({ localArray: [], timings: {} }),
+          'local.query': () => [],
+          dispatch: (e: any, ctx) => {
+            if (e.event.type === 'EnsureRegistered') steps.push(`ensure while rekeying=${ctx.state.rekeying}`);
+          },
+        },
+      });
+      return { p, steps };
+    };
+    const ok = run(false);
+    expect((await ok.p).state.rekeying).toBe(false);
+    expect(ok.steps.at(-1)).toBe('ensure while rekeying=false');
+    expect(held[0]).toBe(true);
+    const failed = run(true);
+    await expect(failed.p).rejects.toThrow('store gone');
+    expect(failed.steps).toEqual(['ensure while rekeying=false']);
+  });
   it('a new principal on the same bucket still re-keys its queries', async () => {
     const svc = fakeServices({
       'auth.sessionAuthId': () => 'user:b',

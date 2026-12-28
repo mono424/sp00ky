@@ -364,6 +364,26 @@ void main() {
       expect(out.timers['membership']!.ms, 150);
     });
 
+    test('a registration whose row is gone when read back backs off', () async {
+      final out = await runPure<void>(
+        (ctx) => registerRemote(ctx, env(), 'a'),
+        state: buildState([buildEntry(def: buildDefinition(hash: 'a'))]),
+        handlers: defaults(over: {
+          'remote.query': (_, __) => const [
+                StatementResult.ok(null),
+                StatementResult.ok(<Object?>[]),
+                StatementResult.ok(null),
+                StatementResult.ok(<Object?>[]),
+              ],
+        }),
+      );
+      final e = out.state.queries['a']!;
+      expect(e.lifecycle.phase, QueryPhase.cold);
+      expect(e.lifecycle.remote, isNot(RemotePhase.registered));
+      expect(e.registerAttempts, 1);
+      expect(out.timers.keys, contains('register:a'));
+    });
+
     test('errors back off, and the budget exhausts to failed', () async {
       var out = await runPure<void>(
         (ctx) => registerRemote(ctx, env(), 'a'),

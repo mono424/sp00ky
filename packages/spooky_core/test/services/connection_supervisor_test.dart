@@ -77,13 +77,13 @@ void main() {
       t.disconnected.add(null);
       expect(sup.connection, ConnectionState.disconnected);
 
-      async.elapse(const Duration(milliseconds: 1000));
+      async.elapse(const Duration(milliseconds: 250));
       async.flushMicrotasks();
       expect(t.reconnects, 1);
       expect(sup.connection, ConnectionState.reconnecting);
 
-      // Backoff doubles: the second attempt is 2s after the first failed.
-      async.elapse(const Duration(milliseconds: 1999));
+      // Backoff doubles: the second attempt is 500ms after the first failed.
+      async.elapse(const Duration(milliseconds: 499));
       expect(t.reconnects, 1);
       async.elapse(const Duration(milliseconds: 1));
       expect(t.reconnects, 2);

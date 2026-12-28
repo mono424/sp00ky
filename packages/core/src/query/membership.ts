@@ -86,19 +86,22 @@ export interface MembershipDecisionInput {
   remoteArray: RecordVersionArray;
   meta?: ServerViewMeta;
   verifiedRemoval?: boolean;
+  /** The server accepted this query's registration, so its row must be there. */
+  registered?: boolean;
 }
 
 /**
  * Whether a server id-set may be applied. A NON-EMPTY set is always the
  * server's answer. An EMPTY set is believed only when the server stands
  * behind it: the `_00_query` row is present, `ready` (or pre-`state`), and
- * reports zero rows. A missing row while we hold membership is a lost view.
+ * reports zero rows. A missing row while we hold membership, or after a
+ * completed registration, is a lost view.
  */
 export function decideMembershipOutcome(input: MembershipDecisionInput): MembershipOutcome {
-  const { phase, held, remoteArray, meta, verifiedRemoval } = input;
+  const { phase, held, remoteArray, meta, verifiedRemoval, registered } = input;
   if (remoteArray.length > 0 || verifiedRemoval) return 'applied';
   if (!meta || !meta.present) {
-    return held > 0 || phase !== 'cold' ? 'view-lost' : 'ignored';
+    return held > 0 || phase !== 'cold' || registered ? 'view-lost' : 'ignored';
   }
   const knownEmpty = meta.rowCount === 0 && meta.state !== 'materializing';
   return knownEmpty ? 'applied' : 'ignored';

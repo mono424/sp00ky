@@ -37,6 +37,23 @@ describe('applyMembership', () => {
     expect(out.dispatched).toEqual([{ type: 'EnsureRegistered' }]);
     expect(out.state.queries.get('a')!).toMatchObject({ viewLostCount: 1, viewLostRetryAt: null });
   });
+  it('a cold query whose registered row is gone registers again at once, then paced, and stays cold', async () => {
+    const gone = { present: false, rowCount: null, state: null };
+    const cold = (viewLostCount: number) =>
+      buildState([buildEntry({ def: { hash: 'a' }, lifecycle: { phase: 'cold', remote: 'registered' }, viewLostCount })]);
+    const first = await runPure(applyMembership('a', [], gone), { state: cold(0) });
+    expect(first.state.queries.get('a')!.lifecycle).toMatchObject({ phase: 'cold', remote: 'unregistered' });
+    expect(first.dispatched).toEqual([{ type: 'EnsureRegistered' }]);
+    expect(first.emitted).toEqual([]);
+    const second = await runPure(applyMembership('a', [], gone), { state: cold(1), now: 1_000 });
+    expect(second.dispatched).toEqual([]);
+    expect(second.timers.get('view-lost:a')!.ms).toBe(1_000);
+    const due = await runPure(recoverLostView('a'), { state: second.state });
+    expect(due.dispatched).toEqual([{ type: 'RegisterRemote', hash: 'a' }]);
+    // Still registering: the row is not expected yet.
+    const early = buildState([buildEntry({ def: { hash: 'a' }, lifecycle: { phase: 'cold', remote: 'registering' } })]);
+    expect((await runPure(applyMembership('a', [], gone), { state: early })).result).toBe('ignored');
+  });
   it('view-lost again before the row is seen: paced, and reads while it waits do nothing', async () => {
     const lost = buildState([
       buildEntry({ def: { hash: 'a' }, lifecycle: { phase: 'view-lost', remote: 'registered' }, remoteArray: [['t:1', 1]], viewLostCount: 1 }),

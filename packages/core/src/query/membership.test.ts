@@ -55,6 +55,12 @@ describe('decideMembershipOutcome', () => {
     expect(decideMembershipOutcome({ phase: 'cached', held: 0, remoteArray: [] })).toBe('view-lost');
     expect(decideMembershipOutcome({ phase: 'live', held: 1, remoteArray: [], meta: { present: false, rowCount: null, state: null } })).toBe('view-lost');
   });
+  it('no row after a completed registration is view-lost, cold or not', () => {
+    const gone = { present: false, rowCount: null, state: null };
+    expect(decideMembershipOutcome({ phase: 'cold', held: 0, remoteArray: [], meta: gone, registered: true })).toBe('view-lost');
+    expect(decideMembershipOutcome({ phase: 'cold', held: 0, remoteArray: [], meta: gone, registered: false })).toBe('ignored');
+    expect(decideMembershipOutcome({ phase: 'cold', held: 0, remoteArray: [], meta: { present: true, rowCount: 3, state: 'materializing' }, registered: true })).toBe('ignored');
+  });
   it('empty with a present row: applied only when ready and zero rows', () => {
     expect(decideMembershipOutcome({ phase: 'cold', held: 0, remoteArray: [], meta: ready0 })).toBe('applied');
     expect(decideMembershipOutcome({ phase: 'cold', held: 0, remoteArray: [], meta: { present: true, rowCount: 0, state: null } })).toBe('applied');

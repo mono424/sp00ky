@@ -110,6 +110,22 @@ void main() {
       );
     });
 
+    test('no row after a completed registration is view-lost, cold or not', () {
+      MembershipOutcome cold(ServerViewMeta meta) =>
+          decideMembershipOutcome(MembershipDecisionInput(
+              phase: QueryPhase.cold,
+              held: 0,
+              remoteArray: const [],
+              meta: meta,
+              registered: true));
+      expect(cold(const ServerViewMeta(present: false)),
+          MembershipOutcome.viewLost);
+      expect(
+          cold(const ServerViewMeta(
+              present: true, rowCount: 3, state: 'materializing')),
+          MembershipOutcome.ignored);
+    });
+
     test('empty with a present row: applied only when ready and zero rows', () {
       expect(
         decideMembershipOutcome(const MembershipDecisionInput(

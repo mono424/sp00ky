@@ -1,31 +1,47 @@
 import type { ConnectionState } from '../types';
 import type { Saga } from '../kernel/saga';
 import { fx } from '../kernel/effects';
-import { RECONNECT_REFETCH_COOLDOWN_MS } from '../kernel/constants';
+import { RECONNECT_REFETCH_COOLDOWN_MS, SHORT_OUTAGE_MS } from '../kernel/constants';
 import type { ClientState } from '../state/client-state';
 import * as R from '../state/reducers';
-import { desiredRegistrations, pendingMutationCount } from '../state/selectors';
+import { activeHashes, desiredRegistrations, pendingMutationCount } from '../state/selectors';
 import type { SagaEnv } from '../query/env';
-import { liveInvalidate } from './live.saga';
+import { markMembershipDirty } from '../query/membership.saga';
+import { identityVisible } from '../query/register.saga';
+import { liveInvalidate, liveStart } from './live.saga';
 import { nextHealth, selfHealDelayMs } from './policy';
 
 /**
  * Transport state changes. A drop invalidates the live query and arms a
  * resubscribe. The next `connected` restarts LIVE and drains the outbox;
  * outside the burst cooldown it also drops every remote registration so
- * `ensureRegistered` rebuilds them behind the `$auth.id` gate.
+ * `ensureRegistered` rebuilds them behind the `$auth.id` gate. A signed-in
+ * client back within `SHORT_OUTAGE_MS` only catches up (`catchUp`).
  */
 export function* connectionChanged(env: SagaEnv, connection: ConnectionState): Saga<void> {
   const state = (yield fx.state.read((s) => s)) as ClientState;
   yield fx.state.update(R.setConnection(connection));
   if (connection === 'disconnected' || connection === 'reconnecting') {
-    yield fx.state.update(R.patchSync({ needsResubscribe: true }));
+    const at = state.sync.droppedAt ?? ((yield fx.now()) as number);
+    yield fx.state.update(R.patchSync({ needsResubscribe: true, droppedAt: at }));
     yield* liveInvalidate();
     return;
   }
   if (connection !== 'connected' || !state.sync.needsResubscribe) return;
   const now = (yield fx.now()) as number;
-  const last = state.sync.lastReconnectRefetchAt;
+  const { lastReconnectRefetchAt: last, droppedAt } = state.sync;
+  // An anonymous view answers only to the sessions registered on it, and this
+  // is a new one: it registers again, as before.
+  if (state.userId !== null && droppedAt !== null && now - droppedAt < SHORT_OUTAGE_MS) {
+    const visible = yield* identityVisible(env);
+    // Dropped again while asking: the next `connected` does this instead.
+    if ((yield fx.state.read((s) => s.sync.health.connection)) !== 'connected') return;
+    if (visible) {
+      yield* catchUp(env);
+      return;
+    }
+  }
+  yield fx.state.update(R.patchSync({ droppedAt: null }));
   if (last !== null && now - last < RECONNECT_REFETCH_COOLDOWN_MS) {
     // The cooldown only spares the server a re-registration storm. The views
     // the last refetch registered are still on the server, but LIVE died with
@@ -59,6 +75,31 @@ export function* connectionChanged(env: SagaEnv, connection: ConnectionState): S
     yield fx.dispatch({ type: 'EnsureRegistered', requireAuth: true });
   }
   yield fx.dispatch({ type: 'LiveStart' });
+  yield fx.dispatch({ type: 'Drain' });
+}
+
+/**
+ * The socket is back before any view expired. They are all still registered
+ * and the SSP kept publishing into them, so one batched membership read says
+ * what was missed, where registering all of them again took seconds on a small
+ * database. LIVE comes first: a change between the two is then in the read or
+ * on LIVE, never in neither. A view that did go away reads as lost and
+ * registers again on its own.
+ */
+function* catchUp(env: SagaEnv): Saga<void> {
+  const failed = (yield fx.state.read((s) =>
+    [...s.queries.values()].filter((e) => e.lifecycle.remote === 'failed').map((e) => e.def.hash)
+  )) as string[];
+  yield fx.state.update(
+    R.compose(
+      R.patchSync({ needsResubscribe: false, droppedAt: null, pollIdleStreak: 0 }),
+      ...failed.flatMap((hash) => [R.applyLifecycle(hash, { type: 'remote-dropped' }), R.resetRegisterAttempts(hash)])
+    )
+  );
+  yield* liveStart(env);
+  const hashes = (yield fx.state.read(activeHashes)) as string[];
+  if (hashes.length > 0) yield* markMembershipDirty(hashes);
+  yield fx.dispatch({ type: 'EnsureRegistered', requireAuth: true, attempt: 0 });
   yield fx.dispatch({ type: 'Drain' });
 }
 

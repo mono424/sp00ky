@@ -73,6 +73,7 @@ class MembershipDecisionInput {
     required this.remoteArray,
     this.meta,
     this.verifiedRemoval = false,
+    this.registered = false,
   });
 
   final QueryPhase phase;
@@ -82,19 +83,25 @@ class MembershipDecisionInput {
   final RecordVersionArray remoteArray;
   final ServerViewMeta? meta;
   final bool verifiedRemoval;
+
+  /// The server accepted this query's registration, so its row must be there.
+  final bool registered;
 }
 
 /// Whether a server id-set may be applied. A NON-EMPTY set is always the
 /// server's answer. An EMPTY set is believed only when the server stands behind
 /// it: the `_00_query` row is present, `ready` (or pre-`state`), and reports
-/// zero rows. A missing row while we hold membership is a lost view.
+/// zero rows. A missing row while we hold membership, or after a completed
+/// registration, is a lost view.
 MembershipOutcome decideMembershipOutcome(MembershipDecisionInput input) {
   if (input.remoteArray.isNotEmpty || input.verifiedRemoval) {
     return MembershipOutcome.applied;
   }
   final meta = input.meta;
   if (meta == null || !meta.present) {
-    return input.held > 0 || input.phase != QueryPhase.cold
+    return input.held > 0 ||
+            input.phase != QueryPhase.cold ||
+            input.registered
         ? MembershipOutcome.viewLost
         : MembershipOutcome.ignored;
   }

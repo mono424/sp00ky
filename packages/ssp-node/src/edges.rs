@@ -338,7 +338,7 @@ impl EdgeDrops {
 
 /// Run a round's cleanup in queue order, folding each run of
 /// [`PublicationCleanup::DropEdgesTo`] and [`PublicationCleanup::DropViewEdges`]
-/// into one statement per table.
+/// into one drop per table (see [`drop_edges`]).
 ///
 /// All or nothing: on the first failure it stops and reports why, and the
 /// caller keeps every item's cleanup for the retry. Every step is idempotent,
@@ -381,8 +381,8 @@ async fn flush_edge_drops(db: &dyn Db, drops: &mut EdgeDrops) -> Result<(), Writ
             // The views are bound (any key), the table is a validated
             // identifier from `list_ref_table`. A view without edges, or whose
             // `_00_query` row is gone, deletes nothing.
-            let sql = format!("FOR $v IN $views {{ DELETE (type::record($v))->{table}; }}");
-            if let Err(e) = query_retrying(db, &sql, &[("views", json!(chunk))]).await {
+            let edges = format!("(array::map($views, |$v| type::record($v)))->{table}");
+            if let Err(e) = drop_edges(db, &edges, &[("views", json!(chunk))]).await {
                 if !tables::is_missing_table_error(&e.to_string()) {
                     warn!(target: "ssp::edges", table = %table, views = chunk.len(), error = %e,
                         "Dropping edges of unregistered views failed; the round stays pending");
@@ -398,10 +398,9 @@ async fn flush_edge_drops(db: &dyn Db, drops: &mut EdgeDrops) -> Result<(), Writ
             // Walked from the records rather than `DELETE table WHERE out IN`,
             // which scans every edge of every view in the table. SurrealDB
             // keeps the reverse index of an edge even when its record is
-            // gone, so this finds a dangling one too. `array::flatten`: one
-            // list per record, and DELETE refuses a nested array.
-            let sql = format!("DELETE array::flatten((SELECT VALUE id FROM [{}]<-{table}))", chunk.join(", "));
-            if let Err(e) = query_retrying(db, &sql, &[]).await {
+            // gone, so this finds a dangling one too.
+            let edges = format!("[{}]<-{table}", chunk.join(", "));
+            if let Err(e) = drop_edges(db, &edges, &[]).await {
                 if !tables::is_missing_table_error(&e.to_string()) {
                     warn!(target: "ssp::edges", table = %table, records = chunk.len(), error = %e,
                         "Dropping edges of deleted records failed; the round stays pending");
@@ -411,6 +410,38 @@ async fn flush_edge_drops(db: &dyn Db, drops: &mut EdgeDrops) -> Result<(), Writ
         }
     }
     Ok(())
+}
+
+/// Edges one drop transaction deletes.
+///
+/// SurrealDB 4 packs edges in the background, every 5 s, and writes the same
+/// keys a delete does. Dropping a 600-row view in one transaction ran for
+/// about a second on a small machine, lost that race up to five times in a
+/// row, and began again each time while the publication gate was held: 3.3 to
+/// 5.7 s. In steps of 100 it took 0.4 to 0.7 s without one conflict; steps of
+/// 200 conflicted again.
+const EDGE_DROP_ROWS: usize = 100;
+
+/// Delete every edge `edges` (a graph path) leads to, [`EDGE_DROP_ROWS`] at a
+/// time. Stopping half-way is safe: the caller runs the whole drop again.
+async fn drop_edges(db: &dyn Db, edges: &str, binds: &[(&str, serde_json::Value)]) -> Result<(), crate::ports::DbError> {
+    // `array::flatten`: older versions answer one list per start record, and
+    // DELETE refuses a nested array.
+    let sql = format!(
+        "LET $ids = array::slice(array::flatten((SELECT VALUE id FROM {edges})), 0, {EDGE_DROP_ROWS}); \
+         DELETE $ids; RETURN [array::len($ids), <string>$ids[0]];"
+    );
+    let mut before = serde_json::Value::Null;
+    loop {
+        let step = query_retrying(db, &sql, binds).await?.pop().unwrap_or_default();
+        let found = step.get(0).and_then(|n| n.as_u64()).unwrap_or(0) as usize;
+        // The same edge again: the database lists it but does not delete it.
+        // Another step would find it again, forever.
+        if found < EDGE_DROP_ROWS || step.get(1) == Some(&before) {
+            return Ok(());
+        }
+        before = step.get(1).cloned().unwrap_or_default();
+    }
 }
 
 /// Work a round skips and drops: its generation or every view epoch it was
@@ -1328,10 +1359,7 @@ pub fn build_edge_batch(
         // a long e2e run, with hundreds of views expiring, that held the gate
         // for minutes, and every registration waited behind it.
         let mut relates = false;
-        let mut relate = |statement: String| {
-            relates = true;
-            format!("IF {cid} != NONE {{ {statement} }}")
-        };
+        let relate = |statement: String| format!("IF {cid} != NONE {{ {statement} }}");
 
         // On the shared anon table an edge's `clientId` is read again after
         // the write: every signed-out client filters its LIVE to the sockets
@@ -1363,7 +1391,17 @@ pub fn build_edge_batch(
                 .push(format!("DELETE {from}->{list_ref}", from = from, list_ref = list_ref));
         }
 
-        // Additions (Created)
+        // Additions (Created). Several rows go out as one `INSERT RELATION`; a
+        // lone one keeps the plain `RELATE`. A row that children of this same
+        // delta hang off gets a known id, so they can name it without a
+        // lookup each.
+        let bulk = delta.additions.len() + delta.subquery_items.iter().filter(|i| i.op == SubqueryOp::Add).count() > 1;
+        let parents: HashSet<&str> = if bulk {
+            delta.subquery_items.iter().filter(|i| i.op == SubqueryOp::Add).map(|i| i.parent_key.as_str()).collect()
+        } else { HashSet::new() };
+        let nonce = if parents.is_empty() { String::new() } else { edge_nonce() };
+        let mut known: HashMap<&str, String> = HashMap::new();
+        let mut inserts = EdgeInserts::default();
         for id in &delta.additions {
             if !is_valid_record_id(id) {
                 error!(target: "ssp::edges", record_id = %id, view_id = %delta.query_id, "Invalid record ID - skipping edge create");
@@ -1371,11 +1409,24 @@ pub fn build_edge_batch(
             }
             let version = versions.version_of(id);
             group.created += 1;
-            group.body.push(relate(format!(
-                "RELATE {from}->{list_ref}->{out} SET version = {version}, clientId = {cid}, auth_id = {aid}",
-                from = from, list_ref = list_ref, out = id, version = version, cid = cid, aid = aid,
-            )));
+            if bulk {
+                relates = true;
+                let mut edge = String::new();
+                if parents.contains(id.as_str()) && !known.contains_key(id.as_str()) {
+                    let key = format!("e{}x{nonce}", known.len());
+                    edge = format!(", id: '{key}'");
+                    known.insert(id.as_str(), key);
+                }
+                inserts.rows.push(format!("{{ in: {from}, out: {id}, version: {version}, clientId: {cid}, auth_id: {aid}{edge} }}"));
+            } else {
+                relates = true;
+                group.body.push(relate(format!(
+                    "RELATE {from}->{list_ref}->{out} SET version = {version}, clientId = {cid}, auth_id = {aid}",
+                    from = from, list_ref = list_ref, out = id, version = version, cid = cid, aid = aid,
+                )));
+            }
         }
+        inserts.flush(&mut group.body, &cid, &list_ref);
 
         // Updates (Updated)
         for id in &delta.updates {
@@ -1437,10 +1488,31 @@ pub fn build_edge_batch(
                 error!(target: "ssp::edges", record_id = %item.id, view_id = %delta.query_id, "Invalid subquery record ID - skipping");
                 continue;
             }
+            if item.op != SubqueryOp::Add { inserts.flush(&mut group.body, &cid, &list_ref); }
             match item.op {
+                SubqueryOp::Add if bulk => {
+                    let version = versions.version_of(&item.id);
+                    group.created += 1;
+                    relates = true;
+                    let parent = match known.get(item.parent_key.as_str()) {
+                        Some(key) => format!("type::record('{list_ref}', '{key}')"),
+                        None => format!("(SELECT VALUE id FROM {}<-{list_ref} WHERE in = {from} LIMIT 1)[0]", item.parent_key),
+                    };
+                    let mut edge = String::new();
+                    if parents.contains(item.id.as_str()) && !known.contains_key(item.id.as_str()) {
+                        let key = format!("e{}x{nonce}", known.len());
+                        edge = format!(", id: '{key}'");
+                        known.insert(item.id.as_str(), key);
+                    }
+                    inserts.rows.push(format!(
+                        "{{ in: {from}, out: {}, version: {version}, clientId: {cid}, auth_id: {aid}, parent: {parent}, parent_rel: '{}'{edge} }}",
+                        item.id, item.alias,
+                    ));
+                }
                 SubqueryOp::Add => {
                     let version = versions.version_of(&item.id);
                     group.created += 1;
+                    relates = true;
                     group.body.push(relate(format!(
                         "RELATE {from}->{list_ref}->{id} SET \
                          version = {version}, \
@@ -1477,6 +1549,8 @@ pub fn build_edge_batch(
             }
         }
 
+        inserts.flush(&mut group.body, &cid, &list_ref);
+
         let mut seen_updates = HashSet::new();
         group.body.retain(|statement| !statement.starts_with("UPDATE ") || seen_updates.insert(statement.clone()));
         group.updated = seen_updates.len() as u64;
@@ -1504,6 +1578,40 @@ pub fn build_edge_batch(
     }
 
     batch
+}
+
+/// Rows one `INSERT RELATION` carries. A transaction still holds at most
+/// [`MAX_TX_STATEMENTS`] rows; this only keeps a single statement readable.
+const EDGE_INSERT_ROWS: usize = 100;
+
+/// How many edge writes a statement stands for: the rows of an
+/// `INSERT RELATION`, 1 for everything else. [`plan_transactions`] caps a
+/// transaction by this, not by the number of statements.
+fn statement_rows(statement: &str) -> usize {
+    if statement.contains("INSERT RELATION INTO ") { statement.matches("{ in: ").count().max(1) } else { 1 }
+}
+
+/// Edges to add, written together. One `RELATE` per row costs SurrealDB about
+/// 1.7 ms each (every one resolves the target table, its fields and
+/// permissions again); the same rows in one `INSERT RELATION` cost about
+/// 0.2 ms each. 300 rows with a child each: 1040 ms against 115 ms
+/// (SurrealDB 4.0.1), and the publisher is held for all of it.
+#[derive(Default)]
+struct EdgeInserts { rows: Vec<String> }
+impl EdgeInserts {
+    fn flush(&mut self, body: &mut Vec<String>, cid: &str, list_ref: &str) {
+        for rows in self.rows.chunks(EDGE_INSERT_ROWS) {
+            body.push(format!("IF {cid} != NONE {{ INSERT RELATION INTO {list_ref} [{}] RETURN NONE }}", rows.join(", ")));
+        }
+        self.rows.clear();
+    }
+}
+
+/// A key part no other publish uses, for edges whose children name them as
+/// `parent` in the same publish.
+fn edge_nonce() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    format!("{:x}x{:x}", crate::now_epoch_ms(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
 }
 
 /// Statements per transaction when a batch is published.
@@ -1540,9 +1648,15 @@ pub fn plan_transactions(batch: &EdgeBatch, max_statements: usize) -> Vec<Planne
     for group in &batch.deltas {
         let mut rest = group.body.as_slice();
         while !rest.is_empty() {
-            let room = cap.saturating_sub(open.statements.len() + group.preamble.len());
-            let take = if group.idempotent { rest.len().min(room) } else { rest.len() };
-            if take == 0 || take > room {
+            let room = cap.saturating_sub(open.rows + group.preamble.len());
+            let (mut take, mut rows) = (0, 0);
+            for statement in rest {
+                let more = statement_rows(statement);
+                if group.idempotent && rows + more > room { break; }
+                take += 1;
+                rows += more;
+            }
+            if take == 0 || rows > room {
                 // Does not fit: flush what is open and try again on an empty
                 // transaction. If nothing is open it cannot fit anywhere, so
                 // it rides oversized rather than looping forever.
@@ -1550,8 +1664,9 @@ pub fn plan_transactions(batch: &EdgeBatch, max_statements: usize) -> Vec<Planne
                     planned.push(tx);
                     continue;
                 }
-                open.push(group, rest);
-                rest = &[];
+                let alone = if group.idempotent { 1 } else { rest.len() };
+                open.push(group, &rest[..alone]);
+                rest = &rest[alone..];
                 continue;
             }
             open.push(group, &rest[..take]);
@@ -1566,6 +1681,7 @@ pub fn plan_transactions(batch: &EdgeBatch, max_statements: usize) -> Vec<Planne
 #[derive(Default)]
 struct OpenTx {
     statements: Vec<String>,
+    rows: usize,
     bindings: Vec<(String, String)>,
     deltas: Vec<usize>,
 }
@@ -1574,14 +1690,17 @@ impl OpenTx {
     fn push(&mut self, group: &DeltaStatements, body: &[String]) {
         if self.deltas.last() != Some(&group.delta) {
             self.statements.extend(group.preamble.iter().cloned());
+            self.rows += group.preamble.len();
             self.bindings.extend(group.bindings.iter().cloned());
             self.deltas.push(group.delta);
         }
+        self.rows += body.iter().map(|s| statement_rows(s)).sum::<usize>();
         self.statements.extend(body.iter().cloned());
     }
 
     fn close(&mut self) -> Option<PlannedTx> {
         let sql = wrap_in_transaction(&std::mem::take(&mut self.statements))?;
+        self.rows = 0;
         Some(PlannedTx {
             sql,
             bindings: std::mem::take(&mut self.bindings),
@@ -2394,15 +2513,19 @@ mod tests {
             "LET $from0 = type::record('_00_query', $from0key)"
         );
         let body = &b.deltas[0].body;
-        assert_eq!(body[0], "DELETE $from0->_00_list_ref", "delete-all precedes the RELATEs");
-        assert!(body[1].starts_with("IF $cid0 != NONE { RELATE $from0->_00_list_ref->thread:1"), "{}", body[1]);
-        assert!(body[2].starts_with("IF $cid0 != NONE { RELATE $from0->_00_list_ref->thread:2"), "{}", body[2]);
+        assert_eq!(body[0], "DELETE $from0->_00_list_ref", "delete-all precedes the inserts");
+        assert_eq!(
+            body[1],
+            "IF $cid0 != NONE { INSERT RELATION INTO _00_list_ref [\
+             { in: $from0, out: thread:1, version: 3, clientId: $cid0, auth_id: $aid0 }, \
+             { in: $from0, out: thread:2, version: 3, clientId: $cid0, auth_id: $aid0 }] RETURN NONE }"
+        );
         assert_eq!(
             body.last().unwrap(),
             "UPDATE $from0 SET state = 'ready'",
             "the row flips to ready after its edges, inside the same batch"
         );
-        assert_eq!(body.len(), 4);
+        assert_eq!(body.len(), 3);
     }
 
     #[test]
@@ -2550,7 +2673,7 @@ mod tests {
         assert_eq!(b.created(), 2);
         let stmts = b.statements();
         let sub = stmts.iter().find(|s| s.contains("child:1")).unwrap();
-        assert!(sub.contains("parent_rel = 'kids'"), "{sub}");
+        assert!(sub.contains("parent_rel: 'kids'"), "{sub}");
         assert!(sub.contains("$from0"), "{sub}");
     }
 
@@ -2593,11 +2716,11 @@ mod tests {
     fn a_big_publish_is_split_and_every_chunk_repeats_the_preamble() {
         let mut d = delta("view:abc", "user:a");
         d.initial = true;
-        d.additions = (0..20).map(|i| format!("thread:{i}")).collect();
+        d.additions = (0..950).map(|i| format!("thread:{i}")).collect();
         let b = build_edge_batch(&[&d], RefMode::Single, &ConstV(1));
-        // 3 preamble + 20 RELATEs + DELETE + state flip.
-        let planned = plan_transactions(&b, 8);
-        assert!(planned.len() > 1, "a 22-statement body did not split at 8");
+        // 3 preamble + 950 rows in ten inserts + DELETE + state flip.
+        let planned = plan_transactions(&b, 300);
+        assert!(planned.len() > 1, "950 rows did not split at 300");
         for tx in &planned {
             assert!(
                 tx.sql.contains("LET $from0 = type::record('_00_query', $from0key)"),
@@ -2615,11 +2738,12 @@ mod tests {
             planned.last().unwrap().sql.contains("state = 'ready'"),
             "the row flips ready only in the last chunk"
         );
-        let relates = planned
-            .iter()
-            .map(|tx| tx.sql.matches("RELATE ").count())
-            .sum::<usize>();
-        assert_eq!(relates, 20, "every edge is written exactly once");
+        for tx in &planned {
+            let rows = tx.sql.matches("{ in: ").count();
+            assert!(rows + 3 <= 300, "a transaction is capped by rows, not by statements: {rows}");
+        }
+        let rows = planned.iter().map(|tx| tx.sql.matches("{ in: ").count()).sum::<usize>();
+        assert_eq!(rows, 950, "every edge is written exactly once");
     }
 
     #[test]
@@ -2631,7 +2755,7 @@ mod tests {
         let b = build_edge_batch(&[&d], RefMode::Single, &ConstV(1));
         let planned = plan_transactions(&b, 5);
         assert_eq!(planned.len(), 1);
-        assert_eq!(planned[0].sql.matches("RELATE ").count(), 20);
+        assert_eq!(planned[0].sql.matches("{ in: ").count(), 20);
     }
 
     #[test]
@@ -3364,9 +3488,9 @@ mod publication_tests {
         drained(&p).await;
         let sql = db.sql.lock().unwrap().clone();
         assert_eq!(sql.len(), 3, "200 deletes: two cleanup statements and one transaction, got {sql:#?}");
-        assert!(sql[0].starts_with("DELETE array::flatten((SELECT VALUE id FROM [thread:d0, thread:d1, "));
-        assert!(sql[0].ends_with("]<-_00_list_ref_user_u))"));
-        assert!(sql[1].ends_with("]<-_00_list_ref_anon))"));
+        assert!(sql[0].contains("(SELECT VALUE id FROM [thread:d0, thread:d1, "));
+        assert!(sql[0].contains("]<-_00_list_ref_user_u)"));
+        assert!(sql[1].contains("]<-_00_list_ref_anon)"));
         for i in 0..200 {
             assert!(sql[0].contains(&format!("thread:d{i}]")) || sql[0].contains(&format!("thread:d{i},")));
         }
@@ -3579,5 +3703,112 @@ mod publication_tests {
         assert!(sql.iter().any(|s| s.contains("FROM [thread:ok]<-_00_list_ref")), "{sql:#?}");
         assert!(!sql.iter().any(|s| s.contains("thread:bad")));
         task.abort();
+    }
+}
+
+#[cfg(test)]
+mod edge_drop_tests {
+    use super::*;
+    use crate::ports::DbError;
+    use serde_json::{json, Value};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use surrealdb::engine::local::{Db as MemEngine, Mem};
+    use surrealdb::Surreal;
+
+    /// A real database that counts drop steps and refuses the first few with
+    /// the conflict SurrealDB answers while it packs edges.
+    struct StepDb {
+        raw: Surreal<MemEngine>,
+        steps: AtomicUsize,
+        conflicts: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl Db for StepDb {
+        async fn query(&self, sql: &str, binds: &[(&str, Value)]) -> Result<Vec<Value>, DbError> {
+            if sql.contains("DELETE $ids") {
+                if self.conflicts.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+                    return Err(DbError::Query("Transaction conflict: Transaction write conflict. This transaction can be retried".into()));
+                }
+                self.steps.fetch_add(1, Ordering::SeqCst);
+            }
+            let mut q = self.raw.query(sql);
+            for (name, value) in binds {
+                q = q.bind(((*name).to_string(), value.clone()));
+            }
+            let mut response = q.await.map_err(|e| DbError::Transport(e.to_string()))?;
+            (0..response.num_statements())
+                .map(|i| response.take::<surrealdb::types::Value>(i).map(|v| v.into_json_value()).map_err(|e| DbError::Query(e.to_string())))
+                .collect()
+        }
+        async fn version(&self) -> Result<String, DbError> {
+            Ok("mem".into())
+        }
+    }
+
+    const TABLE: &str = "_00_list_ref_user_drops";
+
+    /// View `a` with 250 edges and view `b` with 30, to the same records.
+    async fn seeded(conflicts: usize) -> StepDb {
+        let raw = Surreal::new::<Mem>(()).await.unwrap();
+        raw.use_ns("t").use_db("t").await.unwrap();
+        raw.query(format!(
+            "DEFINE TABLE {TABLE} SCHEMALESS; \
+             FOR $i IN 0..250 {{ LET $u = type::record('user', $i); RELATE _00_query:a->{TABLE}->$u; IF $i < 30 {{ RELATE _00_query:b->{TABLE}->$u; }} }};"
+        )).await.unwrap().check().unwrap();
+        StepDb { raw, steps: AtomicUsize::new(0), conflicts: AtomicUsize::new(conflicts) }
+    }
+
+    async fn left(db: &StepDb) -> usize {
+        let mut r = db.raw.query(format!("SELECT VALUE type::string(id) FROM {TABLE}")).await.unwrap();
+        r.take::<Vec<String>>(0).unwrap().len()
+    }
+
+    /// Dropping a big view goes in steps of [`EDGE_DROP_ROWS`], leaves the
+    /// other views' edges alone, and a conflict repeats one step, not the
+    /// whole drop.
+    #[tokio::test]
+    async fn a_big_view_is_dropped_in_small_transactions() {
+        let db = seeded(2).await;
+        assert_eq!(left(&db).await, 280);
+        let mut drops = EdgeDrops::default();
+        EdgeDrops::add(&mut drops.of_views, TABLE, "_00_query:a");
+        flush_edge_drops(&db, &mut drops).await.unwrap();
+        assert_eq!(left(&db).await, 30, "only the other view's edges are left");
+        assert_eq!(db.steps.load(Ordering::SeqCst), 3, "100, 100 and 50 edges");
+    }
+
+    /// Edges to deleted records go the same way, over every view that held
+    /// them.
+    #[tokio::test]
+    async fn edges_to_deleted_records_are_dropped_in_small_transactions() {
+        let db = seeded(0).await;
+        let mut drops = EdgeDrops::default();
+        for i in 0..120 {
+            EdgeDrops::add(&mut drops.to_records, TABLE, &format!("user:{i}"));
+        }
+        flush_edge_drops(&db, &mut drops).await.unwrap();
+        assert_eq!(left(&db).await, 130, "120 edges of view a and all 30 of view b are gone");
+        assert_eq!(db.steps.load(Ordering::SeqCst), 2, "100 and 50 edges");
+    }
+
+    /// Edges the database lists but does not delete must not keep the
+    /// publisher in this loop.
+    #[tokio::test]
+    async fn a_drop_that_makes_no_progress_ends() {
+        struct Stuck(AtomicUsize);
+        #[async_trait::async_trait]
+        impl Db for Stuck {
+            async fn query(&self, _: &str, _: &[(&str, Value)]) -> Result<Vec<Value>, DbError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![Value::Null, Value::Null, json!([EDGE_DROP_ROWS, "edge:same"])])
+            }
+            async fn version(&self) -> Result<String, DbError> {
+                Ok("stuck".into())
+            }
+        }
+        let db = Stuck(AtomicUsize::new(0));
+        drop_edges(&db, "x->y", &[]).await.unwrap();
+        assert_eq!(db.0.load(Ordering::SeqCst), 2);
     }
 }

@@ -192,6 +192,11 @@ describe('ensureRegistered', () => {
     const none = await runPure(ensureRegistered(env), { state: buildState() });
     expect(none.dispatched).toEqual([]);
   });
+  it('waits while the queries are being moved to a new principal', async () => {
+    const s = { ...buildState([buildEntry({ def: { hash: 'a' } })]), rekeying: true };
+    expect((await runPure(ensureRegistered(env), { state: s })).dispatched).toEqual([]);
+    expect((await runPure(ensureRegistered(env, { requireAuth: true }), { state: { ...s, userId: 'user:me' } })).dispatched).toEqual([]);
+  });
   it('with requireAuth: probes $auth.id, retries on a timer, gives up after the budget, skips when anonymous', async () => {
     const s = { ...buildState([buildEntry({ def: { hash: 'a' } })]), userId: 'user:1' };
     const authed = await runPure(ensureRegistered(env, { requireAuth: true }), {
@@ -419,6 +424,17 @@ describe('registerRemote', () => {
       expect(out.dispatched.filter((d) => d.type === 'EnsureRegistered')).toEqual([]);
       expect(out.state.membershipDirty.has('a')).toBe(true);
     }
+  });
+  it('a registration whose row is gone when read back backs off and tries again, instead of counting as registered', async () => {
+    const out = await runPure(registerRemote(env, 'a'), {
+      state: buildState([buildEntry({ def: { hash: 'a' } })]),
+      handlers: { 'remote.query': () => [okStmt(null), okStmt([]), okStmt(null), okStmt([])] },
+    });
+    const e = out.state.queries.get('a')!;
+    expect(e.lifecycle).toMatchObject({ phase: 'cold', fetchDepth: 0 });
+    expect(e.lifecycle.remote).not.toBe('registered');
+    expect(e.registerAttempts).toBe(1);
+    expect([...out.timers.values()].map((t) => t.event.type)).toContain('RegisterRemote');
   });
   it('stops when the entry disappears mid-flight', async () => {
     const out = await runPure(registerRemote(env, 'a'), {

@@ -81,8 +81,11 @@ The client keeps the connection alive for as long as the page lives. Three thing
 Coming back online or un-hiding the tab also triggers an immediate probe instead of waiting out a
 backoff.
 
-After any reconnect, active queries re-register and live subscriptions are re-issued — a live
-subscription is scoped to its WebSocket session, so it does not survive the drop.
+The first retry comes about 0.2 seconds after a drop, and the wait doubles from there up to
+`retryDelayMax`. After any reconnect, live subscriptions are re-issued: a live subscription is scoped
+to its WebSocket session, so it does not survive the drop. A signed-in client that is back within a
+minute then reads what it missed in one request, because its queries are still registered on the
+server. After a longer outage, and for signed-out clients, active queries register again.
 
 The defaults need no configuration, but they're tunable:
 

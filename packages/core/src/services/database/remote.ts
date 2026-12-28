@@ -358,10 +358,14 @@ export class RemoteDatabaseService extends AbstractDatabaseService {
           reconnect: {
             enabled: true,
             attempts: this.reconnectConfig.attempts,
-            retryDelay: 1_000,
+            // The SDK waits `retryDelay * 2 ** attempt`, so the first try after
+            // a drop comes at ~200 ms and the wait still doubles to the same
+            // cap. At 1 s every dropped socket cost 2 s of nothing arriving.
+            // The jitter spreads clients a server restart dropped together.
+            retryDelay: 100,
             retryDelayMax: this.reconnectConfig.retryDelayMax,
             retryDelayMultiplier: 2,
-            retryDelayJitter: 0.1,
+            retryDelayJitter: 0.3,
           },
         });
         // `use` and `authenticate` go out together: one round trip instead of

@@ -103,8 +103,9 @@ pub fn is_missing_table_error(msg: &str) -> bool {
     m.contains("does not exist") && m.contains("table")
 }
 
-/// Field DDL shared by the anon and per-user `_00_list_ref_*` tables.
-fn list_ref_fields(tbl: &str) -> String {
+/// Field DDL shared by the anon and per-user `_00_list_ref_*` tables. `mark`
+/// is the comment on the last field, see [`define_unless_current`].
+fn list_ref_fields(tbl: &str, mark: &str) -> String {
     format!(
         r#"
 DEFINE FIELD OVERWRITE in ON TABLE {tbl} TYPE record;
@@ -114,10 +115,47 @@ DEFINE FIELD OVERWRITE auth_id ON TABLE {tbl} TYPE string DEFAULT '';
 DEFINE FIELD OVERWRITE version ON TABLE {tbl} TYPE int;
 DEFINE FIELD OVERWRITE updatedAt ON TABLE {tbl} TYPE datetime VALUE time::now() READONLY;
 DEFINE FIELD OVERWRITE parent ON TABLE {tbl} TYPE option<record<{tbl}>>;
-DEFINE FIELD OVERWRITE parent_rel ON TABLE {tbl} TYPE option<string>;
+DEFINE FIELD OVERWRITE parent_rel ON TABLE {tbl} TYPE option<string> COMMENT '{mark}';
 "#,
         tbl = tbl,
     )
+}
+
+/// The mark a definition leaves on its table: a digest of its whole DDL, so
+/// any change to the rule or the fields makes a new one.
+fn definition_mark(ddl: impl Fn(&str) -> String) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(ddl("").as_bytes());
+    let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    format!("sp00ky:{hex}")
+}
+
+/// Run a table's DDL in one transaction, unless the table already carries
+/// this definition's mark.
+///
+/// Every restart starts with an empty memo, and used to redefine the table of
+/// each user who came back although nothing about it had changed. Redefining
+/// a table that exists is not free: SurrealDB 4 queues its rows for a
+/// migration pass, and the statement took 0.25 s on a small machine and over
+/// 4 s during a sign-in, all while the publication gate was held and every
+/// other user's updates waited. Reading the mark takes a few milliseconds.
+///
+/// The mark sits on the last field and the DDL is one transaction, so a table
+/// that has it has the rule and the other fields too. A read that fails
+/// counts as "not current": the DDL is idempotent.
+async fn define_unless_current(db: &dyn Db, tbl: &str, ddl: impl Fn(&str) -> String) -> Result<()> {
+    let mark = definition_mark(&ddl);
+    let current = db.query(&format!("INFO FOR TABLE {tbl}"), &[]).await.ok().is_some_and(|info| {
+        info.first()
+            .and_then(|v| v.pointer("/fields/parent_rel"))
+            .and_then(|v| v.as_str())
+            .is_some_and(|field| field.contains(&format!("COMMENT '{mark}'")))
+    });
+    if current {
+        return Ok(());
+    }
+    query_retrying(db, &in_one_transaction(&ddl(&mark)), &[]).await?;
+    Ok(())
 }
 
 /// Define the shared `_00_list_ref_anon` table used for unauthenticated
@@ -153,15 +191,14 @@ async fn ensure_anon_table_with(db: &dyn Db, gate: Option<&tokio::sync::Mutex<()
         return Ok(());
     }
     let tbl = "_00_list_ref_anon";
-    let ddl = format!(
+    let ddl = |mark: &str| format!(
         "DEFINE TABLE OVERWRITE {tbl} SCHEMALESS \
          PERMISSIONS FOR select FULL, \
                      FOR create, update WHERE false, \
                      FOR delete WHERE false;{fields}",
-        tbl = tbl,
-        fields = list_ref_fields(tbl),
+        fields = list_ref_fields(tbl, mark),
     );
-    query_retrying(db, &in_one_transaction(&ddl), &[])
+    define_unless_current(db, tbl, ddl)
         .await
         .context("Failed to ensure anonymous list_ref table")?;
     ENSURED_ANON_TABLE.store(true, Ordering::Release);
@@ -184,7 +221,7 @@ pub const SESSION_GUARD_DEFAULT_DDL: &str =
 /// the app ended (say, one that authenticated before a password reset) stops
 /// receiving edges without reconnecting. See the SESSION GUARD block in
 /// `meta_tables_remote.surql`.
-pub fn user_list_ref_ddl(tbl: &str, uid: &str) -> String {
+fn user_list_ref_ddl(tbl: &str, uid: &str, mark: &str) -> String {
     format!(
         "{guard}\
          DEFINE TABLE OVERWRITE {tbl} SCHEMALESS \
@@ -192,7 +229,7 @@ pub fn user_list_ref_ddl(tbl: &str, uid: &str) -> String {
                      FOR create, update WHERE false, \
                      FOR delete WHERE false;{fields}",
         guard = SESSION_GUARD_DEFAULT_DDL,
-        fields = list_ref_fields(tbl),
+        fields = list_ref_fields(tbl, mark),
     )
 }
 
@@ -288,7 +325,6 @@ async fn ensure_user_tables_with(
     }
 
     let tbl = format!("_00_list_ref_user_{}", uid);
-    let ddl = user_list_ref_ddl(&tbl, &uid);
     // Retried: this DDL is issued from `/view/register`, and a registration
     // burst has every client defining its own table against the same catalog
     // at once. `db_retry`'s own doc names `_00_list_ref_*` as a hot row for
@@ -296,7 +332,7 @@ async fn ensure_user_tables_with(
     // optimistic-concurrency race 500'd the registration outright and the
     // client's view never came up. Seen on whitepawn: twelve of these inside
     // one second during a re-registration storm.
-    query_retrying(db, &in_one_transaction(&ddl), &[])
+    define_unless_current(db, &tbl, |mark| user_list_ref_ddl(&tbl, &uid, mark))
         .await
         .with_context(|| format!("Failed to ensure per-user list_ref table for {}", auth_id))?;
     mark_user_table_ensured(&uid);
@@ -488,7 +524,7 @@ mod ensure_once_tests {
         for r in [a, b, c, d, e] {
             r.expect("ensure");
         }
-        assert_eq!(ddl_count(&db, "_00_list_ref_user_ensureburst_d4e5f6"), 1, "one DEFINE for the burst");
+        assert_eq!(ddl_count(&db, "DEFINE TABLE OVERWRITE _00_list_ref_user_ensureburst_d4e5f6"), 1, "one DEFINE for the burst");
     }
 
     fn ddl_count(db: &RecordingDb, needle: &str) -> usize {
@@ -540,9 +576,12 @@ mod ensure_once_tests {
         impl Db for ConflictThenOk {
             async fn query(
                 &self,
-                _surql: &str,
+                surql: &str,
                 _binds: &[(&str, serde_json::Value)],
             ) -> Result<Vec<serde_json::Value>, DbError> {
+                if surql.starts_with("INFO") {
+                    return Ok(vec![]);
+                }
                 let n = self.attempts.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 if n == 0 {
                     return Err(DbError::Query(
@@ -611,10 +650,10 @@ mod ensure_once_tests {
             tokio::time::timeout(std::time::Duration::from_millis(50), &mut define).await.is_err(),
             "no DDL while a round holds the gate"
         );
-        assert_eq!(ddl_count(&db, "_00_list_ref_user_gated_ddl_k7"), 0);
+        assert_eq!(ddl_count(&db, "DEFINE TABLE OVERWRITE _00_list_ref_user_gated_ddl_k7"), 0);
         drop(round);
         define.await.unwrap();
-        assert_eq!(ddl_count(&db, "_00_list_ref_user_gated_ddl_k7"), 1);
+        assert_eq!(ddl_count(&db, "DEFINE TABLE OVERWRITE _00_list_ref_user_gated_ddl_k7"), 1);
 
         let _round = gate.lock().await;
         tokio::time::timeout(
@@ -635,11 +674,64 @@ mod ensure_once_tests {
         let statements = db.statements.lock().unwrap();
         let ddl = statements
             .iter()
-            .find(|s| s.contains("_00_list_ref_user_one_tx_m3"))
+            .find(|s| s.contains("DEFINE TABLE OVERWRITE _00_list_ref_user_one_tx_m3"))
             .expect("the DDL ran");
         assert!(ddl.starts_with("BEGIN TRANSACTION;"), "{ddl}");
         assert!(ddl.trim_end().ends_with("COMMIT TRANSACTION;"), "{ddl}");
         assert!(ddl.contains("DEFINE TABLE OVERWRITE _00_list_ref_user_one_tx_m3"));
         assert!(ddl.contains("DEFINE FIELD OVERWRITE parent_rel ON TABLE _00_list_ref_user_one_tx_m3"));
+    }
+
+    /// Answers `INFO FOR TABLE` with one definition of the last field.
+    struct DefinedDb {
+        parent_rel: String,
+        inner: RecordingDb,
+    }
+
+    #[async_trait::async_trait]
+    impl Db for DefinedDb {
+        async fn query(
+            &self,
+            surql: &str,
+            binds: &[(&str, serde_json::Value)],
+        ) -> Result<Vec<serde_json::Value>, DbError> {
+            self.inner.query(surql, binds).await?;
+            Ok(if surql.starts_with("INFO") { vec![json!({ "fields": { "parent_rel": self.parent_rel } })] } else { vec![] })
+        }
+        async fn version(&self) -> Result<String, DbError> {
+            Ok("test".into())
+        }
+    }
+
+    /// After a restart the memo is empty, but the tables are still there.
+    /// One that carries this definition's mark is left alone; one with an
+    /// older mark, or none, is defined again.
+    #[tokio::test]
+    async fn a_restart_redefines_only_a_table_whose_definition_changed() {
+        let define = "DEFINE TABLE OVERWRITE _00_list_ref_user_restart_r8";
+        let first = RecordingDb::default();
+        ensure_user_tables(&first, RefMode::Dedicated, "user:restart_r8").await.unwrap();
+        let ddl = first.statements.lock().unwrap().iter().find(|s| s.contains(define)).cloned().expect("defined");
+        let mark = ddl.split("COMMENT '").nth(1).and_then(|s| s.split('\'').next()).expect("the DDL leaves a mark").to_string();
+
+        for (comment, defines) in [(format!(" COMMENT '{mark}'"), 0), (" COMMENT 'sp00ky:0000000000000000'".into(), 1), (String::new(), 1)] {
+            forget_user_table("restart_r8"); // what a restart does
+            let db = DefinedDb {
+                parent_rel: format!("DEFINE FIELD parent_rel ON _00_list_ref_user_restart_r8 TYPE none | string{comment} PERMISSIONS FULL"),
+                inner: RecordingDb::default(),
+            };
+            ensure_user_tables(&db, RefMode::Dedicated, "user:restart_r8").await.unwrap();
+            assert_eq!(ddl_count(&db.inner, define), defines, "comment: {comment:?}");
+        }
+    }
+
+    /// The mark follows the definition: another rule or another table makes
+    /// another mark.
+    #[test]
+    fn the_mark_is_a_digest_of_the_definition() {
+        let of = |tbl: &'static str, uid: &'static str| definition_mark(move |mark| user_list_ref_ddl(tbl, uid, mark));
+        assert_eq!(of("t", "a"), of("t", "a"));
+        assert_ne!(of("t", "a"), of("t", "b"));
+        assert_ne!(of("t", "a"), of("u", "a"));
     }
 }

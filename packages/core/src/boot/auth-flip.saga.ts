@@ -23,8 +23,24 @@ import { bucketSwitch, rebindQueries } from './bucket-switch.saga';
  * every impersonation start, stop and token lapse refused a tab's queries for
  * the 10 minutes of that TTL, each refusal a failed sync round, so the rail
  * read "Can't reach the server" the whole time.
+ *
+ * Registrations wait until the re-keying is done. The app mounts its queries
+ * as the sign-in resolves, so each used to register under the old salt, be
+ * released, and register again: 101 registrations for 57 views on whitepawn.
  */
 export function* authFlip(env: SagaEnv, userId: string | null): Saga<void> {
+  yield fx.state.update(R.setIdentity({ rekeying: true }));
+  try {
+    yield* moveToPrincipal(env, userId);
+  } finally {
+    // Whatever was held back, on the failure path too.
+    yield fx.state.update(R.setIdentity({ rekeying: false }));
+    yield fx.dispatch({ type: 'EnsureRegistered' });
+  }
+  yield* persistVerifiedUser(env);
+}
+
+function* moveToPrincipal(env: SagaEnv, userId: string | null): Saga<void> {
   const authId = (yield fx.service('auth.sessionAuthId')) as string | null;
   const access = (yield fx.service('auth.access')) as string | null;
   yield fx.state.update(R.setIdentity({ userId }));
@@ -43,11 +59,7 @@ export function* authFlip(env: SagaEnv, userId: string | null): Saga<void> {
   const release = current === target ? null : ((yield fx.service('local.beginSwitch')) as () => void);
   yield* bucketSwitch(env, target, release);
   // No switch means nothing re-keyed the queries under the new salt.
-  if (resalted && current === target) {
-    yield* rebindQueries();
-    yield fx.dispatch({ type: 'EnsureRegistered' });
-  }
-  yield* persistVerifiedUser(env);
+  if (resalted && current === target) yield* rebindQueries();
 }
 
 /**

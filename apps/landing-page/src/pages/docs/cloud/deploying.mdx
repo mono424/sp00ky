@@ -58,7 +58,9 @@ export const codeInfraEnv = `deployment:
       SPKY_SSP_MERGE_VIEWS: "true"
       SPKY_SSP_DB_TIMEOUT_SECS: "15"
     scheduler:
-      SPKY_SOME_FLAG: "1"`;
+      SPKY_SOME_FLAG: "1"
+    surrealdb:
+      SURREAL_WEBSOCKET_RESPONSE_CHANNEL_SIZE: "4096"`;
 
 ## Deploy
 
@@ -327,6 +329,12 @@ setting; an explicit empty map clears it.
 are read from `sp00ky.yml` on every deploy, whether `spky deploy` runs it or a
 [git-linked build](/docs/cloud/ci-cd) does. Both paths write the same values,
 so a push after a CLI deploy never reverts them.
+
+`SURREAL_WEBSOCKET_RESPONSE_CHANNEL_SIZE` on the `surrealdb` role is worth setting if your app opens
+lists of 100 rows or more. SurrealDB closes a client's WebSocket when more than this many
+notifications wait to be sent (default 100), and one big list can send 500 at once. The client
+reconnects by itself, but updates pause while it does. `4096` leaves enough room. Changing a
+`surrealdb` key restarts the database once, on the next deploy.
 
 One pair is set for you: with `sync.transport: changefeed` in `sp00ky.yml`,
 `spky deploy` merges `SPKY_INGEST_TRANSPORT` and `SPKY_CHANGEFEED_RETENTION`

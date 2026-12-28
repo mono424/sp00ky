@@ -77,7 +77,9 @@ class ConnectionSupervisor {
   /// Floor between probes triggered by wake events.
   static const int wakeProbeMinIntervalMs = 10000;
 
-  static const int _reviveBaseMs = 1000;
+  /// The first retry after a drop; doubles to [ReconnectConfig.retryDelayMaxMs].
+  /// At 1 s every dropped socket cost a second of nothing arriving.
+  static const int _reviveBaseMs = 250;
 
   ConnectionState _state = ConnectionState.disconnected;
   final Set<void Function(ConnectionState)> _subscribers = {};

@@ -30,11 +30,14 @@ export const composeSingle = `services:
   surrealdb:
     image: surrealdb/surrealdb:v3.1.0-beta.3
     user: root
-    command: start --allow-all rocksdb:/data/db
+    command: start --bind 0.0.0.0:8000 --allow-all rocksdb:/data/db
     environment:
       SURREAL_USER: root
       SURREAL_PASS: \${SURREAL_PASS}
       SURREAL_CAPS_ALLOW_EXPERIMENTAL: files,surrealism
+      # Room for a big list's live notifications. At the default of 100,
+      # SurrealDB closes the client's WebSocket when one opens.
+      SURREAL_WEBSOCKET_RESPONSE_CHANNEL_SIZE: "4096"
     volumes:
       - surrealdb:/data
     restart: unless-stopped

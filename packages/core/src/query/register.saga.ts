@@ -158,17 +158,14 @@ export function* registerLocal(env: SagaEnv, input: RegisterInput): Saga<QueryHa
  * a register issued before that stamps the view with an empty identity.
  */
 export function* ensureRegistered(env: SagaEnv, opts: { requireAuth?: boolean; attempt?: number } = {}): Saga<void> {
-  const [hashes, userId] = (yield fx.state.read((s) => [desiredRegistrations(s), s.userId])) as [QueryHash[], string | null];
-  if (hashes.length === 0) return;
+  const [hashes, userId, rekeying] = (yield fx.state.read((s) => [desiredRegistrations(s), s.userId, s.rekeying])) as [
+    QueryHash[],
+    string | null,
+    boolean,
+  ];
+  if (hashes.length === 0 || rekeying) return;
   if (opts.requireAuth && userId !== null) {
-    let authed = false;
-    try {
-      const res = (yield fx.remote.query('RETURN $auth.id', undefined, env.remoteTimeoutMs, 'high')) as StatementResult[];
-      authed = res[0]?.status === 'OK' && res[0].result != null;
-    } catch {
-      authed = false;
-    }
-    if (!authed) {
+    if (!(yield* identityVisible(env))) {
       const attempt = (opts.attempt ?? 0) + 1;
       if (attempt >= AUTH_READY_MAX_ATTEMPTS) {
         yield fx.emit({ type: 'log', level: 'warn', message: 'auth identity never became visible; not registering', data: { attempt } });
@@ -179,6 +176,16 @@ export function* ensureRegistered(env: SagaEnv, opts: { requireAuth?: boolean; a
     }
   }
   for (const hash of hashes) yield fx.dispatch({ type: 'RegisterRemote', hash });
+}
+
+/** Whether the socket already runs statements as the signed-in user. */
+export function* identityVisible(env: SagaEnv): Saga<boolean> {
+  try {
+    const res = (yield fx.remote.query('RETURN $auth.id', undefined, env.remoteTimeoutMs, 'high')) as StatementResult[];
+    return res[0]?.status === 'OK' && res[0].result != null;
+  } catch {
+    return false;
+  }
 }
 
 const stmt = (results: StatementResult[], i: number): StatementResult | undefined => results[i];
@@ -282,6 +289,11 @@ export function* registerRemote(env: SagaEnv, hash: QueryHash, retry = false): S
       return;
     }
     const outcome = yield* applyMembership(hash, snap.primary, snap.meta);
+    // Registered, and the row is gone again (a scheduler restart wipes them,
+    // a late release of the same id deletes it). A cold query holds nothing
+    // to miss, so this read as "ignored", the query counted as registered,
+    // and it stayed on its loader until the heartbeat, half a TTL away.
+    if (outcome === 'ignored' && !snap.meta.present) throw new Error('registered, but the view row is missing');
     if (outcome === 'ignored' && snap.meta.present && snap.meta.state === 'materializing') {
       yield fx.state.update(R.compose(R.markMembershipDirty([hash]), R.setMembershipReread(hash, 1)));
       // Never later than a read already due: resetting `'membership'` on every

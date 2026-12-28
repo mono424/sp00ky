@@ -532,6 +532,13 @@ fn run_direct_mode(
             surreal_pass_env,
             "-e".into(),
             "SURREAL_LOG=info".into(),
+            // A socket whose queue of unsent live notifications is full is
+            // closed (1013). The default of 100 is less than one publish
+            // transaction (`MAX_TX_STATEMENTS` = 500 edges, one notification
+            // each), so opening a 100-row list could drop the connection.
+            // The queue grows as it fills: an idle socket pays nothing.
+            "-e".into(),
+            "SURREAL_WEBSOCKET_RESPONSE_CHANNEL_SIZE=4096".into(),
             "-e".into(),
             format!("SURREAL_CAPS_ALLOW_EXPERIMENTAL={}", crate::backend::surreal_experimental_caps(&versions.surrealdb)),
             surreal_image.clone(),

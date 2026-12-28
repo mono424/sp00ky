@@ -282,4 +282,7 @@ async fn the_per_user_ddl_transaction_defines_every_field() {
     let mut fields: Vec<String> = info["fields"].as_object().unwrap().keys().cloned().collect();
     fields.sort();
     assert_eq!(fields, ["auth_id", "clientId", "in", "out", "parent", "parent_rel", "updatedAt", "version"]);
+    // The mark a later process looks for, as the database prints it back.
+    let last = info["fields"]["parent_rel"].as_str().unwrap();
+    assert!(last.contains("COMMENT 'sp00ky:"), "{last}");
 }

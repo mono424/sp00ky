@@ -45,10 +45,15 @@ Future<MembershipOutcome> applyMembership(
     remoteArray: remoteArray,
     meta: meta,
     verifiedRemoval: verifiedRemoval,
+    registered:
+        meta != null && entry.lifecycle.remote == RemotePhase.registered,
   ));
   if (outcome == MembershipOutcome.ignored) return outcome;
   if (outcome == MembershipOutcome.viewLost) {
-    if (entry.lifecycle.phase != QueryPhase.viewLost) {
+    // A cold query keeps its phase: it has no rows to keep, only a view to
+    // get back.
+    if (entry.lifecycle.phase != QueryPhase.viewLost &&
+        entry.lifecycle.phase != QueryPhase.cold) {
       await ctx(Fx.stateUpdate(r.applyLifecycle(hash, const RowMissingEvent())));
       await ctx(Fx.emit(QueryViewLostEvent(hash)));
     }
@@ -109,7 +114,10 @@ Future<void> recoverLostView(Ctx ctx, QueryHash hash) async {
   final entry = await ctx(Fx.stateRead((s) => s.queries[hash]));
   if (entry == null || entry.viewLostRetryAt == null) return;
   await ctx(Fx.stateUpdate(r.setViewLost(hash, entry.viewLostCount, null)));
-  if (entry.lifecycle.phase != QueryPhase.viewLost) return;
+  if (entry.lifecycle.phase != QueryPhase.viewLost &&
+      entry.lifecycle.phase != QueryPhase.cold) {
+    return;
+  }
   if (entry.lifecycle.remote != RemotePhase.unregistered) {
     await ctx(
         Fx.stateUpdate(r.applyLifecycle(hash, const RemoteDroppedEvent())));

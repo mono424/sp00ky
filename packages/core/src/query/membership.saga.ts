@@ -56,10 +56,13 @@ export function* applyMembership(
     remoteArray,
     meta,
     verifiedRemoval,
+    registered: meta !== undefined && entry.lifecycle.remote === 'registered',
   });
   if (outcome === 'ignored') return outcome;
   if (outcome === 'view-lost') {
-    if (entry.lifecycle.phase !== 'view-lost') {
+    // A cold query keeps its phase: it has no rows to keep, only a view to
+    // get back.
+    if (entry.lifecycle.phase !== 'view-lost' && entry.lifecycle.phase !== 'cold') {
       yield fx.state.update(R.applyLifecycle(hash, { type: 'row-missing' }));
       yield fx.emit({ type: 'query:view-lost', hash });
     }
@@ -116,7 +119,7 @@ export function* recoverLostView(hash: QueryHash): Saga<void> {
   const entry = (yield fx.state.read((s) => s.queries.get(hash))) as QueryEntry | undefined;
   if (!entry || entry.viewLostRetryAt === null) return;
   yield fx.state.update(R.setViewLost(hash, entry.viewLostCount, null));
-  if (entry.lifecycle.phase !== 'view-lost') return;
+  if (entry.lifecycle.phase !== 'view-lost' && entry.lifecycle.phase !== 'cold') return;
   if (entry.lifecycle.remote !== 'unregistered') {
     yield fx.state.update(R.applyLifecycle(hash, { type: 'remote-dropped' }));
   }

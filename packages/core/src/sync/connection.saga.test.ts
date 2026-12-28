@@ -65,6 +65,58 @@ describe('connectionChanged', () => {
   });
 });
 
+describe('a signed-in client back after a short outage', () => {
+  const signedIn = (droppedAt: number) =>
+    R.compose(R.setConnection('reconnecting'), R.patchSync({ needsResubscribe: true, droppedAt, pollIdleStreak: 4 }))({
+      ...buildState([
+        buildEntry({ def: { hash: 'a' }, lifecycle: { phase: 'live', remote: 'registered' } }),
+        buildEntry({ def: { hash: 'b' }, lifecycle: { remote: 'failed' }, registerAttempts: 3 }),
+      ]),
+      userId: 'user:me',
+      sessionId: 'salt',
+    });
+  const answers = (auth: unknown) => ({
+    'remote.query': (e: any) => [{ status: 'OK', result: e.sql.includes('$auth.id') ? auth : null }],
+    'remote.live': () => 'live-1',
+  });
+
+  it('keeps its registrations, restarts LIVE, then reads every membership once', async () => {
+    const out = await runPure(connectionChanged(env, 'connected'), { state: signedIn(1000), now: 3000, handlers: answers('user:me') as any });
+    expect(out.state.queries.get('a')!.lifecycle.remote).toBe('registered');
+    expect(out.state.queries.get('b')!.lifecycle.remote).toBe('unregistered');
+    expect(out.state.queries.get('b')!.registerAttempts).toBe(0);
+    expect(out.state.sync).toMatchObject({ needsResubscribe: false, droppedAt: null, pollIdleStreak: 0, lastReconnectRefetchAt: null });
+    expect([...out.state.membershipDirty].sort()).toEqual(['a', 'b']);
+    expect(out.timers.has('membership')).toBe(true);
+    expect(out.dispatched).toEqual([{ type: 'EnsureRegistered', requireAuth: true, attempt: 0 }, { type: 'Drain' }]);
+  });
+  it('registers everything again when it was away for longer, or its identity is not visible yet', async () => {
+    const long = await runPure(connectionChanged(env, 'connected'), { state: signedIn(1000), now: 61_000, handlers: answers('user:me') as any });
+    const hidden = await runPure(connectionChanged(env, 'connected'), { state: signedIn(1000), now: 3000, handlers: answers(null) as any });
+    for (const out of [long, hidden]) {
+      expect(out.state.queries.get('a')!.lifecycle.remote).toBe('unregistered');
+      expect(out.state.sync).toMatchObject({ needsResubscribe: false, droppedAt: null });
+      expect(out.dispatched).toEqual([{ type: 'EnsureRegistered', requireAuth: true }, { type: 'LiveStart' }, { type: 'Drain' }]);
+    }
+  });
+  it('counts the outage from the first drop, and leaves a second one during the check to its own reconnect', async () => {
+    const twice = await runPure(connectionChanged(env, 'disconnected'), { state: signedIn(1000), now: 9000 });
+    expect(twice.state.sync.droppedAt).toBe(1000);
+    const again = await runPure(connectionChanged(env, 'connected'), {
+      state: signedIn(1000),
+      now: 3000,
+      handlers: {
+        'remote.query': (_e, ctx) => {
+          ctx.state = R.setConnection('reconnecting')(ctx.state);
+          return [{ status: 'OK', result: 'user:me' }];
+        },
+      },
+    });
+    expect(again.dispatched).toEqual([]);
+    expect(again.state.sync).toMatchObject({ needsResubscribe: true, droppedAt: 1000 });
+  });
+});
+
 describe('syncOutcome', () => {
   it('degrades after the threshold (arming self-heal), recovers on success (disarming it)', async () => {
     let state = buildState();

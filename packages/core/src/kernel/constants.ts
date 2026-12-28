@@ -63,6 +63,11 @@ export const SELF_HEAL_MAX_MS = 30_000;
 export const DEGRADE_AFTER_FAILURES = 3;
 /** Burst coalescing of reconnects. */
 export const RECONNECT_REFETCH_COOLDOWN_MS = 10_000;
+/**
+ * A socket back within this long finds its views where it left them: they
+ * outlive it by their TTL. Longer than any blip, well short of the TTL.
+ */
+export const SHORT_OUTAGE_MS = 60_000;
 /** Waiting for `$auth.id` to be visible after a reconnect. */
 export const AUTH_READY_RETRY_MS = 500;
 export const AUTH_READY_MAX_ATTEMPTS = 10;

@@ -73,6 +73,10 @@ const int degradeAfterFailures = 3;
 /// Burst coalescing of reconnects.
 const int reconnectRefetchCooldownMs = 10000;
 
+/// A socket back within this long finds its views where it left them: they
+/// outlive it by their TTL. Longer than any blip, well short of the TTL.
+const int shortOutageMs = 60000;
+
 /// Waiting for `$auth.id` to be visible after a reconnect.
 const int authReadyRetryMs = 500;
 const int authReadyMaxAttempts = 10;

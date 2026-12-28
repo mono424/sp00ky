@@ -320,6 +320,7 @@ class SyncSlice {
     required this.pollIdleStreak,
     required this.lastReconnectRefetchAt,
     required this.needsResubscribe,
+    this.droppedAt,
     required this.fetchAttempts,
     required this.liveUuid,
     required this.liveTable,
@@ -333,6 +334,9 @@ class SyncSlice {
   final int pollIdleStreak;
   final int? lastReconnectRefetchAt;
   final bool needsResubscribe;
+
+  /// When the socket dropped; null while it is up.
+  final int? droppedAt;
   final int fetchAttempts;
   final String? liveUuid;
   final String? liveTable;
@@ -347,6 +351,8 @@ class SyncSlice {
     int? lastReconnectRefetchAt,
     bool clearLastReconnectRefetchAt = false,
     bool? needsResubscribe,
+    int? droppedAt,
+    bool clearDroppedAt = false,
     int? fetchAttempts,
     String? liveUuid,
     bool clearLiveUuid = false,
@@ -364,6 +370,7 @@ class SyncSlice {
             ? null
             : (lastReconnectRefetchAt ?? this.lastReconnectRefetchAt),
         needsResubscribe: needsResubscribe ?? this.needsResubscribe,
+        droppedAt: clearDroppedAt ? null : (droppedAt ?? this.droppedAt),
         fetchAttempts: fetchAttempts ?? this.fetchAttempts,
         liveUuid: clearLiveUuid ? null : (liveUuid ?? this.liveUuid),
         liveTable: clearLiveTable ? null : (liveTable ?? this.liveTable),

@@ -518,7 +518,7 @@ export const setIdentity =
     patch: Partial<
       Pick<
         ClientState,
-        'sessionId' | 'userId' | 'saltUserId' | 'ownerSecret' | 'pendingBucket' | 'bucketId' | 'tabRole' | 'localReady' | 'primed'
+        'sessionId' | 'userId' | 'saltUserId' | 'ownerSecret' | 'pendingBucket' | 'rekeying' | 'bucketId' | 'tabRole' | 'localReady' | 'primed'
       >
     >
   ): Reducer =>

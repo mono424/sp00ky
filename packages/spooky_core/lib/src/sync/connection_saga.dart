@@ -5,23 +5,29 @@ import '../kernel/saga.dart';
 import '../query/env.dart';
 import '../state/lifecycle.dart';
 import '../state/reducers.dart' as r;
-import '../state/selectors.dart' show desiredRegistrations, pendingMutationCount;
+import '../query/membership_saga.dart' show markMembershipDirty;
+import '../query/register_saga.dart' show identityVisible;
+import '../state/selectors.dart'
+    show activeHashes, desiredRegistrations, pendingMutationCount;
 import '../types.dart';
-import 'live_saga.dart' show liveInvalidate;
+import 'live_saga.dart' show liveInvalidate, liveStart;
 import 'policy.dart';
 
 /// Transport state changes. A drop invalidates the live query and arms a
 /// resubscribe. The next `connected` restarts LIVE and drains the outbox;
 /// outside the burst cooldown it also drops every remote registration so
 /// `ensureRegistered` rebuilds them behind the `$auth.id` gate. Inside it, only
-/// the registrations that gave up while the client was away start over.
+/// the registrations that gave up while the client was away start over. A
+/// signed-in client back within [shortOutageMs] only catches up ([_catchUp]).
 Future<void> connectionChanged(
     Ctx ctx, SagaEnv env, ConnectionState connection) async {
   final state = await ctx(Fx.stateRead((s) => s));
   await ctx(Fx.stateUpdate(r.setConnection(connection)));
   if (connection == ConnectionState.disconnected ||
       connection == ConnectionState.reconnecting) {
-    await ctx(Fx.stateUpdate(r.patchSync(needsResubscribe: true)));
+    final at = state.sync.droppedAt ?? await ctx(Fx.now());
+    await ctx(Fx.stateUpdate(
+        r.patchSync(needsResubscribe: true, droppedAt: at)));
     await liveInvalidate(ctx);
     return;
   }
@@ -31,6 +37,24 @@ Future<void> connectionChanged(
   }
   final now = await ctx(Fx.now());
   final last = state.sync.lastReconnectRefetchAt;
+  final droppedAt = state.sync.droppedAt;
+  // An anonymous view answers only to the sessions registered on it, and this
+  // is a new one: it registers again, as before.
+  if (state.userId != null &&
+      droppedAt != null &&
+      now - droppedAt < shortOutageMs) {
+    final visible = await identityVisible(ctx, env);
+    // Dropped again while asking: the next `connected` does this instead.
+    if (await ctx(Fx.stateRead((s) => s.sync.health.connection)) !=
+        ConnectionState.connected) {
+      return;
+    }
+    if (visible) {
+      await _catchUp(ctx, env);
+      return;
+    }
+  }
+  await ctx(Fx.stateUpdate(r.patchSync(clearDroppedAt: true)));
   if (last != null && now - last < reconnectRefetchCooldownMs) {
     // The cooldown only spares the server a re-registration storm. The views
     // the last refetch registered are still on the server, but LIVE died with
@@ -65,6 +89,32 @@ Future<void> connectionChanged(
     await ctx(Fx.dispatch(const EnsureRegistered(requireAuth: true)));
   }
   await ctx(Fx.dispatch(const LiveStart()));
+  await ctx(Fx.dispatch(const Drain()));
+}
+
+/// The socket is back before any view expired. They are all still registered
+/// and the SSP kept publishing into them, so one batched membership read says
+/// what was missed, where registering all of them again took seconds on a small
+/// database. LIVE comes first: a change between the two is then in the read or
+/// on LIVE, never in neither. A view that did go away reads as lost and
+/// registers again on its own.
+Future<void> _catchUp(Ctx ctx, SagaEnv env) async {
+  final failed = await ctx(Fx.stateRead((s) => [
+        for (final e in s.queries.values)
+          if (e.lifecycle.remote == RemotePhase.failed) e.def.hash
+      ]));
+  await ctx(Fx.stateUpdate(r.compose([
+    r.patchSync(
+        needsResubscribe: false, clearDroppedAt: true, pollIdleStreak: 0),
+    for (final hash in failed) ...[
+      r.applyLifecycle(hash, const RemoteDroppedEvent()),
+      r.resetRegisterAttempts(hash),
+    ],
+  ])));
+  await liveStart(ctx, env);
+  final hashes = await ctx(Fx.stateRead(activeHashes));
+  if (hashes.isNotEmpty) await markMembershipDirty(ctx, hashes);
+  await ctx(Fx.dispatch(const EnsureRegistered(requireAuth: true)));
   await ctx(Fx.dispatch(const Drain()));
 }
 

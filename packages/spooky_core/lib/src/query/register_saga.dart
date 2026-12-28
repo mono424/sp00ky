@@ -131,15 +131,7 @@ Future<void> ensureRegistered(
   final userId = await ctx(Fx.stateRead((s) => s.userId));
   if (hashes.isEmpty) return;
   if (requireAuth && userId != null) {
-    var authed = false;
-    try {
-      final res = await ctx(Fx.remoteQuery('RETURN \$auth.id',
-          timeoutMs: env.remoteTimeoutMs));
-      authed = res.isNotEmpty && res.first.isOk && res.first.result != null;
-    } catch (_) {
-      authed = false;
-    }
-    if (!authed) {
+    if (!await identityVisible(ctx, env)) {
       final next = attempt + 1;
       if (next >= authReadyMaxAttempts) {
         await ctx(Fx.log(LogLevel.warn,
@@ -154,6 +146,17 @@ Future<void> ensureRegistered(
   }
   for (final hash in hashes) {
     await ctx(Fx.dispatch(RegisterRemote(hash)));
+  }
+}
+
+/// Whether the socket already runs statements as the signed-in user.
+Future<bool> identityVisible(Ctx ctx, SagaEnv env) async {
+  try {
+    final res = await ctx(
+        Fx.remoteQuery('RETURN \$auth.id', timeoutMs: env.remoteTimeoutMs));
+    return res.isNotEmpty && res.first.isOk && res.first.result != null;
+  } catch (_) {
+    return false;
   }
 }
 
@@ -224,6 +227,13 @@ Future<void> registerRemote(Ctx ctx, SagaEnv env, QueryHash hash,
     }
     final outcome =
         await applyMembership(ctx, hash, snap.primary, meta: snap.meta);
+    // Registered, and the row is gone again (a scheduler restart wipes them,
+    // a late release of the same id deletes it). A cold query holds nothing
+    // to miss, so this read as "ignored", the query counted as registered,
+    // and it stayed on its loader until the heartbeat, half a TTL away.
+    if (outcome == MembershipOutcome.ignored && !snap.meta.present) {
+      throw StateError('registered, but the view row is missing');
+    }
     if (outcome == MembershipOutcome.ignored &&
         snap.meta.present &&
         snap.meta.state == 'materializing') {

@@ -135,6 +135,8 @@ export interface SyncSlice {
   readonly pollIdleStreak: number;
   readonly lastReconnectRefetchAt: number | null;
   readonly needsResubscribe: boolean;
+  /** When the socket dropped; null while it is up. */
+  readonly droppedAt: number | null;
   readonly fetchAttempts: number;
   readonly liveUuid: string | null;
   readonly liveTable: string | null;
@@ -155,6 +157,12 @@ export interface ClientState {
   readonly ownerSecret: string | null;
   /** Latest bucket-switch target; an older switch that wakes up to a newer target skips. */
   readonly pendingBucket: string | null;
+  /**
+   * The principal changed and queries are still being moved to their new ids:
+   * registrations wait, or each query registers under an id the page gives up
+   * a moment later (`authFlip`).
+   */
+  readonly rekeying: boolean;
   readonly tabId: string;
   readonly tabRole: TabRole;
   readonly bucketId: string | null;
@@ -228,6 +236,7 @@ export function emptyState(init: { tabId: string }): ClientState {
     saltUserId: null,
     ownerSecret: null,
     pendingBucket: null,
+    rekeying: false,
     tabId: init.tabId,
     tabRole: 'solo',
     bucketId: null,
@@ -255,6 +264,7 @@ export function emptyState(init: { tabId: string }): ClientState {
       pollIdleStreak: 0,
       lastReconnectRefetchAt: null,
       needsResubscribe: false,
+      droppedAt: null,
       fetchAttempts: 0,
       liveUuid: null,
       liveTable: null,

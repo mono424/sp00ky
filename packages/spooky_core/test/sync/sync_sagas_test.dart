@@ -311,6 +311,54 @@ void main() {
     });
 
     test(
+        'signed in and back after a short outage: keeps its registrations, '
+        'restarts LIVE, then reads every membership once', () async {
+      final away = buildState([
+        buildEntry(def: buildDefinition(hash: 'a'), lifecycle: registered),
+        buildEntry(def: buildDefinition(hash: 'b'), lifecycle: registered),
+      ], [
+        r.setIdentity(userId: 'user:u1'),
+        r.applyLifecycle('b', const RemoteFailedEvent()),
+        r.bumpRegisterAttempts('b'),
+        r.setConnection(ConnectionState.reconnecting),
+        r.patchSync(needsResubscribe: true, droppedAt: 1000),
+      ]);
+      Future<RunPureResult<void>> connect(int now, Object? auth) => runPure<void>(
+            (ctx) => connectionChanged(ctx, env(), ConnectionState.connected),
+            state: away,
+            now: now,
+            handlers: defaults(over: {
+              'remote.query': (_, __) => [StatementResult.ok(auth)],
+              'remote.live': (_, __) => 'live-1',
+            }),
+          );
+      final back = await connect(3000, 'user:u1');
+      expect(
+          back.state.queries['a']!.lifecycle.remote, RemotePhase.registered);
+      expect(
+          back.state.queries['b']!.lifecycle.remote, RemotePhase.unregistered);
+      expect(back.state.queries['b']!.registerAttempts, 0);
+      expect(back.state.sync.needsResubscribe, isFalse);
+      expect(back.state.sync.droppedAt, isNull);
+      expect(back.state.sync.liveUuid, 'live-1');
+      expect(back.state.membershipDirty, {'a', 'b'});
+      expect(
+          back.dispatched.map((e) => e.type), ['EnsureRegistered', 'Drain']);
+
+      // Away for longer, or the identity is not visible yet: as before.
+      for (final out in [
+        await connect(61000, 'user:u1'),
+        await connect(3000, null),
+      ]) {
+        expect(out.state.queries['a']!.lifecycle.remote,
+            RemotePhase.unregistered);
+        expect(out.state.sync.droppedAt, isNull);
+        expect(out.dispatched.map((e) => e.type),
+            ['EnsureRegistered', 'LiveStart', 'Drain']);
+      }
+    });
+
+    test(
         'a reconnect inside the cooldown restarts registrations that gave up',
         () async {
       // "a" is on the server; "b" ran out of retries while the client was

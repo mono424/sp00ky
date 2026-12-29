@@ -633,6 +633,16 @@ impl SspNode {
         for row in &rows {
             let Some(id) = row.get(0).and_then(|v| v.as_str()) else { continue };
             let error = row.get(1).and_then(|v| v.as_str()).unwrap_or_default();
+            // Registered again on the way up, see `prepare_persisted_view`.
+            if crate::edges::is_unreadable(error) {
+                let key = crate::edges::incantation_key(id);
+                if let Err(e) = query_retrying(self.platform.db.as_ref(),
+                    "UPDATE type::record('_00_query', $key) SET quarantinedAt = NONE, quarantineError = NONE RETURN NONE",
+                    &[("key", json!(key))]).await {
+                    warn!(target: "ssp::edges", view_id = %id, error = %e, "Could not lift a quarantine");
+                }
+                continue;
+            }
             self.edge_update_tx.mark_quarantined(id, error);
             warn!(target: "ssp::edges", view_id = %id, error = %error, "View stays quarantined");
         }

@@ -7,6 +7,23 @@ import { FETCH_CHUNK } from '../kernel/constants';
 
 export const queryByHash = (s: ClientState, hash: QueryHash): QueryEntry | undefined => s.queries.get(hash);
 
+/**
+ * The queries registered under these `_00_query` ids, each with the id that
+ * matched. What the server names is not the hash a query is filed under: one
+ * mounted before a sign-in keeps its hash when the new salt moves it to
+ * another id (`rebindQueries`). Matched by hash, every LIVE notification for
+ * it was dropped and it ran on the poll until a reload. The same query mounted
+ * again since then shares that id, so one id can name several.
+ */
+export const queriesOfRemoteIds = (s: ClientState, remoteIds: readonly string[]): Map<QueryHash, string> => {
+  const out = new Map<QueryHash, string>();
+  for (const [hash, entry] of s.queries) {
+    const id = String(entry.def.id.id);
+    if (remoteIds.includes(id)) out.set(hash, id);
+  }
+  return out;
+};
+
 export const activeHashes = (s: ClientState): QueryHash[] => [...s.queries.keys()];
 
 export const hashesForTable = (s: ClientState, table: string): QueryHash[] =>

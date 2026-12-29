@@ -319,6 +319,22 @@ describe('readMembership', () => {
     expect(out.state.queries.get('b')!.remoteArray).toEqual([['thing:2', 1], ['thing:3', 1]]);
     expect(out.result.changed).toBe(true);
   });
+  it('two queries registered under one id both get its answer', async () => {
+    const s = buildState(['a', 'b'].map((hash) => buildEntry({ def: { hash, id: qid('shared') }, lifecycle: { phase: 'live' } })));
+    let calls = 0;
+    const out = await runPure(readMembership(env, ['a', 'b']), {
+      state: s,
+      handlers: {
+        'remote.query': () => {
+          calls++;
+          return [ok([{ in: qid('shared'), out: new RecordId('thing', '1'), version: 2 }]), ok([{ id: qid('shared'), rowCount: 1, state: 'ready' }])];
+        },
+        'local.upsert': () => undefined,
+      },
+    });
+    expect(calls).toBe(1);
+    for (const hash of ['a', 'b']) expect(out.state.queries.get(hash)!.remoteArray, hash).toEqual([['thing:1', 2]]);
+  });
   it('failures: a failed chunk or re-read reports failed; a non-array primary is a failed read', async () => {
     const s = buildState([
       buildEntry({ def: { hash: 'a', id: qid('a') }, lifecycle: { phase: 'live' }, remoteArray: [['thing:1', 1]] }),

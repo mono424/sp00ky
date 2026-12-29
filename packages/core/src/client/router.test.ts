@@ -30,7 +30,7 @@ describe('route', () => {
       [{ type: 'SyncOutcome', ok: true }, 'serial:health'],
       [{ type: 'ConnectionChanged', state: 'connected' }, 'serial:connection'],
       [{ type: 'LiveStart' }, 'serial:live'],
-      [{ type: 'LiveChange', hashes: [] }, 'serial:live-change'],
+      [{ type: 'LiveChange', remoteIds: [] }, 'serial:live-change'],
       [{ type: 'TabRole', role: 'leader' }, 'serial:tabs'],
       [{ type: 'TabMessage', message: {} }, 'serial:tabs'],
       [{ type: 'StartRemote' }, 'dedupe:start-remote'],

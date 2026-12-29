@@ -3,6 +3,7 @@ import type { Saga } from '../kernel/saga';
 import { fx } from '../kernel/effects';
 import type { ClientState } from '../state/client-state';
 import * as R from '../state/reducers';
+import { queriesOfRemoteIds } from '../state/selectors';
 import type { SagaEnv } from '../query/env';
 import { listRefTable } from '../query/env';
 import { applyEdgeDeltas, markMembershipDirty } from '../query/membership.saga';
@@ -53,17 +54,17 @@ export function* liveInvalidate(): Saga<void> {
 }
 
 /**
- * One or more edges of these queries changed on the server. A row joining a
- * live view (`deltas`) is committed at once; anything else marks the query
- * dirty for the batched re-read.
+ * One or more edges of these views changed on the server (`remoteIds`, see
+ * `queriesOfRemoteIds`). A row joining a live view (`deltas`) is committed at
+ * once; anything else marks the query dirty for the batched re-read.
  */
-export function* liveChange(env: SagaEnv, hashes: QueryHash[], rows?: InlineRow[], deltas?: EdgeDelta[]): Saga<void> {
-  const [known, role, streak] = (yield fx.state.read((s) => [hashes.filter((h) => s.queries.has(h)), s.tabRole, s.sync.pollIdleStreak])) as [
-    QueryHash[],
+export function* liveChange(env: SagaEnv, remoteIds: string[], rows?: InlineRow[], deltas?: EdgeDelta[]): Saga<void> {
+  const [known, role, streak] = (yield fx.state.read((s) => [queriesOfRemoteIds(s, remoteIds), s.tabRole, s.sync.pollIdleStreak])) as [
+    Map<QueryHash, string>,
     ClientState['tabRole'],
     number,
   ];
-  if (known.length === 0) return;
+  if (known.size === 0) return;
   // Zeroing the streak only decides the delay the NEXT tick picks: `pollTick`
   // arms its timer at the end of a tick, so a page that had coasted up to the
   // 5s cap still waited out that armed timer. When the poll is the thing that
@@ -86,10 +87,12 @@ export function* liveChange(env: SagaEnv, hashes: QueryHash[], rows?: InlineRow[
   if (rows && rows.length > 0) yield* landInlineRows(env, rows);
   // The edge says what a re-read would: commit it, and spare the round trip
   // that used to sit between every remote edit and its render.
-  const settled = deltas && deltas.length > 0 ? yield* applyEdgeDeltas(deltas.filter((d) => known.includes(d.hash))) : new Set<QueryHash>();
-  const dirty = known.filter((h) => !settled.has(h));
+  const joined = [...known].flatMap(([hash, id]) => (deltas ?? []).filter((d) => d.hash === id).map((d) => ({ ...d, hash })));
+  const settled = joined.length > 0 ? yield* applyEdgeDeltas(joined) : new Set<QueryHash>();
+  const dirty = [...known.keys()].filter((h) => !settled.has(h));
   if (dirty.length > 0) yield* markMembershipDirty(dirty);
-  if (role === 'leader') yield fx.emit({ type: 'tabs:broadcast', message: { type: 'membership-dirty', hashes: known } });
+  // As the ids they were found by: the other tab files its queries its own way.
+  if (role === 'leader') yield fx.emit({ type: 'tabs:broadcast', message: { type: 'membership-dirty', hashes: [...new Set(known.values())] } });
 }
 
 /**

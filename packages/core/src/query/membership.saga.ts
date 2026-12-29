@@ -267,6 +267,9 @@ function* readMembershipInternal(
       return;
     }
     const batch = snapshotsFromBatch(edges, counts as never, hashById);
+    // Two queries can share an id (`queriesOfRemoteIds`): each gets its answer.
+    // The one left out read as a view with no rows and never changed again.
+    for (const h of chunk) if (!batch.has(h)) batch.set(h, batch.get(hashById.get(encodeRecordId(byHash.get(h)!.def.id))!)!);
     const held = new Map(chunk.map((h) => [h, byHash.get(h)!.remoteArray.length]));
     const suspect = new Set(suspectHashes(batch, held, edges.length));
     for (const [h, snap] of batch) {

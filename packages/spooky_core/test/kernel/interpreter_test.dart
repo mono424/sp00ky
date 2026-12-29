@@ -85,7 +85,7 @@ void main() {
     expect(await ctx(Fx.remoteLive('_00_list_ref')), 'live-uuid');
     fakes.remote.onLiveChange!(['h1'], null);
     expect(host.dispatched.single, isA<LiveChange>());
-    expect((host.dispatched.single as LiveChange).hashes, ['h1']);
+    expect((host.dispatched.single as LiveChange).remoteIds, ['h1']);
     await ctx(Fx.remoteKill('live-uuid'));
     expect(fakes.remote.killed, ['live-uuid']);
   });

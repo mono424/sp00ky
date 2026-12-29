@@ -14,10 +14,10 @@ export interface Adapters {
     queryResponses(sql: string, vars?: Record<string, unknown>, priority?: QueryPriority): Promise<StatementResult[]>;
     /**
      * Subscribe to `LIVE SELECT * FROM <table>`; the callback receives the
-     * changed query hashes, plus the changed rows themselves when the
+     * changed views (`_00_query` ids), plus the changed rows themselves when the
      * subscription was opened with the body joined on (`liveInlineBodies`).
      */
-    live(table: string, onChange: (hashes: string[], rows?: InlineRow[], deltas?: EdgeDelta[]) => void): Promise<string>;
+    live(table: string, onChange: (remoteIds: string[], rows?: InlineRow[], deltas?: EdgeDelta[]) => void): Promise<string>;
     kill(uuid: string): Promise<void>;
   };
   ssp: {
@@ -84,7 +84,7 @@ export function createInterpreter(adapters: Adapters, host: InterpreterHost): In
           : pending;
       }
       case 'remote.live':
-        return adapters.remote.live(effect.table, (hashes, rows, deltas) => host.dispatch({ type: 'LiveChange', hashes, rows, deltas }));
+        return adapters.remote.live(effect.table, (remoteIds, rows, deltas) => host.dispatch({ type: 'LiveChange', remoteIds, rows, deltas }));
       case 'remote.kill':
         return adapters.remote.kill(effect.uuid);
       case 'ssp.register': {

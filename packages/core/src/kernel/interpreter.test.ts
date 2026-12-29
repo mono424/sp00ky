@@ -128,6 +128,6 @@ describe('interpreter', () => {
     const h = fakeHost();
     await createInterpreter(a.adapters, h.host)(fx.remote.live('_00_list_ref'));
     onChange!(['a', 'b']);
-    expect(h.dispatched).toEqual([{ type: 'LiveChange', hashes: ['a', 'b'] }]);
+    expect(h.dispatched).toEqual([{ type: 'LiveChange', remoteIds: ['a', 'b'] }]);
   });
 });

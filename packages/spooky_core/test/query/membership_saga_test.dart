@@ -7,6 +7,7 @@ import 'package:spooky_core/src/query/sql.dart' as sql;
 import 'package:spooky_core/src/state/client_state.dart';
 import 'package:spooky_core/src/state/lifecycle.dart';
 import 'package:spooky_core/src/state/reducers.dart' as r;
+import 'package:spooky_core/src/surreal/value.dart' show RecordId;
 import 'package:spooky_core/src/testing/build.dart';
 import 'package:spooky_core/src/testing/run_pure.dart';
 import 'package:spooky_core/src/types.dart';
@@ -464,6 +465,38 @@ void main() {
       expect(calls, 2, reason: 'one batch plus one single re-read');
       expect(out.state.queries['a']!.remoteArray, [('thing:1', 2)]);
       expect(out.state.queries['b']!.remoteArray, [('thing:2', 3)]);
+    });
+
+    test('two queries registered under one id both get its answer', () async {
+      final id = RecordId('_00_query', 'shared');
+      var calls = 0;
+      final out = await runPure<MembershipRead>(
+        (ctx) => readMembership(ctx, env(), ['a', 'b'], force: true),
+        state: buildState([
+          for (final hash in ['a', 'b'])
+            buildEntry(
+                def: buildDefinition(hash: hash, id: id),
+                lifecycle: life(QueryPhase.live)),
+        ]),
+        handlers: defaults(over: {
+          'remote.query': (_, __) {
+            calls++;
+            return [
+              StatementResult.ok([
+                {'in': '_00_query:shared', 'out': 'thing:1', 'version': 2}
+              ]),
+              StatementResult.ok([
+                {'id': '_00_query:shared', 'rowCount': 1, 'state': 'ready'}
+              ]),
+            ];
+          },
+        }),
+      );
+      expect(calls, 1);
+      for (final hash in ['a', 'b']) {
+        expect(out.state.queries[hash]!.remoteArray, [('thing:1', 2)],
+            reason: hash);
+      }
     });
 
     test('a failed chunk reports failed', () async {

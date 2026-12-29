@@ -47,11 +47,19 @@ Future<void> liveInvalidate(Ctx ctx) async {
       r.patchSync(clearLiveUuid: true, clearLiveTable: true)));
 }
 
-/// One or more edges of these queries changed on the server.
-Future<void> liveChange(
-    Ctx ctx, SagaEnv env, List<QueryHash> hashes, List<InlineRow>? rows) async {
-  final known = await ctx(Fx.stateRead(
-      (s) => [for (final h in hashes) if (s.queries.containsKey(h)) h]));
+/// One or more edges of these views changed on the server.
+///
+/// [remoteIds] name `_00_query` rows, which is not what the queries are filed
+/// under: a query mounted before a sign-in keeps its hash when the new salt
+/// moves it to another id (`rebindQueries`). Matched by hash, every
+/// notification for it was dropped and it ran on the poll until a restart. The
+/// same query mounted again since then shares the id, so one can name several.
+Future<void> liveChange(Ctx ctx, SagaEnv env, List<String> remoteIds,
+    List<InlineRow>? rows) async {
+  final known = await ctx(Fx.stateRead((s) => [
+        for (final e in s.queries.values)
+          if (remoteIds.contains(e.def.id.id.toString())) e.def.hash
+      ]));
   if (known.isEmpty) return;
   final streak = await ctx(Fx.stateRead((s) => s.sync.pollIdleStreak));
   // Zeroing the streak only decides the delay the NEXT tick picks: `pollTick`

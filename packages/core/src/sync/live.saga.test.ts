@@ -77,6 +77,39 @@ describe('liveChange', () => {
     expect(none.timers.size).toBe(0);
   });
 
+  // Mounted before a sign-in, then moved to an id under the new salt; and
+  // mounted once more after it, which is that very id.
+  const moved = { id: new RecordId('_00_query', 'new-id') };
+  const phase = { lifecycle: { phase: 'live', remote: 'registered' }, remoteArray: [['t:1', 1]] } as const;
+
+  it('finds the queries by the id they are registered under, not the hash they are filed under', async () => {
+    const s = buildState([
+      buildEntry({ def: { hash: 'old-key', ...moved } }),
+      buildEntry({ def: { hash: 'new-id', ...moved } }),
+      buildEntry({ def: { hash: 'other' } }),
+    ]);
+    const out = await runPure(liveChange(env, ['new-id']), { state: { ...s, tabRole: 'leader' } });
+    expect([...out.state.membershipDirty].sort()).toEqual(['new-id', 'old-key']);
+    expect(out.emitted).toEqual([{ type: 'tabs:broadcast', message: { type: 'membership-dirty', hashes: ['new-id'] } }]);
+
+    // The id it left says nothing about the rows it shows now.
+    const left = await runPure(liveChange(env, ['old-key']), { state: buildState([buildEntry({ def: { hash: 'old-key', ...moved } })]) });
+    expect(left.state.membershipDirty.size).toBe(0);
+  });
+
+  it('commits a joining row to every query under the id', async () => {
+    const s = buildState([
+      buildEntry({ def: { hash: 'old-key', viewKey: 'vk', ...moved }, ...phase } as any),
+      buildEntry({ def: { hash: 'new-id', viewKey: 'vk', ...moved }, ...phase } as any),
+    ]);
+    const out = await runPure(liveChange(env, ['new-id'], undefined, [{ hash: 'new-id', id: 't:2', version: 1 }]), {
+      state: s,
+      handlers: { 'local.upsert': () => undefined },
+    });
+    for (const hash of ['old-key', 'new-id']) expect(out.state.queries.get(hash)!.remoteArray, hash).toEqual([['t:1', 1], ['t:2', 1]]);
+    expect(out.state.membershipDirty.size).toBe(0);
+  });
+
   it('pulls a backed-off poll back to the base cadence, and leaves an already-base one alone', async () => {
     const entry = buildEntry({ def: { hash: 'a' } });
     // Coasted up to the cap: the armed timer is the reason a change the poll

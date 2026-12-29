@@ -120,7 +120,9 @@ Future<QueryHash> registerLocal(
 /// Make the remote match the desired set: start a registration for every query
 /// that has none. Idempotent. With [requireAuth] (after a reconnect or while
 /// degraded) it first waits for `$auth.id` to be visible on the socket: a
-/// register issued before that stamps the view with an empty identity.
+/// register issued before that stamps the view with an empty identity. While the
+/// queries are being moved to a new principal it does nothing: `authFlip` asks
+/// again once they carry their new ids.
 Future<void> ensureRegistered(
   Ctx ctx,
   SagaEnv env, {
@@ -128,8 +130,9 @@ Future<void> ensureRegistered(
   int attempt = 0,
 }) async {
   final hashes = await ctx(Fx.stateRead(desiredRegistrations));
-  final userId = await ctx(Fx.stateRead((s) => s.userId));
-  if (hashes.isEmpty) return;
+  final (userId, rekeying) =
+      await ctx(Fx.stateRead((s) => (s.userId, s.rekeying)));
+  if (hashes.isEmpty || rekeying) return;
   if (requireAuth && userId != null) {
     if (!await identityVisible(ctx, env)) {
       final next = attempt + 1;
@@ -248,6 +251,7 @@ Future<void> registerRemote(Ctx ctx, SagaEnv env, QueryHash hash,
       r.applyLifecycle(hash, const RemoteRegisteredEvent()),
       r.resetRegisterAttempts(hash),
     ])));
+    await _viewsExist(ctx, env);
     await ctx(Fx.dispatch(const SyncOutcome(true)));
   } catch (error) {
     final current = await ctx(Fx.stateRead((s) => s.queries[hash]));
@@ -269,5 +273,26 @@ Future<void> registerRemote(Ctx ctx, SagaEnv env, QueryHash hash,
       await ctx(Fx.stateUpdate(
           r.applyLifecycle(hash, FetchEndEvent(background: background))));
     }
+  }
+}
+
+/// A view is on the server, so there is something to listen to and to poll.
+///
+/// A brand-new account's `_00_list_ref_user_<id>` table only exists once the
+/// SSP has filed its first view, so the LIVE opened at sign-in failed with
+/// "table does not exist" and nothing opened another: the account ran on the
+/// poll until its first reconnect. And that poll starts before any view
+/// exists, counting every empty tick as idle, so by now it has coasted toward
+/// its cap. Only when it had: a `set` replaces the pending timer, and
+/// re-arming on every registration of a burst would push the poll out.
+Future<void> _viewsExist(Ctx ctx, SagaEnv env) async {
+  final (needsLive, streak) = await ctx(Fx.stateRead((s) => (
+        receivesMembership(env, s) && s.sync.liveUuid == null,
+        s.sync.pollIdleStreak
+      )));
+  if (needsLive) await ctx(Fx.dispatch(const LiveStart()));
+  if (streak > 0) {
+    await ctx(Fx.stateUpdate(r.patchSync(pollIdleStreak: 0)));
+    await ctx(Fx.timerSet('poll', env.pollBaseMs, const PollTick()));
   }
 }

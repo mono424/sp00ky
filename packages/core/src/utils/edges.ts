@@ -8,7 +8,11 @@ import { encodeRecordId } from './index';
  * decode the same wire shape the same way.
  */
 
-/** The hash a `_00_list_ref` edge belongs to: the id part of its `in` (`_00_query:<hash>`). */
+/**
+ * The view a `_00_list_ref` edge belongs to: the id part of its `in`
+ * (`_00_query:<hash>`). The hash the view was registered under, which a query
+ * that moved to another salt is no longer filed under (`queriesOfRemoteIds`).
+ */
 export function hashOfEdge(value: unknown): string | null {
   const inId = (value as { in?: unknown } | null)?.in;
   if (!inId) return null;

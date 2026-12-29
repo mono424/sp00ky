@@ -101,8 +101,8 @@ RouteTarget route(SagaEnv env, RuntimeEvent event) => switch (event) {
         ),
       LiveStart() =>
         RouteTarget((ctx) => liveStart(ctx, env), const Lane.serial('live')),
-      LiveChange(:final hashes, :final rows) => RouteTarget(
-          (ctx) => liveChange(ctx, env, hashes, rows),
+      LiveChange(:final remoteIds, :final rows) => RouteTarget(
+          (ctx) => liveChange(ctx, env, remoteIds, rows),
           const Lane.serial('live-change'),
         ),
       StartRemote() =>

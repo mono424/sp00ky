@@ -116,6 +116,41 @@ void main() {
     expect(runs, 2);
   });
 
+  test('a dedupe lane does not join a run from before an account change',
+      () async {
+    final built = build();
+    final rt = built.runtime;
+    final gate = Completer<void>();
+    final done = <String>[];
+    Saga<void> register(String name) => (ctx) async {
+          if (name == 'old') await gate.future;
+          await ctx(Fx.stateUpdate(r.setIdentity(sessionId: name)));
+          done.add(name);
+        };
+    const lane = Lane.dedupe('register:a');
+    final old = expectLater(rt.run(register('old'), lane: lane), throwsStateError);
+    built.fakes.local.bumpEpoch();
+    final fresh = rt.run(register('new'), lane: lane);
+    await fresh;
+    expect(done, ['new']);
+
+    // The old run ending must not free a lane it no longer holds.
+    final held = Completer<void>();
+    var runs = 0;
+    Future<void> holding(Ctx ctx) async {
+      runs++;
+      await held.future;
+    }
+
+    final first = rt.run(holding, lane: lane);
+    gate.complete();
+    await old;
+    final joined = rt.run(holding, lane: lane);
+    held.complete();
+    await Future.wait([first, joined]);
+    expect(runs, 1);
+  });
+
   test('a dirty query schedules exactly one materialization, leading edge first',
       () {
     final built = build(state: buildState([buildEntry()]));

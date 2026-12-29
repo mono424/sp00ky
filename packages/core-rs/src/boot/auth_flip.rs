@@ -2,9 +2,9 @@
 //!
 //! PORT: `packages/spooky_core/lib/src/boot/auth_flip_saga.dart`.
 
-use crate::boot::bucket_switch::bucket_switch;
+use crate::boot::bucket_switch::{bucket_switch, rebind_queries};
 use crate::error::Result;
-use crate::kernel::events::LogLevel;
+use crate::kernel::events::{LogLevel, RuntimeEvent};
 use crate::kernel::ports::{IdScope, IngestOp, IngestRecord, LocalOp};
 use crate::kernel::Ctx;
 use crate::modules::ref_tables::bucket_id_for_user;
@@ -15,9 +15,34 @@ use crate::utils::clean_record;
 use crate::value::{table_of, Value};
 
 /// The signed-in principal changed (sign-in, sign-out, boot verification).
-/// Identity first (routing and `$auth` for the local SSP), then the bucket,
-/// then the salt if the principal really changed, then the verified user row.
+/// Identity first (routing and `$auth` for the local SSP), then the salt if the
+/// principal really changed, then the bucket, then the verified user row.
+///
+/// The salt goes before the bucket because the switch re-keys every active
+/// query ([`rebind_queries`]) from the salt it finds. A query's remote id
+/// hashes the salt but not the principal, so re-keyed under the old salt it
+/// named the view the previous principal still held, and the SSP refused it as
+/// another identity's (409 `auth_mismatch`) until that view's TTL ran out.
+///
+/// Registrations wait until the re-keying is done: one made in between names an
+/// id the query is about to leave.
 pub async fn auth_flip(ctx: &Ctx, env: &SagaEnv, user_id: Option<String>) -> Result<()> {
+    let rekeying = |on: bool| Identity {
+        rekeying: Some(on),
+        ..Default::default()
+    };
+    ctx.update(|s| r::set_identity(s, rekeying(true)))?;
+    let moved = move_to_principal(ctx, env, user_id).await;
+    // Whatever was held back goes out now, on the failure path too. Unfenced: a
+    // flag left behind would hold every later registration.
+    ctx.runtime()
+        .update(|s| r::set_identity(s, rekeying(false)));
+    ctx.runtime().dispatch(RuntimeEvent::ensure_registered());
+    moved?;
+    persist_verified_user(ctx, env).await
+}
+
+async fn move_to_principal(ctx: &Ctx, env: &SagaEnv, user_id: Option<String>) -> Result<()> {
     let auth_id = ctx.service_sync(|s| s.auth_session_auth_id())?;
     let access = ctx.service_sync(|s| s.auth_access())?;
     let target = bucket_id_for_user(user_id.as_deref());
@@ -31,6 +56,21 @@ pub async fn auth_flip(ctx: &Ctx, env: &SagaEnv, user_id: Option<String>) -> Res
         )
     })?;
     ctx.service_sync(|s| s.ssp_set_session_auth(auth_id.as_deref(), access.as_deref()))?;
+    let resalted = auth_id != ctx.read(|s| s.salt_user_id.clone())?;
+    if resalted {
+        let salt = ctx.id(IdScope::Salt)?;
+        ctx.update(|s| {
+            r::set_identity(
+                s,
+                Identity {
+                    session_id: Some(Some(salt.clone())),
+                    salt_user_id: Some(auth_id),
+                    ..Default::default()
+                },
+            )
+        })?;
+        ctx.service_sync(|s| s.crdt_set_session_id(&salt))?;
+    }
     {
         let target = target.clone();
         ctx.service(|s| async move { s.hint_write(&target).await })
@@ -45,23 +85,13 @@ pub async fn auth_flip(ctx: &Ctx, env: &SagaEnv, user_id: Option<String>) -> Res
             },
         )
     })?;
+    let current = ctx.service_sync(|s| s.local_current_bucket_id())?;
     bucket_switch(ctx, env, &target).await?;
-    let salt_user_id = ctx.read(|s| s.salt_user_id.clone())?;
-    if auth_id != salt_user_id {
-        let salt = ctx.id(IdScope::Salt)?;
-        ctx.update(|s| {
-            r::set_identity(
-                s,
-                Identity {
-                    session_id: Some(Some(salt.clone())),
-                    salt_user_id: Some(auth_id),
-                    ..Default::default()
-                },
-            )
-        })?;
-        ctx.service_sync(|s| s.crdt_set_session_id(&salt))?;
+    // No switch means nothing re-keyed the queries under the new salt.
+    if resalted && current == target {
+        rebind_queries(ctx).await?;
     }
-    persist_verified_user(ctx, env).await
+    Ok(())
 }
 
 /// Write the user's own row, as the server just returned it, into the local
@@ -133,14 +163,16 @@ mod tests {
     use crate::mutation::test_support::{
         in_order, new_rig, service_calls, state_with, test_env, test_schema,
     };
-    use crate::state::ClientState;
-    use crate::testing::{build_definition, build_entry, row, run_local};
+    use crate::query::hash::{query_hash_input, QueryKeyInput};
+    use crate::state::{ClientState, QueryDefinition, QueryPhase, RemotePhase};
+    use crate::testing::{build_definition, build_entry, row, run_local, TestRig};
     use crate::types::ColumnSchema;
+    use crate::value::RecordId;
     use serde_json::json;
     use std::sync::Arc;
 
     #[tokio::test]
-    async fn sets_identity_and_auth_first_then_switches_bucket_and_rotates_salt() {
+    async fn sets_identity_and_auth_first_then_rotates_the_salt_and_switches() {
         run_local(async {
             let (rig, _) = new_rig(test_env(), ClientState::empty("tab"));
             *rig.services.auth_user.borrow_mut() = Some(row(json!({"id": "user:u1"})));
@@ -154,9 +186,9 @@ mod tests {
                 &service_calls(&rig),
                 &[
                     "sspSetSessionAuth",
+                    "crdtSetSessionId",
                     "hintWrite",
-                    "localSwitchStore",
-                    "crdtSetSessionId"
+                    "localSwitchStore"
                 ]
             ));
             let st = rig.state();
@@ -185,6 +217,78 @@ mod tests {
             assert!(!names.contains(&"localSwitchStore".to_string()));
             assert!(!names.contains(&"crdtSetSessionId".to_string()));
             assert_eq!(rig.state().session_id, None);
+        })
+        .await;
+    }
+
+    /// The id a query registers under with `salt`.
+    fn remote_id(rig: &TestRig, def: &QueryDefinition, salt: Option<&str>) -> RecordId {
+        let key = QueryKeyInput {
+            surql: &def.surql,
+            params: &def.params,
+        };
+        let hash = rig.ctx().hash(&query_hash_input(&key, salt)).unwrap();
+        RecordId::new("_00_query", hash)
+    }
+
+    fn signed_out_with_a_registered_query() -> ClientState {
+        let mut def = build_definition("a", "thing");
+        def.id = RecordId::new("_00_query", "underoldsalt");
+        let mut entry = build_entry(def);
+        entry.lifecycle.phase = QueryPhase::Live;
+        entry.lifecycle.remote = RemotePhase::Registered;
+        let mut state = state_with(vec![entry]);
+        state.session_id = Some("old-salt".into());
+        state
+    }
+
+    #[tokio::test]
+    async fn a_registered_query_leaves_for_an_id_under_the_new_salt() {
+        run_local(async {
+            // Another store or the same one: the queries move either way.
+            for current in ["anon", "u1"] {
+                let (rig, _) = new_rig(test_env(), signed_out_with_a_registered_query());
+                *rig.services.auth_user.borrow_mut() = Some(row(json!({"id": "user:u1"})));
+                *rig.services.bucket.borrow_mut() = current.into();
+                rig.run(
+                    |ctx| async move { auth_flip(&ctx, &test_env(), Some("user:u1".into())).await },
+                )
+                .await
+                .unwrap();
+                let st = rig.state();
+                assert_ne!(st.session_id.as_deref(), Some("old-salt"), "{current}");
+                let e = &st.queries["a"];
+                assert_eq!(
+                    e.def.id,
+                    remote_id(&rig, &e.def, st.session_id.as_deref()),
+                    "{current}: the id the next registration names"
+                );
+                let released = rig.log.named("service.remoteReleaseViews");
+                assert_eq!(released.len(), 1, "{current}");
+                assert_eq!(released[0].args, r#"["_00_query:underoldsalt"]"#);
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn the_hold_on_registrations_ends_when_the_switch_fails_too() {
+        run_local(async {
+            for fails in [false, true] {
+                let (rig, faults) = new_rig(test_env(), signed_out_with_a_registered_query());
+                *rig.services.auth_user.borrow_mut() = Some(row(json!({"id": "user:u1"})));
+                *rig.services.bucket.borrow_mut() = "anon".into();
+                if fails {
+                    faults.fail_service("localSwitchStore");
+                }
+                let out =
+                    rig.run(|ctx| async move {
+                        auth_flip(&ctx, &test_env(), Some("user:u1".into())).await
+                    })
+                    .await;
+                assert_eq!(out.is_err(), fails);
+                assert!(!rig.state().rekeying, "fails: {fails}");
+            }
         })
         .await;
     }

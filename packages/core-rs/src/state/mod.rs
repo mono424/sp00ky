@@ -181,6 +181,10 @@ pub struct ClientState {
     /// Latest bucket-switch target; an older switch that wakes to a newer
     /// target skips.
     pub pending_bucket: Option<String>,
+    /// The principal changed and queries are still being moved to their new
+    /// ids: registrations wait, or each query registers under an id the client
+    /// gives up a moment later (`auth_flip`).
+    pub rekeying: bool,
     pub tab_id: String,
     pub tab_role: TabRole,
     pub bucket_id: Option<String>,
@@ -237,6 +241,7 @@ impl ClientState {
             salt_user_id: None,
             owner_secret: None,
             pending_bucket: None,
+            rekeying: false,
             tab_id: tab_id.into(),
             tab_role: TabRole::Solo,
             bucket_id: None,

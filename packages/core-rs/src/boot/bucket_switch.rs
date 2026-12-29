@@ -13,7 +13,7 @@ use crate::query::env::SagaEnv;
 use crate::query::hash::{query_hash_input, QueryKeyInput};
 use crate::query::membership::{is_resolved_before, parse_view_row};
 use crate::query::sql::{view_record_id, VIEW_TABLE};
-use crate::state::lifecycle::{is_authoritative, seed_lifecycle};
+use crate::state::lifecycle::{is_authoritative, seed_lifecycle, RemotePhase};
 use crate::state::reducers::{self as r, Identity};
 use crate::types::RecordVersionArray;
 use crate::value::{RecordId, Value};
@@ -91,15 +91,21 @@ pub async fn bucket_switch(ctx: &Ctx, env: &SagaEnv, target: &str) -> Result<()>
 }
 
 /// Re-seed every active query from the new store and rebuild its SSP view.
+///
+/// Under a new salt each query gets a new remote id, and the id it leaves goes
+/// back to the server: nothing names it again (not the heartbeat, not
+/// `app_detached`), so it otherwise held a live view for its whole TTL. Best
+/// effort: what the caller may no longer touch is left to the TTL sweep.
 pub async fn rebind_queries(ctx: &Ctx) -> Result<()> {
     let entries: Vec<_> = ctx.read(|s| {
         s.queries
             .values()
-            .map(|e| (e.def.clone(), is_authoritative(&e.lifecycle)))
+            .map(|e| (e.def.clone(), e.lifecycle))
             .collect()
     })?;
     let session_id = ctx.read(|s| s.session_id.clone())?;
-    for (def, was_authoritative) in entries {
+    let mut superseded: Vec<String> = Vec::new();
+    for (def, left) in entries {
         let view = ctx
             .local_get(VIEW_TABLE, &view_record_id(&def.view_key))
             .ok()
@@ -134,23 +140,21 @@ pub async fn rebind_queries(ctx: &Ctx) -> Result<()> {
         };
         let lifecycle = seed_lifecycle(is_resolved_before(view.as_ref()));
         let remote_array = view.map(|v| v.ids).unwrap_or_default();
-        ctx.update(|s| {
-            r::rebind_query(
-                s,
-                &def.hash,
-                RecordId::new("_00_query", hash),
-                lifecycle,
-                remote_array,
-                local_array,
-            )
-        })?;
+        let id = RecordId::new("_00_query", hash);
+        if left.remote != RemotePhase::Unregistered && id != def.id {
+            superseded.push(def.id.to_string());
+        }
+        ctx.update(|s| r::rebind_query(s, &def.hash, id, lifecycle, remote_array, local_array))?;
         let known = is_authoritative(&lifecycle);
-        if was_authoritative != known {
+        if is_authoritative(&left) != known {
             ctx.emit(OutEvent::QueryAuthority {
                 hash: def.hash,
                 known,
             })?;
         }
+    }
+    if !superseded.is_empty() {
+        ctx.service_sync(|s| s.remote_release_views(superseded))?;
     }
     Ok(())
 }
@@ -270,6 +274,44 @@ mod tests {
             assert_eq!(e.lifecycle.remote, RemotePhase::Unregistered);
             // Authoritative before and after: no authority flip.
             assert_eq!(events.count("query:authority"), 0);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn rebind_hands_back_only_ids_that_were_registered_and_are_being_left() {
+        run_local(async {
+            let with = |hash: &str, id: &str, remote: RemotePhase| {
+                let mut def = build_definition(hash, "thing");
+                def.id = RecordId::new("_00_query", id);
+                let mut entry = build_entry(def);
+                entry.lifecycle.remote = remote;
+                entry
+            };
+            let (rig, _) = new_rig(
+                test_env(),
+                state_with(vec![
+                    with("left", "x", RemotePhase::Registered),
+                    with("never-sent", "y", RemotePhase::Unregistered),
+                ]),
+            );
+            rig.run(|ctx| async move { rebind_queries(&ctx).await })
+                .await
+                .unwrap();
+            let released = rig.log.named("service.remoteReleaseViews");
+            assert_eq!(released.len(), 1);
+            assert_eq!(released[0].args, r#"["_00_query:x"]"#);
+
+            // Under the same salt the ids stay, so nothing is handed back.
+            let entries = rig.state().queries.into_values().map(|mut e| {
+                e.lifecycle.remote = RemotePhase::Registered;
+                e
+            });
+            let (rig, _) = new_rig(test_env(), state_with(entries.collect()));
+            rig.run(|ctx| async move { rebind_queries(&ctx).await })
+                .await
+                .unwrap();
+            assert!(rig.log.named("service.remoteReleaseViews").is_empty());
         })
         .await;
     }

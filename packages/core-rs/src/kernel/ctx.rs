@@ -232,9 +232,9 @@ impl Ctx {
     pub async fn remote_live(&self, table: &str) -> Result<String> {
         let weak = self.rt.downgrade();
         let remote = self.rt.adapters().remote.clone();
-        let cb: crate::kernel::ports::LiveCallback = Rc::new(move |hashes, rows| {
+        let cb: crate::kernel::ports::LiveCallback = Rc::new(move |remote_ids, rows| {
             if let Some(rt) = weak.upgrade() {
-                rt.dispatch(RuntimeEvent::LiveChange { hashes, rows });
+                rt.dispatch(RuntimeEvent::LiveChange { remote_ids, rows });
             }
         });
         self.fenced(remote.live(table, cb)).await

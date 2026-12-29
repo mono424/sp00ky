@@ -418,7 +418,16 @@ async fn read_membership_inner(
             .iter()
             .map(|h| (by_hash[h.as_str()].id.to_string(), h.clone()))
             .collect();
-        let batch = snapshots_from_batch(edges, counts, &hash_by_id);
+        let mut batch = snapshots_from_batch(edges, counts, &hash_by_id);
+        // Two queries can share an id (see `live_change`): each gets its answer.
+        for h in chunk {
+            if !batch.contains_key(h) {
+                let twin = &hash_by_id[&by_hash[h.as_str()].id.to_string()];
+                if let Some(snap) = batch.get(twin).cloned() {
+                    batch.insert(h.clone(), snap);
+                }
+            }
+        }
         let held: BTreeMap<String, usize> = chunk
             .iter()
             .map(|h| (h.clone(), by_hash[h.as_str()].held))

@@ -11,7 +11,7 @@ use crate::state::{OutboxStatus, ServerViewState};
 use crate::sync::{connection, live, poll};
 use crate::testing::{build_outbox_item, results, row, run_local, TestRig};
 use crate::types::{ConnectionState, InlineRow, MutationEventType, SyncHealth, SyncHealthStatus};
-use crate::value::Value;
+use crate::value::{RecordId, Value};
 
 fn registered(hash: &str, remote: &[(&str, i64)]) -> crate::state::QueryEntry {
     entry(hash, QueryPhase::Live, RemotePhase::Registered, remote)
@@ -31,10 +31,10 @@ async fn live_start(rig: &TestRig) {
         .unwrap();
 }
 
-async fn live_change(rig: &TestRig, hashes: &[&str], rows: Option<Vec<InlineRow>>) {
+async fn live_change(rig: &TestRig, remote_ids: &[&str], rows: Option<Vec<InlineRow>>) {
     let env = rig.env();
-    let hashes = hashes.iter().map(|h| h.to_string()).collect();
-    rig.run(|ctx| async move { live::live_change(&ctx, &env, hashes, rows).await })
+    let ids = remote_ids.iter().map(|id| id.to_string()).collect();
+    rig.run(|ctx| async move { live::live_change(&ctx, &env, ids, rows).await })
         .await
         .unwrap();
 }
@@ -275,6 +275,36 @@ async fn a_change_marks_known_hashes_dirty_and_ignores_the_rest() {
             !rig.timers.has("membership"),
             "nothing known: nothing to read"
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_change_finds_the_queries_by_the_id_they_are_registered_under() {
+    run_local(async {
+        // Mounted before a sign-in, then moved to an id under the new salt; and
+        // mounted once more after it, which is that very id.
+        let under = |hash: &str, id: &str| {
+            let mut e = registered(hash, &[]);
+            e.def.id = RecordId::new("_00_query", id);
+            e
+        };
+        let (rig, _) = rig_of(
+            vec![
+                under("old-key", "new-id"),
+                under("new-id", "new-id"),
+                registered("other", &[]),
+            ],
+            |_| {},
+        );
+        live_change(&rig, &["new-id"], None).await;
+        let dirty: Vec<String> = rig.state().membership_dirty.into_iter().collect();
+        assert_eq!(dirty, ["new-id", "old-key"]);
+
+        // The id it left says nothing about the rows it shows now.
+        let (rig, _) = rig_of(vec![under("old-key", "new-id")], |_| {});
+        live_change(&rig, &["old-key"], None).await;
+        assert!(rig.state().membership_dirty.is_empty());
     })
     .await;
 }

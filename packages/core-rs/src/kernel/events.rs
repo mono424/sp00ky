@@ -42,7 +42,8 @@ pub enum RuntimeEvent {
     ConnectionChanged { state: ConnectionState },
     StreamUpdate { update: Box<StreamUpdate> },
     LiveStart,
-    LiveChange { hashes: Vec<QueryHash>, rows: Option<Vec<InlineRow>> },
+    /// `remote_ids`: id parts of the `_00_query` rows whose edges changed.
+    LiveChange { remote_ids: Vec<String>, rows: Option<Vec<InlineRow>> },
 }
 
 impl RuntimeEvent {

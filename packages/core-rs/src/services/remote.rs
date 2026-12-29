@@ -768,8 +768,9 @@ impl RemotePort for RemoteAdapter {
     }
 }
 
-/// The hash a `_00_list_ref` edge belongs to: the id part of its `in`
-/// (`_00_query:<hash>`).
+/// The view a `_00_list_ref` edge belongs to: the id part of its `in`
+/// (`_00_query:<hash>`). The hash the view was registered under, which a query
+/// that moved to another salt is no longer filed under (see `live_change`).
 pub fn hash_of_edge(value: &Object) -> Option<String> {
     let in_id = value.get("in").filter(|v| !v.is_nullish())?.to_id_string();
     let hash = key_of(&in_id);

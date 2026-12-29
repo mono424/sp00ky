@@ -78,17 +78,25 @@ pub async fn live_invalidate(ctx: &Ctx) -> Result<()> {
     ctx.update(|s| r::patch_sync(s, clear_live()))
 }
 
-/// One or more edges of these queries changed on the server.
+/// One or more edges of these views changed on the server.
+///
+/// `remote_ids` name `_00_query` rows, which is not what the queries are filed
+/// under: a query mounted before a sign-in keeps its hash when the new salt
+/// moves it to another id (`rebind_queries`). Matched by hash, every
+/// notification for it was dropped and it ran on the poll until a restart. The
+/// same query mounted again since then shares the id, so one can name several.
 pub async fn live_change(
     ctx: &Ctx,
     env: &SagaEnv,
-    hashes: Vec<QueryHash>,
+    remote_ids: Vec<String>,
     rows: Option<Vec<InlineRow>>,
 ) -> Result<()> {
     let (known, streak) = ctx.read(|s| {
-        let known: Vec<QueryHash> = hashes
-            .into_iter()
-            .filter(|h| s.queries.contains_key(h))
+        let known: Vec<QueryHash> = s
+            .queries
+            .values()
+            .filter(|e| remote_ids.contains(&e.def.id.key.to_string()))
+            .map(|e| e.def.hash.clone())
             .collect();
         (known, s.sync.poll_idle_streak)
     })?;

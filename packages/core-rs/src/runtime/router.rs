@@ -93,8 +93,8 @@ pub fn route(env: &SagaEnv, event: RuntimeEvent) -> Route {
             connection::connection_changed(&ctx, &env, state).await
         }),
         E::LiveStart => route_to(Some(Lane::serial("live")), move |ctx| async move { live::live_start(&ctx, &env).await }),
-        E::LiveChange { hashes, rows } => route_to(Some(Lane::serial("live-change")), move |ctx| async move {
-            live::live_change(&ctx, &env, hashes, rows).await
+        E::LiveChange { remote_ids, rows } => route_to(Some(Lane::serial("live-change")), move |ctx| async move {
+            live::live_change(&ctx, &env, remote_ids, rows).await
         }),
         E::StartRemote => route_to(Some(Lane::dedupe("start-remote")), |ctx| async move { boot_saga::start_remote(&ctx).await }),
         E::PrimeCircuit => route_to(Some(Lane::dedupe("prime")), |ctx| async move { boot_saga::prime_circuit(&ctx).await }),

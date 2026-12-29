@@ -10,6 +10,7 @@ use crate::query::test_support::*;
 use crate::state::ClientState;
 use crate::testing::{build_outbox_item, results, run_local, TestRig};
 use crate::types::MutationEventType;
+use crate::value::RecordId;
 
 async fn apply(
     rig: &TestRig,
@@ -614,6 +615,38 @@ async fn an_equal_set_on_a_live_query_applies_nothing_a_cached_one_still_flips()
         let out = read(&rig, &["a"]).await;
         assert!(out.changed);
         assert_eq!(rig.state().queries["a"].lifecycle.phase, QueryPhase::Live);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn two_queries_registered_under_one_id_both_get_its_answer() {
+    run_local(async {
+        let shared = |hash: &str| {
+            let mut e = entry(hash, QueryPhase::Live, RemotePhase::Registered, &[]);
+            e.def.id = RecordId::new("_00_query", "shared");
+            e
+        };
+        let (rig, _) = rig_of(vec![shared("a"), shared("b")], |_| {});
+        let calls = Rc::new(Cell::new(0));
+        let c2 = calls.clone();
+        answer(&rig, move |_, _| {
+            c2.set(c2.get() + 1);
+            Ok(results(vec![
+                Ok(json!([{"in": "_00_query:shared", "out": "thing:1", "version": 2}])),
+                Ok(json!([{"id": "_00_query:shared", "rowCount": 1, "state": "ready"}])),
+            ]))
+        });
+        let out = read(&rig, &["a", "b"]).await;
+        assert_eq!(calls.get(), 1);
+        assert!(!out.failed);
+        for hash in ["a", "b"] {
+            assert_eq!(
+                rig.state().queries[hash].remote_array,
+                pairs(&[("thing:1", 2)]),
+                "{hash}"
+            );
+        }
     })
     .await;
 }

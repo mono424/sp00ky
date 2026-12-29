@@ -129,9 +129,10 @@ impl StatementResult {
     }
 }
 
-/// Called with the changed query hashes of one LIVE notification, plus the
-/// joined rows when the subscription carries bodies (`FETCH out`).
-pub type LiveCallback = Rc<dyn Fn(Vec<QueryHash>, Option<Vec<InlineRow>>)>;
+/// Called with the id parts of the `_00_query` rows one LIVE notification
+/// changed, plus the joined rows when the subscription carries bodies
+/// (`FETCH out`).
+pub type LiveCallback = Rc<dyn Fn(Vec<String>, Option<Vec<InlineRow>>)>;
 
 /// The remote socket.
 #[async_trait(?Send)]

@@ -394,6 +394,7 @@ pub struct Identity {
     pub salt_user_id: Option<Option<String>>,
     pub owner_secret: Option<String>,
     pub pending_bucket: Option<Option<String>>,
+    pub rekeying: Option<bool>,
     pub bucket_id: Option<Option<String>>,
     pub tab_role: Option<TabRole>,
     pub local_ready: Option<bool>,
@@ -415,6 +416,9 @@ pub fn set_identity(s: &mut ClientState, id: Identity) {
     }
     if let Some(v) = id.pending_bucket {
         s.pending_bucket = v;
+    }
+    if let Some(v) = id.rekeying {
+        s.rekeying = v;
     }
     if let Some(v) = id.bucket_id {
         s.bucket_id = v;

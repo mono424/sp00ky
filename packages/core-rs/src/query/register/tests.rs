@@ -284,6 +284,26 @@ async fn ensure_registers_unregistered_queries_only() {
 }
 
 #[tokio::test]
+async fn registrations_wait_while_queries_move_to_their_new_ids() {
+    run_local(async {
+        let (rig, _) = rig_of(
+            vec![entry("a", QueryPhase::Cold, RemotePhase::Unregistered, &[])],
+            |s| s.rekeying = true,
+        );
+        let sent = record(&rig);
+        ensure(&rig, false, 0).await;
+        rig.settle().await;
+        assert!(registered_hashes(&sent).is_empty());
+
+        rig.runtime.update(|s| s.rekeying = false);
+        ensure(&rig, false, 0).await;
+        rig.settle().await;
+        assert_eq!(registered_hashes(&sent), vec!["_00_query:a"]);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn require_auth_probes_the_identity_and_retries_on_a_timer() {
     run_local(async {
         let signed_in = |s: &mut ClientState| s.user_id = Some("user:u1".into());

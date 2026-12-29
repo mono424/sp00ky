@@ -143,15 +143,18 @@ async fn register_new(ctx: &Ctx, hash: &str, input: &RegisterInput) -> Result<()
 /// Make the remote match the desired set: start a registration for every
 /// query that has none. Idempotent. With `require_auth` (after a reconnect or
 /// while degraded) it first waits for `$auth.id` to be visible on the socket:
-/// a register issued before that stamps the view with an empty identity.
+/// a register issued before that stamps the view with an empty identity. While
+/// the queries are being moved to a new principal it does nothing: `auth_flip`
+/// asks again once they carry their new ids.
 pub async fn ensure_registered(
     ctx: &Ctx,
     env: &SagaEnv,
     require_auth: bool,
     attempt: u32,
 ) -> Result<()> {
-    let (hashes, user_id) = ctx.read(|s| (desired_registrations(s), s.user_id.clone()))?;
-    if hashes.is_empty() {
+    let (hashes, user_id, rekeying) =
+        ctx.read(|s| (desired_registrations(s), s.user_id.clone(), s.rekeying))?;
+    if hashes.is_empty() || rekeying {
         return Ok(());
     }
     if require_auth && user_id.is_some() {

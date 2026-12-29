@@ -179,8 +179,9 @@ class RemoteAdapter implements RemotePort {
   }
 }
 
-/// The hash a `_00_list_ref` edge belongs to: the id part of its `in`
-/// (`_00_query:<hash>`).
+/// The view a `_00_list_ref` edge belongs to: the id part of its `in`
+/// (`_00_query:<hash>`). The hash the view was registered under, which a query
+/// that moved to another salt is no longer filed under (see `liveChange`).
 String? hashOfEdge(Map<String, dynamic> value) {
   final inId = value['in'];
   if (inId == null) return null;
@@ -388,7 +389,8 @@ class ClientServices implements Services {
         if (_viewId.hasMatch(id.toString())) id.toString()
     ];
     if (valid.isEmpty) return;
-    // Best-effort and unawaited: the process is going away.
+    // Best-effort and unawaited: the process is going away, or an account
+    // change is running, which holds this call back until it is through.
     final list = valid.join(', ');
     unawaited(r
         .query(

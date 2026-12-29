@@ -243,6 +243,10 @@ Future<MembershipRead> readMembership(
       continue;
     }
     final batch = snapshotsFromBatch(edges, counts, hashById);
+    // Two queries can share an id (see `liveChange`): each gets its answer.
+    for (final h in chunk) {
+      batch[h] ??= batch[hashById[byHash[h]!.def.id.encode()]]!;
+    }
     final held = {for (final h in chunk) h: byHash[h]!.remoteArray.length};
     final suspect = suspectHashes(
         batch, held, edges.length).toSet();

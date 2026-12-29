@@ -70,7 +70,7 @@ class Runtime implements InterpreterHost {
   ClientState _state;
 
   final Map<String, Future<void>> _serialLanes = {};
-  final Map<String, Future<Object?>> _dedupeLanes = {};
+  final Map<String, ({int epoch, Future<Object?> done})> _dedupeLanes = {};
   final Set<_Waiter> _waiters = {};
   final Map<QueryHash, Set<QueryUpdateCallback>> _recordSubs = {};
   final Map<QueryHash, Set<QueryStatusCallback>> _statusSubs = {};
@@ -93,7 +93,10 @@ class Runtime implements InterpreterHost {
   ///
   /// A dedupe lane answers the joiner with the run already in flight, so the
   /// two must have the same result type; a facade call that wants a value back
-  /// uses a serial lane or none.
+  /// uses a serial lane or none. A run started before an account change is not
+  /// joined: it is fenced off from the new store and does nothing any more, so
+  /// a joiner's work (registering the query under its new id) was dropped with
+  /// it.
   Future<R> run<R>(Saga<R> saga,
       {Lane? lane, bool allowsAccountChange = false}) {
     final epoch = _adapters.local.epoch;
@@ -108,12 +111,16 @@ class Runtime implements InterpreterHost {
     if (lane == null) return exec();
     if (lane.kind == LaneKind.dedupe) {
       final running = _dedupeLanes[lane.key];
-      if (running != null) return running.then((v) => v as R);
+      if (running != null && (allowsAccountChange || running.epoch == epoch)) {
+        return running.done.then((v) => v as R);
+      }
       late final Future<Object?> p;
       p = exec().whenComplete(() {
-        if (identical(_dedupeLanes[lane.key], p)) _dedupeLanes.remove(lane.key);
+        if (identical(_dedupeLanes[lane.key]?.done, p)) {
+          _dedupeLanes.remove(lane.key);
+        }
       });
-      _dedupeLanes[lane.key] = p;
+      _dedupeLanes[lane.key] = (epoch: epoch, done: p);
       return p.then((v) => v as R);
     }
     final prev = _serialLanes[lane.key] ?? Future<void>.value();

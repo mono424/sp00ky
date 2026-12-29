@@ -69,9 +69,15 @@ Future<void> bucketSwitch(Ctx ctx, SagaEnv env, String target) async {
 }
 
 /// Re-seed every active query from the new store and rebuild its SSP view.
+///
+/// Under a new salt each query gets a new remote id, and the id it leaves goes
+/// back to the server: nothing names it again (not the heartbeat, not
+/// `appDetached`), so it otherwise held a live view for its whole TTL.
+/// Best-effort: what the caller may no longer touch is left to the TTL sweep.
 Future<void> rebindQueries(Ctx ctx) async {
   final entries = await ctx(Fx.stateRead((s) => s.queries.values.toList()));
   final sessionId = await ctx(Fx.stateRead((s) => s.sessionId));
+  final superseded = <RecordId>[];
   for (final entry in entries) {
     DurableView? view;
     try {
@@ -100,9 +106,14 @@ Future<void> rebindQueries(Ctx ctx) async {
           {'hash': entry.def.hash, 'error': error}));
     }
     final lifecycle = seedLifecycle(isResolvedBefore(view));
+    final id = RecordId('_00_query', hash);
+    if (entry.lifecycle.remote != RemotePhase.unregistered &&
+        id != entry.def.id) {
+      superseded.add(entry.def.id);
+    }
     await ctx(Fx.stateUpdate(r.rebindQuery(
       entry.def.hash,
-      id: RecordId('_00_query', hash),
+      id: id,
       lifecycle: lifecycle,
       remoteArray: view?.ids ?? const [],
       localArray: localArray,
@@ -111,5 +122,8 @@ Future<void> rebindQueries(Ctx ctx) async {
       await ctx(Fx.emit(
           QueryAuthorityEvent(entry.def.hash, isAuthoritative(lifecycle))));
     }
+  }
+  if (superseded.isNotEmpty) {
+    await ctx(Fx.service<void>(ServiceName.remoteReleaseViews, [superseded]));
   }
 }

@@ -385,6 +385,7 @@ class ClientState {
     required this.saltUserId,
     this.ownerSecret,
     required this.pendingBucket,
+    this.rekeying = false,
     required this.tabId,
     required this.tabRole,
     required this.bucketId,
@@ -419,6 +420,11 @@ class ClientState {
   /// Latest bucket-switch target; an older switch that wakes up to a newer
   /// target skips.
   final String? pendingBucket;
+
+  /// The principal changed and queries are still being moved to their new ids:
+  /// registrations wait, or each query registers under an id the client gives
+  /// up a moment later (`authFlip`).
+  final bool rekeying;
   final String tabId;
   final TabRole tabRole;
   final String? bucketId;
@@ -469,6 +475,7 @@ class ClientState {
     String? ownerSecret,
     String? pendingBucket,
     bool clearPendingBucket = false,
+    bool? rekeying,
     String? tabId,
     TabRole? tabRole,
     String? bucketId,
@@ -496,6 +503,7 @@ class ClientState {
         ownerSecret: ownerSecret ?? this.ownerSecret,
         pendingBucket:
             clearPendingBucket ? null : (pendingBucket ?? this.pendingBucket),
+        rekeying: rekeying ?? this.rekeying,
         tabId: tabId ?? this.tabId,
         tabRole: tabRole ?? this.tabRole,
         bucketId: clearBucketId ? null : (bucketId ?? this.bucketId),

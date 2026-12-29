@@ -44,7 +44,7 @@ abstract interface class RemotePort {
   /// changed query hashes, plus the changed rows themselves when the
   /// subscription was opened with the body joined on.
   Future<String> live(
-      String table, void Function(List<String> hashes, List<InlineRow>? rows) onChange);
+      String table, void Function(List<String> remoteIds, List<InlineRow>? rows) onChange);
 
   Future<void> kill(String uuid);
 }
@@ -194,7 +194,7 @@ class Interpreter implements Ctx {
       case RemoteLive(:final table):
         return await _adapters.remote.live(
           table,
-          (hashes, rows) => _host.dispatch(LiveChange(hashes, rows: rows)),
+          (ids, rows) => _host.dispatch(LiveChange(ids, rows: rows)),
         ) as R;
       case RemoteKill(:final uuid):
         await _adapters.remote.kill(uuid);

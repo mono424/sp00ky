@@ -5,6 +5,7 @@ import 'package:spooky_core/src/kernel/events.dart';
 import 'package:spooky_core/src/state/client_state.dart';
 import 'package:spooky_core/src/state/lifecycle.dart';
 import 'package:spooky_core/src/state/reducers.dart' as r;
+import 'package:spooky_core/src/surreal/value.dart' show RecordId;
 import 'package:spooky_core/src/sync/connection_saga.dart';
 import 'package:spooky_core/src/sync/live_saga.dart';
 import 'package:spooky_core/src/sync/poll_saga.dart';
@@ -169,6 +170,31 @@ void main() {
       );
       expect(out.state.membershipDirty, {'a'});
       expect(out.timers['membership']!.ms, membershipLeadingMs);
+    });
+
+    test('finds the queries by the id they are registered under', () async {
+      // Mounted before a sign-in, then moved to an id under the new salt; and
+      // mounted once more after it, which is that very id.
+      final moved = RecordId('_00_query', 'new-id');
+      final out = await runPure<void>(
+        (ctx) => liveChange(ctx, env(), ['new-id'], null),
+        state: buildState([
+          buildEntry(def: buildDefinition(hash: 'old-key', id: moved)),
+          buildEntry(def: buildDefinition(hash: 'new-id', id: moved)),
+          buildEntry(def: buildDefinition(hash: 'other')),
+        ]),
+        handlers: defaults(),
+      );
+      expect(out.state.membershipDirty, {'old-key', 'new-id'});
+
+      // The id it left says nothing about the rows it shows now.
+      final left = await runPure<void>(
+        (ctx) => liveChange(ctx, env(), ['old-key'], null),
+        state: buildState(
+            [buildEntry(def: buildDefinition(hash: 'old-key', id: moved))]),
+        handlers: defaults(),
+      );
+      expect(left.state.membershipDirty, isEmpty);
     });
 
     test('pulls a backed-off poll back to base, and leaves a base one alone',

@@ -440,6 +440,7 @@ Reducer setIdentity({
   Object? saltUserId = _unset,
   String? ownerSecret,
   Object? pendingBucket = _unset,
+  bool? rekeying,
   Object? bucketId = _unset,
   TabRole? tabRole,
   bool? localReady,
@@ -458,6 +459,7 @@ Reducer setIdentity({
               identical(pendingBucket, _unset) ? null : pendingBucket as String?,
           clearPendingBucket:
               !identical(pendingBucket, _unset) && pendingBucket == null,
+          rekeying: rekeying,
           bucketId: identical(bucketId, _unset) ? null : bucketId as String?,
           clearBucketId: !identical(bucketId, _unset) && bucketId == null,
           tabRole: tabRole,

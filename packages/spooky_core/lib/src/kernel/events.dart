@@ -192,8 +192,10 @@ class LiveStart extends RuntimeEvent {
 }
 
 class LiveChange extends RuntimeEvent {
-  const LiveChange(this.hashes, {this.rows});
-  final List<QueryHash> hashes;
+  const LiveChange(this.remoteIds, {this.rows});
+
+  /// Id parts of the `_00_query` rows whose edges changed.
+  final List<String> remoteIds;
   final List<InlineRow>? rows;
   @override
   String get type => 'LiveChange';

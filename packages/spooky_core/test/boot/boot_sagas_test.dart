@@ -5,10 +5,13 @@ import 'package:spooky_core/src/boot/preload_saga.dart';
 import 'package:spooky_core/src/kernel/effects.dart';
 import 'package:spooky_core/src/kernel/events.dart';
 import 'package:spooky_core/src/query/env.dart' show SagaEnv;
+import 'package:spooky_core/src/query/hash.dart';
 import 'package:spooky_core/src/query/register_saga.dart';
 import 'package:spooky_core/src/query/sql.dart' as sql;
+import 'package:spooky_core/src/state/client_state.dart' show QueryDefinition;
 import 'package:spooky_core/src/state/lifecycle.dart';
 import 'package:spooky_core/src/state/reducers.dart' as r;
+import 'package:spooky_core/src/surreal/value.dart';
 import 'package:spooky_core/src/testing/build.dart';
 import 'package:spooky_core/src/testing/run_pure.dart';
 import 'package:test/test.dart';
@@ -18,6 +21,18 @@ import '../saga_helpers.dart';
 /// A handler that answers `service` calls by name.
 EffectHandler services(Map<ServiceName, Object? Function()> answers) =>
     (e, __) => answers[(e as ServiceEffect).name]?.call();
+
+const registered = QueryLifecycle(
+    phase: QueryPhase.live,
+    remote: RemotePhase.registered,
+    fetchDepth: 0,
+    notified: false);
+
+/// The id a query registers under with [salt].
+RecordId remoteId(QueryDefinition def, String? salt) => RecordId(
+    '_00_query',
+    sha256Hex(queryHashInput(
+        QueryKeyInput(surql: def.surql, params: def.params), salt)));
 
 List<ServiceName> serviceNames(RunPureResult<void> out) =>
     [for (final e in out.ofKind('service')) (e as ServiceEffect).name];
@@ -195,7 +210,7 @@ void main() {
   });
 
   group('authFlip', () {
-    test('sets identity and auth first, then switches bucket and rotates salt',
+    test('sets identity and auth first, then rotates the salt and switches',
         () async {
       final out = await runPure<void>(
         (ctx) => authFlip(ctx, env(), 'user:u1'),
@@ -211,9 +226,9 @@ void main() {
         serviceNames(out),
         containsAllInOrder([
           ServiceName.sspSetSessionAuth,
+          ServiceName.crdtSetSessionId,
           ServiceName.hintWrite,
           ServiceName.localSwitchStore,
-          ServiceName.crdtSetSessionId,
         ]),
       );
       expect(out.state.userId, 'user:u1');
@@ -236,6 +251,72 @@ void main() {
       expect(serviceNames(out), isNot(contains(ServiceName.localSwitchStore)));
       expect(serviceNames(out), isNot(contains(ServiceName.crdtSetSessionId)));
       expect(out.state.sessionId, isNull);
+    });
+
+    test('a registered query leaves for an id under the new salt', () async {
+      final state = r.compose([
+        r.setIdentity(sessionId: 'old-salt', saltUserId: null),
+      ])(buildState([
+        buildEntry(
+            def: buildDefinition(
+                hash: 'a', id: RecordId('_00_query', 'under-old-salt')),
+            lifecycle: registered),
+      ]));
+      // Another store or the same one: the queries move either way.
+      for (final current in ['anon', 'u1']) {
+        final out = await runPure<void>(
+          (ctx) => authFlip(ctx, env(), 'user:u1'),
+          state: state,
+          handlers: defaults(over: {
+            'service': services({
+              ServiceName.authSessionAuthId: () => 'user:u1',
+              ServiceName.localCurrentBucketId: () => current,
+            }),
+          }),
+        );
+        final entry = out.state.queries['a']!;
+        expect(out.state.sessionId, isNot('old-salt'), reason: current);
+        expect(entry.def.id, remoteId(entry.def, out.state.sessionId),
+            reason: '$current: the id the next registration names');
+        expect(entry.lifecycle.remote, RemotePhase.unregistered);
+        final released = out
+            .ofKind('service')
+            .cast<ServiceEffect>()
+            .singleWhere((e) => e.name == ServiceName.remoteReleaseViews);
+        expect(released.args.single, [RecordId('_00_query', 'under-old-salt')]);
+      }
+    });
+
+    test('registrations wait for the new ids, and go out when it fails too',
+        () async {
+      for (final fails in [false, true]) {
+        final during = <bool>[];
+        Object? error;
+        final out = await runPure<void>(
+          (ctx) async {
+            try {
+              await authFlip(ctx, env(), 'user:u1');
+            } catch (e) {
+              error = e;
+            }
+          },
+          handlers: defaults(over: {
+            'service': (e, ctx) {
+              final name = (e as ServiceEffect).name;
+              if (name == ServiceName.localCurrentBucketId) return 'anon';
+              if (name == ServiceName.localSwitchStore) {
+                during.add(ctx.state.rekeying);
+                if (fails) throw StateError('store is locked');
+              }
+              return null;
+            },
+          }),
+        );
+        expect(during, [true]);
+        expect(error, fails ? isStateError : isNull);
+        expect(out.state.rekeying, isFalse, reason: 'fails: $fails');
+        expect(out.dispatched.last, isA<EnsureRegistered>());
+      }
     });
   });
 
@@ -363,6 +444,29 @@ void main() {
       expect(entry.records, isEmpty);
       expect(entry.lifecycle.phase, QueryPhase.cached);
       expect(entry.lifecycle.remote, RemotePhase.unregistered);
+    });
+
+    test('hands back only ids that were registered and are being left',
+        () async {
+      final out = await runPure<void>(
+        rebindQueries,
+        state: buildState([
+          buildEntry(
+              def: buildDefinition(hash: 'left', id: RecordId('_00_query', 'x')),
+              lifecycle: registered),
+          buildEntry(
+              def: buildDefinition(
+                  hash: 'never-sent', id: RecordId('_00_query', 'y'))),
+          buildEntry(
+              def: buildDefinition(
+                  hash: 'kept', id: remoteId(buildDefinition(), null)),
+              lifecycle: registered),
+        ]),
+        handlers: defaults(),
+      );
+      final call = out.ofKind('service').single as ServiceEffect;
+      expect(call.name, ServiceName.remoteReleaseViews);
+      expect(call.args.single, [RecordId('_00_query', 'x')]);
     });
 
     test('a failing local view rebuild leaves the query with an empty window',

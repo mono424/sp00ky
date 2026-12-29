@@ -170,6 +170,16 @@ void main() {
       expect(out.dispatched.map((e) => (e as RegisterRemote).hash), ['a']);
     });
 
+    test('waits while queries are moved to their new ids', () async {
+      final out = await runPure<void>(
+        (ctx) => ensureRegistered(ctx, env()),
+        state: r.setIdentity(rekeying: true)(
+            buildState([buildEntry(def: buildDefinition(hash: 'a'))])),
+        handlers: defaults(),
+      );
+      expect(out.dispatched, isEmpty);
+    });
+
     test('with requireAuth: probes \$auth.id, retries on a timer, then gives up',
         () async {
       final state = r.setIdentity(userId: 'user:u1')(
@@ -311,6 +321,50 @@ void main() {
       expect(put.data['children'], [
         ['child:1', 1]
       ]);
+    });
+
+    test('opens the live subscription a new account could not have before',
+        () async {
+      Future<RunPureResult<void>> register(ClientState state) => runPure<void>(
+            (ctx) => registerRemote(ctx, env(), 'a'),
+            state: state,
+            handlers: defaults(over: {
+              'remote.query': (_, __) => registerAnswer(meta: readyMeta(0)),
+            }),
+          );
+      final signedIn = r.setIdentity(userId: 'user:u1')(withQuery());
+
+      final first = await register(signedIn);
+      expect(first.dispatched.whereType<LiveStart>(), hasLength(1));
+
+      final open =
+          await register(r.patchSync(liveUuid: 'live-1')(signedIn));
+      expect(open.dispatched.whereType<LiveStart>(), isEmpty);
+
+      final signedOut = await register(withQuery());
+      expect(signedOut.dispatched.whereType<LiveStart>(), isEmpty,
+          reason: 'nothing would ever be delivered to it');
+    });
+
+    test('snaps a poll that idled before there was a view back to its base',
+        () async {
+      Future<RunPureResult<void>> register(ClientState state) => runPure<void>(
+            (ctx) => registerRemote(ctx, env(), 'a'),
+            state: state,
+            handlers: defaults(over: {
+              'remote.query': (_, __) => registerAnswer(meta: readyMeta(0)),
+            }),
+          );
+
+      final idled =
+          await register(r.patchSync(pollIdleStreak: 4)(withQuery()));
+      expect(idled.state.sync.pollIdleStreak, 0);
+      expect(idled.timers['poll']!.ms, 500);
+      expect(idled.timers['poll']!.event, isA<PollTick>());
+
+      final fresh = await register(withQuery());
+      expect(fresh.timers.containsKey('poll'), isFalse,
+          reason: 'a burst of registrations must not push the poll out');
     });
 
     test('guards: missing entry, already registered, registering without retry',

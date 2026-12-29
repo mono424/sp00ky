@@ -11,26 +11,51 @@ import '../utils/record_id_utils.dart';
 import 'bucket_switch_saga.dart';
 
 /// The signed-in principal changed (sign-in, sign-out, boot verification).
-/// Identity first (routing and `$auth` for the local SSP), then the bucket,
-/// then the salt if the principal really changed, then the verified user row.
+/// Identity first (routing and `$auth` for the local SSP), then the salt if
+/// the principal really changed, then the bucket, then the verified user row.
+///
+/// The salt goes before the bucket because the switch re-keys every active
+/// query ([rebindQueries]) from the salt it finds. A query's remote id hashes
+/// the salt but not the principal, so re-keyed under the old salt it named the
+/// view the previous principal still held, and the SSP refused it as another
+/// identity's (409 `auth_mismatch`) until that view's TTL ran out.
+///
+/// Registrations wait until the re-keying is done: one made in between names
+/// an id the query is about to leave.
 Future<void> authFlip(Ctx ctx, SagaEnv env, String? userId) async {
+  await ctx(Fx.stateUpdate(r.setIdentity(rekeying: true)));
+  try {
+    await _moveToPrincipal(ctx, env, userId);
+  } finally {
+    // Whatever was held back, on the failure path too.
+    await ctx(Fx.stateUpdate(r.setIdentity(rekeying: false)));
+    await ctx(Fx.dispatch(const EnsureRegistered()));
+  }
+  await persistVerifiedUser(ctx, env);
+}
+
+Future<void> _moveToPrincipal(Ctx ctx, SagaEnv env, String? userId) async {
   final authId = await ctx(Fx.service<String?>(ServiceName.authSessionAuthId));
   final access = await ctx(Fx.service<String?>(ServiceName.authAccess));
   await ctx(Fx.stateUpdate(r.setIdentity(userId: userId)));
   await ctx(
       Fx.service<void>(ServiceName.sspSetSessionAuth, [authId, access]));
-  final target = bucketIdForUser(userId);
-  await ctx(Fx.service<void>(ServiceName.hintWrite, [target]));
-  await ctx(Fx.stateUpdate(r.setIdentity(pendingBucket: target)));
-  await bucketSwitch(ctx, env, target);
   final saltUserId = await ctx(Fx.stateRead((s) => s.saltUserId));
-  if (authId != saltUserId) {
+  final resalted = authId != saltUserId;
+  if (resalted) {
     final salt = await ctx(Fx.id(IdScope.salt));
     await ctx(Fx.stateUpdate(
         r.setIdentity(sessionId: salt, saltUserId: authId)));
     await ctx(Fx.service<void>(ServiceName.crdtSetSessionId, [salt]));
   }
-  await persistVerifiedUser(ctx, env);
+  final target = bucketIdForUser(userId);
+  await ctx(Fx.service<void>(ServiceName.hintWrite, [target]));
+  await ctx(Fx.stateUpdate(r.setIdentity(pendingBucket: target)));
+  final current =
+      await ctx(Fx.service<String?>(ServiceName.localCurrentBucketId));
+  await bucketSwitch(ctx, env, target);
+  // No switch means nothing re-keyed the queries under the new salt.
+  if (resalted && current == target) await rebindQueries(ctx);
 }
 
 /// Write the user's own row, as the server just returned it, into the local

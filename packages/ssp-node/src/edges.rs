@@ -36,7 +36,8 @@ pub const MAX_EDGE_BATCH: usize = 4096;
 /// Publication rounds in a row in which the database refused a view's edge
 /// write ([`is_refusal`]) before the view is quarantined, and in which it
 /// refused a cleanup before that cleanup is given up. A parked round retries
-/// every 5 s, so this is about a minute.
+/// every 5 s, so this is about a minute. An edge the database cannot read
+/// ([`is_unreadable`]) does not wait: one round decides.
 ///
 /// Unbounded, one view whose edges SurrealDB could no longer read (rows left
 /// in a retired table generation) was retried every 5 s for three hours on
@@ -77,6 +78,14 @@ pub fn is_refusal(e: &DbError) -> bool {
         }
         DbError::Transport(_) | DbError::Auth(_) => false,
     }
+}
+
+/// Whether SurrealDB 4 refused a statement because it read an edge left in a
+/// retired table generation (a removal racing a write, fixed in beta.12; the
+/// rows stay). Such an edge can be neither read nor deleted, so the same
+/// statement fails every time: waiting changes nothing.
+pub fn is_unreadable(error: &str) -> bool {
+    error.contains("outside the table's generations")
 }
 
 /// Looks up the stored version for a record key. Abstracts `Circuit.store` so
@@ -1069,7 +1078,7 @@ impl EdgePublisher {
                         }
                     }
                     let failed: HashSet<usize> = write_delta_positions(db.as_ref(), &deltas, (0..deltas.len()).collect(),
-                        &CapturedVersions(versions), mode, telemetry.as_ref(), &mut HashSet::new(), &mut failures)
+                        &CapturedVersions(versions), mode, telemetry.as_ref(), EdgeWalk::Row, &mut HashSet::new(), &mut failures)
                         .await.into_iter().collect();
                     for (position, delta) in deltas.into_iter().enumerate() {
                         if failed.contains(&position) { round[owners[position]].deltas.push(delta); }
@@ -1086,12 +1095,19 @@ impl EdgePublisher {
             // Released outside the queue lock: a permit's drop takes it.
             drop(done);
             let quarantine = self.count_strikes(&attempted, &parked, &failures);
+            // Waiting does not make an unreadable edge readable, and a parked
+            // item holds the cleanups behind it, with everything after them:
+            // whitepawn, 2026-12-29, up to 46 s without a new list for
+            // anybody, because one user's old edge was in the way.
+            let unreadable = cleanup_failure.as_ref().is_some_and(|f| is_unreadable(&f.error));
             // A refused cleanup is pinned on one item before it counts: in a
             // merged round every item runs alone from now on.
             if let Some(failure) = cleanup_failure.as_ref().filter(|f| f.refused) {
                 let holders = parked.iter().filter(|work| !work.cleanup.is_empty()).count();
                 for work in parked.iter_mut().filter(|work| !work.cleanup.is_empty()) {
-                    if holders == 1 { work.cleanup_strikes += 1; } else { work.solo = true; }
+                    if holders > 1 { work.solo = true; }
+                    else if unreadable { work.cleanup_strikes = QUARANTINE_AFTER_REFUSED_ROUNDS; }
+                    else { work.cleanup_strikes += 1; }
                     if work.cleanup_strikes >= QUARANTINE_AFTER_REFUSED_ROUNDS {
                         // Cleanup is a global barrier: refused for good, it
                         // would hold every publication behind it forever.
@@ -1108,7 +1124,8 @@ impl EdgePublisher {
                 .partition(|work| work.deltas.is_empty() && work.cleanup.is_empty());
             drop(released);
             if !parked.is_empty() {
-                let retry_at = web_time::Instant::now() + if cfg!(test) { Duration::from_millis(10) } else { Duration::from_secs(5) };
+                let retry_at = web_time::Instant::now() + if unreadable { Duration::ZERO }
+                    else if cfg!(test) { Duration::from_millis(10) } else { Duration::from_secs(5) };
                 let mut state = self.0.state.lock().unwrap();
                 // Back to the front, in their original order. Moving ahead of
                 // disjoint earlier work is safe; overlapping work could not have
@@ -1143,7 +1160,7 @@ impl EdgePublisher {
         let mut reached = Vec::new();
         for (view, failure) in failures.iter().filter(|(_, f)| f.refused) {
             let strikes = state.strikes.entry(view.clone()).or_insert(0);
-            *strikes += 1;
+            *strikes = if is_unreadable(&failure.error) { QUARANTINE_AFTER_REFUSED_ROUNDS } else { *strikes + 1 };
             if *strikes >= QUARANTINE_AFTER_REFUSED_ROUNDS {
                 reached.push((view.clone(), failure.error.clone()));
             }
@@ -1272,6 +1289,27 @@ pub fn build_edge_batch(
     mode: RefMode,
     versions: &impl RecordVersions,
 ) -> EdgeBatch {
+    build_edge_batch_from(deltas, mode, versions, EdgeWalk::Row)
+}
+
+/// Where a statement starts to find the edge between a view and a row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EdgeWalk {
+    /// `row<-edge`: the views the row is in. The fast way in a big view.
+    Row,
+    /// `view->edge`: only the view's own edges, read once per delta. For a row
+    /// that also hangs in an old view by an edge the database cannot read
+    /// ([`is_unreadable`]): from the row, that edge refuses every write about
+    /// the row, in every view of the user.
+    View,
+}
+
+fn build_edge_batch_from(
+    deltas: &[&ViewDelta],
+    mode: RefMode,
+    versions: &impl RecordVersions,
+    walk: EdgeWalk,
+) -> EdgeBatch {
     let mut batch = EdgeBatch::default();
 
     // A row's version bump is written once per view: by the LAST delta of
@@ -1339,6 +1377,28 @@ pub fn build_edge_batch(
         group
             .bindings
             .push((format!("{bn}key"), incantation_key(&delta.query_id)));
+        // The edges between this view and a row, as a list of edge ids.
+        let edges_of = |row: &str| match walk {
+            EdgeWalk::Row => format!("(SELECT VALUE id FROM {row}<-{list_ref} WHERE in = {from})"),
+            EdgeWalk::View => format!("($edges{idx}[<string>{row}] ?? [])"),
+        };
+        let edge_of = |row: &str| match walk {
+            EdgeWalk::Row => format!("(SELECT VALUE id FROM {row}<-{list_ref} WHERE in = {from} LIMIT 1)[0]"),
+            EdgeWalk::View => format!("{}[0]", edges_of(row)),
+        };
+        // A full publish starts by deleting the view's edges, so there is
+        // nothing to look up.
+        if walk == EdgeWalk::View && !delta.initial {
+            let children = delta.subquery_items.iter().flat_map(|i| [i.id.as_str(), i.parent_key.as_str()]);
+            let rows: std::collections::BTreeSet<&str> = delta.updates.iter().chain(&delta.removals).map(String::as_str)
+                .chain(children).filter(|id| is_valid_record_id(id)).collect();
+            if !rows.is_empty() {
+                group.preamble.push(format!(
+                    "LET $edges{idx} = object::from_entries((SELECT VALUE [<string>out, ids] FROM \
+                     (SELECT out, array::group(id) AS ids FROM {from}->{list_ref} WHERE out IN [{}] GROUP BY out)))",
+                    rows.into_iter().collect::<Vec<_>>().join(", ")));
+            }
+        }
 
         // The view's `clientId`/`auth_id`, resolved ONCE per delta. Every
         // `RELATE` used to carry two `(SELECT VALUE … FROM $from LIMIT 1)[0]`
@@ -1440,11 +1500,9 @@ pub fn build_edge_batch(
             let version = versions.version_of(id);
             group.updated += 1;
             group.body.push(format!(
-                "UPDATE (SELECT VALUE id FROM {out}<-{list_ref} WHERE in = {from}) SET version = {version}{stamp} RETURN NONE",
-                list_ref = list_ref,
+                "UPDATE {edges} SET version = {version}{stamp} RETURN NONE",
+                edges = edges_of(id),
                 version = version,
-                from = from,
-                out = id,
                 stamp = stamp,
             ));
         }
@@ -1472,13 +1530,9 @@ pub fn build_edge_batch(
             // per removal that way and 0.9 ms this way (SurrealDB 3.1.5), and
             // deleting a 3,728-game database stalled publication for minutes
             // (whitepawn, 2026-09-16). `x<-edge` holds only the views x is in.
-            // Same for the version updates and subquery children below.
-            group.body.push(format!(
-                "DELETE (SELECT VALUE id FROM {out}<-{list_ref} WHERE in = {from})",
-                from = from,
-                list_ref = list_ref,
-                out = id,
-            ));
+            // Same for the version updates and subquery children below, unless
+            // the row cannot be walked ([`EdgeWalk::View`]).
+            group.body.push(format!("DELETE {}", edges_of(id)));
         }
 
         // Subquery child edges. Processed AFTER main records so parent
@@ -1496,7 +1550,7 @@ pub fn build_edge_batch(
                     relates = true;
                     let parent = match known.get(item.parent_key.as_str()) {
                         Some(key) => format!("type::record('{list_ref}', '{key}')"),
-                        None => format!("(SELECT VALUE id FROM {}<-{list_ref} WHERE in = {from} LIMIT 1)[0]", item.parent_key),
+                        None => edge_of(&item.parent_key),
                     };
                     let mut edge = String::new();
                     if parents.contains(item.id.as_str()) && !known.contains_key(item.id.as_str()) {
@@ -1518,10 +1572,10 @@ pub fn build_edge_batch(
                          version = {version}, \
                          clientId = {cid}, \
                          auth_id = {aid}, \
-                         parent = (SELECT VALUE id FROM {parent}<-{list_ref} WHERE in = {from} LIMIT 1)[0], \
+                         parent = {parent}, \
                          parent_rel = '{alias}'",
                         from = from, list_ref = list_ref, id = item.id, cid = cid, aid = aid,
-                        version = version, parent = item.parent_key, alias = item.alias,
+                        version = version, parent = edge_of(&item.parent_key), alias = item.alias,
                     )));
                 }
                 SubqueryOp::Update => {
@@ -1531,20 +1585,15 @@ pub fn build_edge_batch(
                     let version = versions.version_of(&item.id);
                     group.updated += 1;
                     group.body.push(format!(
-                        "UPDATE (SELECT VALUE id FROM {id}<-{list_ref} WHERE in = {from}) SET version = {version}{stamp} RETURN NONE",
-                        list_ref = list_ref, from = from, id = item.id, version = version, stamp = stamp,
+                        "UPDATE {edges} SET version = {version}{stamp} RETURN NONE",
+                        edges = edges_of(&item.id), version = version, stamp = stamp,
                     ));
                 }
                 SubqueryOp::Remove => {
                     group.deleted += 1;
                     // Same subquery form as the primary removal above (see
                     // the note there).
-                    group.body.push(format!(
-                        "DELETE (SELECT VALUE id FROM {id}<-{list_ref} WHERE in = {from})",
-                        from = from,
-                        list_ref = list_ref,
-                        id = item.id,
-                    ));
+                    group.body.push(format!("DELETE {}", edges_of(&item.id)));
                 }
             }
         }
@@ -1779,7 +1828,7 @@ async fn write_deltas_with_versions(
     let positions = (0..deltas.len()).collect();
     let mut failures = HashMap::new();
     let failed = write_delta_positions(db, &deltas, positions, versions, mode, telemetry,
-        &mut HashSet::new(), &mut failures).await;
+        EdgeWalk::Row, &mut HashSet::new(), &mut failures).await;
     let mut slots: Vec<Option<ViewDelta>> = deltas.into_iter().map(Some).collect();
     (failed.into_iter().filter_map(|p| slots[p].take()).collect(), failures)
 }
@@ -1803,6 +1852,7 @@ async fn write_delta_positions(
     versions: &(impl RecordVersions + Sync),
     mode: RefMode,
     telemetry: &dyn Telemetry,
+    walk: EdgeWalk,
     poisoned: &mut HashSet<String>,
     failures: &mut HashMap<String, WriteFailure>,
 ) -> Vec<usize> {
@@ -1813,7 +1863,7 @@ async fn write_delta_positions(
         return held;
     }
     let refs: Vec<&ViewDelta> = positions.iter().map(|&p| &all[p]).collect();
-    let batch = build_edge_batch(&refs, mode, versions);
+    let batch = build_edge_batch_from(&refs, mode, versions, walk);
     if batch.is_empty() {
         return held;
     }
@@ -1878,6 +1928,19 @@ async fn write_delta_positions(
     let mut retry: Vec<usize> = failed.into_iter().map(|d| positions[d]).collect();
     retry.sort_unstable();
 
+    // An unreadable edge on one of the rows: find the edges from the views
+    // instead, which never reads it. All of them at once, a split first would
+    // fail its way down to each row.
+    if walk == EdgeWalk::Row && is_unreadable(&e.to_string()) {
+        telemetry.counter("edge_batch_unreadable", 1);
+        for &p in &retry {
+            poisoned.remove(&view(p));
+        }
+        held.extend(Box::pin(write_delta_positions(db, all, retry, versions, mode, telemetry, EdgeWalk::View, poisoned, failures)).await);
+        held.sort_unstable();
+        return held;
+    }
+
     if retry.len() > 1 {
         // Split on ANY error, not just a conflict: a statement that is wrong
         // (not merely contended) must be isolated, not retried as part of
@@ -1890,8 +1953,8 @@ async fn write_delta_positions(
             poisoned.remove(&view(p));
         }
         let right = retry.split_off(retry.len() / 2);
-        held.extend(Box::pin(write_delta_positions(db, all, retry, versions, mode, telemetry, poisoned, failures)).await);
-        held.extend(Box::pin(write_delta_positions(db, all, right, versions, mode, telemetry, poisoned, failures)).await);
+        held.extend(Box::pin(write_delta_positions(db, all, retry, versions, mode, telemetry, walk, poisoned, failures)).await);
+        held.extend(Box::pin(write_delta_positions(db, all, right, versions, mode, telemetry, walk, poisoned, failures)).await);
         held.sort_unstable();
         return held;
     }
@@ -3018,6 +3081,8 @@ mod publication_tests {
     /// Verbatim from whitepawn's SSP log, 2026-11-21.
     const POISONED: &str = "A record of table '_00_list_ref_user_eb0wzu5qq1a3z666tfi9' names generation 47, \
         outside the table's generations 48 to 48";
+    /// A refusal a schema change could still lift.
+    const REFUSED: &str = "Found field 'extra', but no such field exists for table '_00_list_ref'";
 
     #[derive(Default)]
     struct TestDb {
@@ -3030,9 +3095,12 @@ mod publication_tests {
         source_gates: Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>,
         /// Fail any statement containing this, on top of `fail`.
         fail_marker: Mutex<Option<String>>,
-        /// Refuse any statement containing this, as the database refuses one
-        /// no retry can clear ([`POISONED`]).
+        /// Refuse any statement containing this, for a reason that could pass
+        /// ([`REFUSED`]).
         refuse_marker: Mutex<Option<String>>,
+        /// Refuse any statement containing this as one that reads an edge of a
+        /// retired generation ([`POISONED`]).
+        unreadable_marker: Mutex<Option<String>>,
         /// Statements answered with an error, either way.
         failed: std::sync::atomic::AtomicUsize,
         active_probes: std::sync::atomic::AtomicUsize,
@@ -3069,10 +3137,10 @@ mod publication_tests {
             if let Some(marker) = self.fail_marker.lock().unwrap().as_deref() {
                 if sql.contains(marker) { return Err(DbError::Transport("offline".into())); }
             }
-            if let Some(marker) = self.refuse_marker.lock().unwrap().as_deref() {
-                if sql.contains(marker) {
+            for (marker, error) in [(&self.refuse_marker, REFUSED), (&self.unreadable_marker, POISONED)] {
+                if marker.lock().unwrap().as_deref().is_some_and(|m| sql.contains(m)) {
                     self.failed.fetch_add(1, Ordering::AcqRel);
-                    return Err(DbError::Query(POISONED.into()));
+                    return Err(DbError::Query(error.into()));
                 }
             }
             self.sql.lock().unwrap().push(sql.into());
@@ -3582,6 +3650,8 @@ mod publication_tests {
     #[test]
     fn only_a_statement_the_database_refused_counts_toward_quarantine() {
         assert!(is_refusal(&DbError::Query(POISONED.into())));
+        assert!(is_refusal(&DbError::Query(REFUSED.into())));
+        assert!(is_unreadable(POISONED) && !is_unreadable(REFUSED));
         assert!(is_refusal(&DbError::Query("Cannot execute DELETE statement using value: NONE".into())));
         for transient in [
             DbError::Query("Transaction conflict: Resource busy: . This transaction can be retried".into()),
@@ -3617,7 +3687,7 @@ mod publication_tests {
         drained(&p).await;
 
         let error = p.quarantined("q").expect("the refused view is quarantined");
-        assert!(error.contains("generation 47"), "{error}");
+        assert!(error.contains(REFUSED), "{error}");
         assert!(p.quarantined("_00_query:q").is_some(), "either id spelling");
         assert!(p.quarantined("other").is_none());
         assert_eq!(db.failed.load(Ordering::Acquire), QUARANTINE_AFTER_REFUSED_ROUNDS as usize,
@@ -3637,6 +3707,62 @@ mod publication_tests {
         // Until its row is deleted.
         p.release_quarantine("_00_query:q");
         assert!(p.quarantined("q").is_none());
+        task.abort();
+    }
+
+    /// whitepawn, 2026-12-29: the user's own row still hung in an old view by
+    /// an edge the database cannot read. Every update of that row, in every
+    /// list of theirs, walked all edges of the row and was refused. Found from
+    /// the view, the write lands in the same round.
+    #[tokio::test]
+    async fn publication_a_row_with_an_unreadable_edge_is_written_from_the_view() {
+        let p = EdgePublisher::default();
+        let c = circuit();
+        c.write().await.add_query(ssp::operator::QueryPlan { id: "other".into(), root: ssp::operator::OperatorPlan::Scan { table: "thread".into() } }, None, None);
+        let db = Arc::new(TestDb::default());
+        *db.unreadable_marker.lock().unwrap() = Some("FROM thread:a<-".into());
+        let mut update = delta("thread:b", false);
+        update.updates = vec!["thread:a".into()];
+        let mut other = update.clone();
+        other.query_id = "other".into();
+        for d in [update, other] {
+            p.enqueue(p.try_reserve(0).unwrap(), vec![d], &*c.read().await, None, false, vec![]);
+        }
+        let task = start(p.clone(), db.clone(), c.clone());
+        drained(&p).await;
+        assert!(p.quarantined_ids().is_empty());
+        assert_eq!(db.failed.load(Ordering::Acquire), 1, "refused once for the whole round, no split");
+        let sent = statements(&db);
+        for idx in 0..2 {
+            assert!(sent.iter().any(|s| s.starts_with(&format!("UPDATE ($edges{idx}[<string>thread:a] ?? []) SET version"))), "{sent:#?}");
+            assert!(sent.iter().any(|s| s.starts_with(&format!("DELETE ($edges{idx}[<string>thread:b] ?? [])"))), "{sent:#?}");
+        }
+        task.abort();
+    }
+
+    /// Nothing can write these, so nobody waits for them: the verdict falls in
+    /// the first round instead of after a minute at the head of the queue.
+    #[tokio::test]
+    async fn publication_what_stays_unreadable_is_given_up_in_one_round() {
+        let p = EdgePublisher::default();
+        let c = circuit();
+        let db = Arc::new(TestDb::default());
+        *db.unreadable_marker.lock().unwrap() = Some("thread:a".into());
+        p.enqueue(p.try_reserve(0).unwrap(), vec![delta("thread:a", true)], &*c.read().await, None, false, vec![]);
+        let task = start(p.clone(), db.clone(), c.clone());
+        drained(&p).await;
+        assert!(p.quarantined("q").is_some_and(|e| is_unreadable(&e)));
+        assert_eq!(db.failed.load(Ordering::Acquire), 2, "from the row, then from the view");
+
+        // Two edge drops fold into one statement: refused together, then the
+        // bad one alone, once.
+        for record in ["thread:a", "thread:ok"] {
+            p.enqueue(p.try_reserve(0).unwrap(), vec![], &*c.read().await, None, false,
+                vec![PublicationCleanup::DropEdgesTo { table: "_00_list_ref".into(), record: record.into() }]);
+        }
+        drained(&p).await;
+        assert!(db.failed.load(Ordering::Acquire) <= 4, "{}", db.failed.load(Ordering::Acquire));
+        assert!(db.sql.lock().unwrap().iter().any(|s| s.contains("FROM [thread:ok]<-_00_list_ref")));
         task.abort();
     }
 

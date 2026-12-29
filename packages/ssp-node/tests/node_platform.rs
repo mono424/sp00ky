@@ -5009,3 +5009,68 @@ async fn the_boot_repair_quarantines_a_refused_view_and_the_next_boot_leaves_it_
     let r = h.node.route(authed(Method::Post, "/view/register", thread_register("_00_query:v1"))).await.unwrap();
     assert_eq!(r.status, 409, "{:?}", json_of(&r));
 }
+
+/// whitepawn, 2026-12-29, on a real database: `thread:a` still hangs in an old
+/// view by an edge of a retired table generation, which can be neither read nor
+/// deleted (a table removal raced its write, fixed in beta.12). Every update of
+/// `thread:a` used to be refused in every view of the user, the view was
+/// quarantined after a minute at the head of the queue, and nobody got a new
+/// list meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_row_with_an_unreadable_edge_keeps_its_views_live() {
+    let h = thread_harness().await;
+    let define = "DEFINE TABLE _00_list_ref TYPE ANY SCHEMALESS; DEFINE FIELD OVERWRITE version ON _00_list_ref TYPE int";
+    h.raw_db.query(define).await.unwrap().check().unwrap();
+    h.raw_db.query("CREATE thread:a SET title = 'one'; CREATE thread:b SET title = 'two'; UPSERT _00_query:old SET ttl = 30m;")
+        .await.unwrap().check().unwrap();
+    let writer = {
+        let db = h.raw_db.clone();
+        tokio::spawn(async move {
+            let _ = db.query("BEGIN; RELATE _00_query:old->_00_list_ref->thread:a SET version = 1, clientId = 'x', auth_id = ''; \
+                              SLEEP 500ms; COMMIT;").await;
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    h.raw_db.query(format!("REMOVE TABLE _00_list_ref; {define};")).await.unwrap().check().unwrap();
+    writer.await.unwrap();
+    let walked = h.raw_db.query("SELECT VALUE id FROM thread:a<-_00_list_ref WHERE in = _00_query:v1").await.unwrap().check();
+    let error = walked.expect_err("the damage is in place").to_string();
+    assert!(ssp_node::edges::is_unreadable(&error), "{error}");
+
+    // Set aside by an earlier version: registering it again is accepted.
+    h.raw_db.query("UPSERT _00_query:v1 SET quarantinedAt = time::now(), quarantineError = $error")
+        .bind(("error", error)).await.unwrap().check().unwrap();
+    h.node.republish_restored_views().await.unwrap();
+    let flagged: Option<Value> = h.raw_db.query("SELECT VALUE quarantinedAt FROM ONLY _00_query:v1").await.unwrap().take(0).unwrap_or(None);
+    assert!(flagged.is_none_or(|v| v.is_null()), "lifted");
+    let r = h.node.route(authed(Method::Post, "/view/register", thread_register("_00_query:v1"))).await.unwrap();
+    assert_eq!(r.status, 200, "{:?}", json_of(&r));
+    // Read from the view: a scan of the table is refused.
+    let edges = |h: &Harness| {
+        let db = h.raw_db.clone();
+        async move {
+            let rows: Vec<Value> = db.query("SELECT <string>out AS row, version FROM _00_query:v1->_00_list_ref ORDER BY row")
+                .await.unwrap().take(0).unwrap();
+            rows.iter().map(|r| (r["row"].as_str().unwrap().to_string(), r["version"].as_i64().unwrap())).collect::<Vec<_>>()
+        }
+    };
+    let steps = [("thread:a", "CREATE", 1), ("thread:b", "CREATE", 1), ("thread:a", "UPDATE", 2), ("thread:a", "DELETE", 3)];
+    let mut seen = Vec::new();
+    for (id, op, rv) in steps {
+        if op != "DELETE" {
+            h.raw_db.query(format!("UPDATE {id} SET _00_rv = {rv}")).await.unwrap().check().unwrap();
+        }
+        let ingest = json!({ "table": "thread", "op": op, "id": id, "record": { "id": id, "_00_rv": rv, "title": format!("t{rv}") } });
+        assert_eq!(h.node.route(authed(Method::Post, "/ingest", ingest)).await.unwrap().status, 200);
+        publication_drained(&h).await;
+        seen.push(edges(&h).await);
+    }
+    let row = |id: &str, version: i64| (id.to_string(), version);
+    assert_eq!(seen, [
+        vec![row("thread:a", 1)],
+        vec![row("thread:a", 1), row("thread:b", 1)],
+        vec![row("thread:a", 2), row("thread:b", 1)],
+        vec![row("thread:b", 1)],
+    ]);
+    assert!(h.node.edge_update_tx.quarantined("v1").is_none());
+}

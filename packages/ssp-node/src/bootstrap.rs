@@ -468,7 +468,7 @@ pub(crate) async fn register_views_from_db(db: &dyn Db, processor: &Arc<RwLock<C
 }
 
 /// The `_00_query` columns a persisted view is rebuilt from.
-pub const PERSISTED_VIEW_FIELDS: &str = "id, surql, clientId, auth_id, ttl, lastActiveAt, params, quarantinedAt";
+pub const PERSISTED_VIEW_FIELDS: &str = "id, surql, clientId, auth_id, ttl, lastActiveAt, params, quarantinedAt, quarantineError";
 
 /// The key of a `_00_query` row (`abc` of `_00_query:abc`), the form the
 /// circuit and `ViewDelta.query_id` use. `None` without an id.
@@ -490,8 +490,11 @@ pub(crate) fn prepare_persisted_view(
     let raw_id = persisted_view_key(view_row)?;
     // Quarantined by an earlier process: its edges cannot be written, so a
     // graph for it would only produce publications that fail (see
-    // `EdgePublisher::quarantine`). The row stays until it is repaired.
-    if view_row.get("quarantinedAt").is_some_and(|v| !v.is_null()) {
+    // `EdgePublisher::quarantine`). The row stays until it is repaired. One
+    // set aside for an edge the database cannot read is tried again: the
+    // publisher writes around those by now.
+    let unreadable = view_row.get("quarantineError").and_then(|v| v.as_str()).is_some_and(crate::edges::is_unreadable);
+    if view_row.get("quarantinedAt").is_some_and(|v| !v.is_null()) && !unreadable {
         warn!(view_id = %raw_id, "Skipping quarantined view");
         return None;
     }

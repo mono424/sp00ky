@@ -66,6 +66,12 @@ pub trait Arena: std::fmt::Debug + Send + Sync {
         None
     }
 
+    /// Whether the bytes live in files, so reading a cold one costs a disk
+    /// read and the order of a long pass matters.
+    fn file_backed(&self) -> bool {
+        false
+    }
+
     /// Bytes currently referenced by a live slot.
     fn live_bytes(&self) -> u64;
 
@@ -544,6 +550,10 @@ impl Arena for MmapArena {
             SegStore::Image(image) => Some(image),
             _ => None,
         }
+    }
+
+    fn file_backed(&self) -> bool {
+        true
     }
 
     fn live_bytes(&self) -> u64 {

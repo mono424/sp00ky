@@ -240,7 +240,7 @@ impl Collection {
         let started = Instant::now();
         let index = slots.entry(def.name.clone()).or_insert_with(|| {
             let mut fresh = OrderedIndex::new(def.clone());
-            fresh.pending = Some(self.rows.keys().map(SmolStr::new).collect());
+            fresh.pending = Some(self.rows.keys_stored_rev().map(SmolStr::new).collect());
             fresh
         });
         index.clear_idle();
@@ -271,7 +271,7 @@ impl Collection {
         let mut seen = HashMap::new();
         let mut entries = Vec::with_capacity(self.rows.len());
         let mut key = String::with_capacity(self.name.len() + 32);
-        for (id, row) in self.rows.iter() {
+        for (id, row) in self.rows.iter_stored() {
             entries.push(self.index_entry(&index, Some(membership), id, row, &mut key, &mut seen));
         }
         index.fill(entries);
@@ -295,7 +295,9 @@ impl Collection {
         let mut seen = HashMap::new();
         let mut entries = Vec::with_capacity(ids.len());
         let mut key = String::with_capacity(self.name.len() + 32);
-        for id in &ids {
+        // The list runs backwards through the table's storage and is taken off
+        // the end, so walking a batch in reverse reads the disk forwards.
+        for id in ids.iter().rev() {
             if self.rows.contains_key(id) {
                 entries.push(self.index_entry(index, membership, id, self.rows.get(id), &mut key, &mut seen));
             }
@@ -1105,6 +1107,39 @@ mod tests {
             assert_eq!(stepped, c.build_index(&def).entries_vec(), "seed {seed}");
             assert_eq!(c.build_index_step(&def, std::time::Duration::ZERO), (true, IndexBuildStats::default()));
         }
+    }
+
+    /// A table on disk is read in another order than one in memory; the index
+    /// that comes out is the same, built in one go or in steps.
+    #[cfg(all(feature = "mmap-store", not(target_arch = "wasm32")))]
+    #[test]
+    fn a_table_on_disk_builds_the_same_index_as_one_in_memory() {
+        let dir = std::env::temp_dir().join(format!("ssp-stored-index-{}", std::process::id()));
+        let arena = crate::circuit::arena::MmapArena::create(&dir, "game", 64 * 1024).unwrap();
+        let on_disk = RowTable::with_arena(Box::new(arena));
+        let mut disk = Collection::from_rows("game".to_string(), on_disk, ssp_protocol::snapshot_hash::xor_empty());
+        let mut memory = Collection::from_rows("game".to_string(), RowTable::new(), ssp_protocol::snapshot_hash::xor_empty());
+        for c in [&mut disk, &mut memory] {
+            let mut rng = Rng(11);
+            for i in 0..3_000 {
+                let row = game_row(&mut rng);
+                c.apply(Operation::Create, &format!("g{i}"), row);
+            }
+            for _ in 0..1_000 {
+                let id = format!("g{}", rng.below(3_000));
+                match rng.below(4) {
+                    0 => c.apply(Operation::Delete, &id, Sp00kyValue::Null),
+                    _ => c.apply(Operation::Update, &id, game_row(&mut rng)),
+                };
+            }
+        }
+        let def = game_sort();
+        let expected = memory.build_index(&def).entries_vec();
+        assert_eq!(disk.build_index(&def).entries_vec(), expected);
+        while !disk.build_index_step(&def, std::time::Duration::ZERO).0 {}
+        assert_eq!(disk.with_index(&def, |index| index.entries_vec()), expected);
+        drop(disk);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

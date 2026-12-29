@@ -895,6 +895,45 @@ impl RowTable {
         })
     }
 
+    /// Every slot, in the order the rows lie in the arena when that is a file
+    /// (index order otherwise, where the order costs nothing).
+    ///
+    /// Index order is hash order. On a table whose bodies are on disk and do
+    /// not fit in the page cache, a walk in that order faults a row in, reads
+    /// 128 KB around it, and has dropped those pages again by the time it
+    /// comes back for a neighbour: one pass over a 1 GB image read 143 GB.
+    /// In storage order every page is read once. A record's body lies behind
+    /// its head in head order, so sorting the slots sorts the bodies.
+    fn slots_stored(&self) -> Vec<RowSlot> {
+        let mut slots: Vec<RowSlot> = self.index.iter().copied().collect();
+        if self.arena.file_backed() {
+            slots.sort_unstable_by_key(|slot| (slot.seg, slot.off));
+        }
+        slots
+    }
+
+    /// [`Self::iter`] in storage order: for a pass that reads every body.
+    pub fn iter_stored(&self) -> impl Iterator<Item = (&str, ValueRef<'_>)> + '_ {
+        let arena = &*self.arena;
+        let dict = &self.dict;
+        self.slots_stored().into_iter().filter_map(move |slot| {
+            let head = arena.get(slot);
+            let id = codec::head_id(head)?;
+            let body = arena.get(body_of(head, slot)?);
+            Some((id, FlatRef { bytes: body, dict }.value()))
+        })
+    }
+
+    /// [`Self::keys`] in storage order, last row first: a list to take rows
+    /// off the end of.
+    pub fn keys_stored_rev(&self) -> impl Iterator<Item = &str> + '_ {
+        let arena = &*self.arena;
+        self.slots_stored()
+            .into_iter()
+            .rev()
+            .filter_map(move |slot| Self::slot_id(arena, slot))
+    }
+
     /// The checkpoint image behind arena segment `seg`, if that is what it
     /// is: segment 0 after a mapped load, until the table is cleared.
     #[cfg(all(feature = "mmap-store", not(target_arch = "wasm32")))]
@@ -1069,6 +1108,47 @@ mod tests {
         assert_eq!(t.dead_bytes(), old_head + old_body, "the superseded head and body are dead");
         let (head, body) = t.records().map(|(h, b)| (h.len() as u64, b.len() as u64)).next().unwrap();
         assert_eq!(t.live_bytes(), head + body);
+    }
+
+    /// A file-backed table hands its rows out in the order they lie on disk,
+    /// whatever their ids hash to, and nothing is lost or repeated on the way.
+    #[cfg(all(feature = "mmap-store", not(target_arch = "wasm32")))]
+    #[test]
+    fn a_stored_walk_follows_the_file_and_yields_every_row() {
+        use crate::circuit::arena::MmapArena;
+        let dir = std::env::temp_dir().join(format!("ssp-stored-walk-{}", std::process::id()));
+        let mut t = RowTable::with_arena(Box::new(MmapArena::create(&dir, "t", 64 * 1024).unwrap()));
+        for i in 0..2_000 {
+            put(&mut t, &format!("r{i}"), json!({ "v": i, "pad": "x".repeat(100) }));
+        }
+        // Rewritten rows move to the end, deleted ones leave a hole.
+        for i in (0..2_000).step_by(3) {
+            put(&mut t, &format!("r{i}"), json!({ "v": -i }));
+        }
+        for i in (0..2_000).step_by(7) {
+            t.remove(&format!("r{i}"));
+        }
+
+        let position = |id: &str| t.find_slot(id).map(|slot| (slot.seg, slot.off)).unwrap();
+        let stored: Vec<&str> = t.iter_stored().map(|(id, _)| id).collect();
+        assert!(stored.windows(2).all(|w| position(w[0]) < position(w[1])), "in file order");
+        assert!(position(stored.last().unwrap()).0 > 0, "the rows span several segments");
+        for (id, row) in t.iter_stored() {
+            assert_eq!(row.to_owned_value(), t.get(id).to_owned_value());
+        }
+
+        let mut backwards: Vec<&str> = t.keys_stored_rev().collect();
+        backwards.reverse();
+        assert_eq!(backwards, stored);
+
+        let mut by_hash: Vec<&str> = t.keys().collect();
+        assert_ne!(by_hash, stored, "index order is not file order");
+        by_hash.sort_unstable();
+        let mut sorted = stored.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, by_hash);
+        drop(t);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

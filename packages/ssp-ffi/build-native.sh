@@ -15,6 +15,9 @@ cd "$(dirname "$0")/../.."
 DEST_ROOT="packages/spooky_core/native"
 
 build_host() {
+  # Newer macOS versions refuse to load the stripped library ("mis-aligned
+  # LINKEDIT string pool"), so the host build keeps its symbols there.
+  if [ "$(uname -s)" = Darwin ]; then export CARGO_PROFILE_RELEASE_STRIP=none; fi
   cargo build --release -p ssp-ffi
   case "$(uname -s)" in
     Darwin)

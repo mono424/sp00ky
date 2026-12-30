@@ -312,11 +312,17 @@ setting; an explicit empty map clears it.</p>
 are read from <code>sp00ky.yml</code> on every deploy, whether <code>spky deploy</code> runs it or a
 <a href="/docs/cloud/ci-cd">git-linked build</a> does. Both paths write the same values,
 so a push after a CLI deploy never reverts them.</p>
-<p><code>SURREAL_WEBSOCKET_RESPONSE_CHANNEL_SIZE</code> on the <code>surrealdb</code> role is worth setting if your app opens
-lists of 100 rows or more. SurrealDB closes a client’s WebSocket when more than this many
-notifications wait to be sent (default 100), and one big list can send 500 at once. The client
-reconnects by itself, but updates pause while it does. <code>4096</code> leaves enough room. Changing a
-<code>surrealdb</code> key restarts the database once, on the next deploy.</p>
+<p>On SurrealDB 4, Sp00ky Cloud replaces two of the database’s own defaults for you. Your value on the
+<code>surrealdb</code> role wins if you set one:</p>
+<ul>
+<li><code>SURREAL_WEBSOCKET_RESPONSE_CHANNEL_SIZE</code> is <code>4096</code> instead of 100. SurrealDB closes a client’s
+WebSocket when more than this many notifications wait to be sent, and one big list can send 500 at
+once. The client reconnects by itself, but updates pause while it does.</li>
+<li><code>SURREAL_EXPORT_BATCH_SIZE</code> is <code>50</code> instead of 1000. A backup writes this many rows into one
+statement, and with large rows the default can run the database out of memory.</li>
+</ul>
+<p>Databases on SurrealDB 3 keep SurrealDB’s defaults. Changing a <code>surrealdb</code> key restarts the database
+once, on the next deploy.</p>
 <p>One pair is set for you: with <code>sync.transport: changefeed</code> in <code>sp00ky.yml</code>,
 <code>spky deploy</code> merges <code>SPKY_INGEST_TRANSPORT</code> and <code>SPKY_CHANGEFEED_RETENTION</code>
 into the <code>scheduler</code> and <code>ssp</code> roles (your own keys win on a clash), so the

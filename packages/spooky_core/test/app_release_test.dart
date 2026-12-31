@@ -61,6 +61,27 @@ void main() {
       expect(surql, isNot(contains('WHERE')));
     });
 
+    test('a listener may open and close handles while rows are applied',
+        () async {
+      final web = releases.release('web');
+      final closed = releases.release('closed');
+      final admin = releases.release('admin');
+      AppReleaseHandle? opened;
+      web.subscribe((snapshot) {
+        if (snapshot.version == null) return;
+        closed.close();
+        opened ??= releases.release('opened');
+      });
+      await push([
+        releaseRow('web', '1.2.0'),
+        releaseRow('opened', '1.3.0'),
+        releaseRow('admin', '1.4.0'),
+      ]);
+
+      expect(opened?.version(), '1.3.0');
+      expect(admin.version(), '1.4.0');
+    });
+
     test('fans the shared result out to each handle by app', () async {
       final web = releases.release('web');
       final missing = releases.release('missing');

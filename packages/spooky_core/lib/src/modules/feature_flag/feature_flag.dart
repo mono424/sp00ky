@@ -153,7 +153,8 @@ class FeatureFlagModule {
     _loaded = false;
     _snapshots.clear();
     // Clear handles immediately so a sign-out hides flag-gated UI without lag.
-    for (final handle in _handles) {
+    // Over a copy, see [_applyRecords].
+    for (final handle in _handles.toList()) {
       handle.set(const FeatureFlagSnapshot());
     }
     _ensureStarted();
@@ -200,7 +201,11 @@ class FeatureFlagModule {
       }
     }
     _loaded = true;
-    for (final handle in _handles) {
+    // Over a copy: a listener may open or close a handle (a widget that mounts
+    // or unmounts on the flag), and changing the set while it is iterated
+    // throws, leaving the handles after it on their old value. A handle opened
+    // meanwhile was seeded by [feature], a closed one ignores `set`.
+    for (final handle in _handles.toList()) {
       handle.set(_snapshots[handle.key] ?? const FeatureFlagSnapshot());
     }
   }

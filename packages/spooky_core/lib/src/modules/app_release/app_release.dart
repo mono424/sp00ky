@@ -214,7 +214,10 @@ class AppReleaseModule {
       }
     }
     _loaded = true;
-    for (final handle in _handles) {
+    // Over a copy: a listener may open or close a handle, and changing the set
+    // while it is iterated throws, leaving the handles after it on their old
+    // value.
+    for (final handle in _handles.toList()) {
       handle.set(_snapshots[handle.app] ?? _emptySnapshot);
     }
   }

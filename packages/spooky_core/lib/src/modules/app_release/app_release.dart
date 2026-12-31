@@ -56,7 +56,8 @@ class AppReleaseHandle {
     if (_closed) return;
     _latest = snapshot;
     for (final cb in _listeners.toList()) {
-      cb(snapshot);
+      // An earlier listener may have closed the handle or removed this one.
+      if (_listeners.contains(cb)) cb(snapshot);
     }
   }
 

@@ -67,17 +67,25 @@ void main() {
       final closed = releases.release('closed');
       final admin = releases.release('admin');
       AppReleaseHandle? opened;
+      var told = 0;
       web.subscribe((snapshot) {
         if (snapshot.version == null) return;
         closed.close();
         opened ??= releases.release('opened');
+        web.close();
       });
+      web.subscribe((_) => told++);
+      closed.subscribe((_) => told++);
+      await _tick();
+      told = 0;
       await push([
         releaseRow('web', '1.2.0'),
         releaseRow('opened', '1.3.0'),
+        releaseRow('closed', '1.3.5'),
         releaseRow('admin', '1.4.0'),
       ]);
 
+      expect(told, 0, reason: 'both handles were closed before their turn');
       expect(opened?.version(), '1.3.0');
       expect(admin.version(), '1.4.0');
     });

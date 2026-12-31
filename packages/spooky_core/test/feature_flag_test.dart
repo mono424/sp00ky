@@ -48,12 +48,48 @@ void main() {
     first.subscribe((_) {
       if (first.enabled()) closed.close();
     });
+    var told = 0;
+    closed.subscribe((_) => told++);
     await _tick();
+    told = 0;
 
     host.emit([row('first', 'on'), row('closed', 'on'), row('last', 'on')]);
 
     expect(closed.variant(), isNull);
+    expect(told, 0);
     expect(last.variant(), 'on');
+  });
+
+  test('a listener removed by an earlier one on the same handle is not called',
+      () async {
+    final flag = flags.feature('flag');
+    final told = <String>[];
+    late void Function() removeSecond;
+    flag.subscribe((_) {
+      if (flag.enabled()) removeSecond();
+    });
+    removeSecond = flag.subscribe((s) => told.add('second ${s.variant}'));
+    flag.subscribe((s) => told.add('third ${s.variant}'));
+    await _tick();
+    told.clear();
+
+    host.emit([row('flag', 'on')]);
+    expect(told, ['third on']);
+  });
+
+  test('a listener that closes its own handle is the last one called',
+      () async {
+    final flag = flags.feature('flag');
+    var told = 0;
+    flag.subscribe((_) {
+      if (flag.enabled()) flag.close();
+    });
+    flag.subscribe((_) => told++);
+    await _tick();
+    told = 0;
+
+    host.emit([row('flag', 'on')]);
+    expect(told, 0);
   });
 
   test('a listener may open and close handles on sign-out', () async {
